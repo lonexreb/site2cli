@@ -144,3 +144,21 @@ def test_register_multiple(sm: SessionManager):
 async def test_close_nonexistent_is_safe(sm: SessionManager):
     """Closing a session that was never registered does not raise."""
     await sm.close("does-not-exist")  # should be a no-op
+
+
+@pytest.mark.asyncio
+async def test_closed_profile_context_is_reported_and_released(sm: SessionManager):
+    """A profile session has no browser object; a closed context must still be caught."""
+    from site2cli.browser.context import create_browser_context
+    from site2cli.browser.session import SessionError
+
+    context = AsyncMock()
+    context.new_page.side_effect = RuntimeError("Target page, context or browser has been closed")
+    driver = AsyncMock()
+    sm.register("p", None, context, driver, profile="work")
+
+    with pytest.raises(SessionError, match="lost its browser"):
+        async with create_browser_context(session_manager=sm, session_name="p", profile="work"):
+            pass
+    assert sm.list() == []
+    driver.stop.assert_awaited_once()

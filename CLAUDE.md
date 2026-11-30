@@ -104,12 +104,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 617 unit/integration tests (no network)
+pytest                    # 618 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 623 tests (617 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 624 tests (618 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -139,7 +139,7 @@ pytest -v                 # Verbose output
 - `test_mcp_server.py` — Unified MCP server, tool schemas, registry (14 tests)
 - `test_profiles.py` — Chrome/Firefox profile detection, import (12 tests)
 - `test_daemon.py` — Daemon server lifecycle, JSON-RPC protocol (12 tests)
-- `test_session.py` — Named session persistence and reuse (10 tests)
+- `test_session.py` — Named session persistence and reuse (11 tests)
 - `test_content_converter.py` — HTML-to-markdown/text conversion, main content extraction (21 tests)
 - `test_extract.py` — Schema loading, validation, extraction prompt building (26 tests)
 - `test_proxy.py` — ProxyConfig: URL building, Playwright/httpx formats, auth (13 tests)
