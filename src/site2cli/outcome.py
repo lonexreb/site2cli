@@ -82,7 +82,39 @@ def is_challenge(headers: httpx.Headers, body: str) -> bool:
     return any(marker in lowered for marker in _CHALLENGE_MARKERS)
 
 
-def classify_response(response: httpx.Response, *, expects_json: bool) -> dict:
+# ponytail: key-name hints for "you are logged out" bodies served with a 200;
+# a per-site session probe would be the upgrade if these miss real sites.
+_SESSION_KEY_HINTS = ("expired", "login", "unauth")
+
+
+def shape_failure(data: object, expected_keys: frozenset[str]) -> dict | None:
+    """Failure for a JSON object sharing no top-level field with discovery.
+
+    Sites often answer a logged-out or broken call with HTTP 200 and a small
+    stub. Only a total mismatch counts: one shared field, an empty object, a
+    list, or an endpoint with nothing recorded all pass.
+    """
+    if not expected_keys or not isinstance(data, dict) or not data:
+        return None
+    if expected_keys & data.keys():
+        return None
+    if any(hint in str(key).lower() for key in data for hint in _SESSION_KEY_HINTS):
+        return failure(
+            Outcome.AUTH_REQUIRED, "Response says the session is missing or expired"
+        )
+    return failure(
+        Outcome.UNEXPECTED_RESPONSE,
+        f"Response has none of the fields seen at discovery; got: {sorted(map(str, data))[:10]}",
+        requires_review=True,
+    )
+
+
+def classify_response(
+    response: httpx.Response,
+    *,
+    expects_json: bool,
+    expected_keys: frozenset[str] = frozenset(),
+) -> dict:
     """Turn an HTTP response into a tier result dict."""
     status = response.status_code
     headers = response.headers
@@ -140,6 +172,9 @@ def classify_response(response: httpx.Response, *, expects_json: bool) -> dict:
             Outcome.UNEXPECTED_RESPONSE,
             f"Expected JSON but got {headers.get('content-type', 'unknown content')}",
         )
+    mismatch = shape_failure(data, expected_keys) if parsed else None
+    if mismatch:
+        return {**base, **mismatch}
     return {**base, "outcome": Outcome.SUCCESS.value}
 
 

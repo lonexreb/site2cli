@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from site2cli.discovery.client_generator import generate_client_code
-from site2cli.models import EndpointInfo, SiteAction, SiteEntry, Tier
+from site2cli.models import EndpointInfo, SiteAction, SiteEntry, Tier, Transport
 from site2cli.outcome import Outcome, outcome_of
 from site2cli.registry import SiteRegistry
 from site2cli.router import Router
@@ -35,6 +35,8 @@ ROUTES: dict[str, tuple[int, str, str, dict[str, str]]] = {
     "/challenge": (200, "text/html", CHALLENGE, {}),
     "/html": (200, "text/html", ARTICLE, {}),
     "/garbage": (200, "application/json", "not json", {}),
+    "/expired": (200, "application/json", '{"ajaxExpired": 1, "ajaxRedirect": "/admin/"}', {}),
+    "/stub": (200, "application/json", '{"message": "try later"}', {}),
 }
 
 
@@ -104,6 +106,7 @@ def env(tmp_path, server):
             path_pattern=path,
             description="do it",
             response_content_type="application/json" if json_op else "text/html",
+            example_response={"items": [1], "totalRecords": 1} if json_op else None,
         )
         site = SiteEntry(
             domain="local.test",
@@ -303,6 +306,22 @@ async def test_unknown_argument_on_a_write_stops_before_any_tier_acts(env):
     assert "surprise" in result["error"]
     assert server.hits == {} and router._browser.calls == 0
     assert counts()[:2] == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", [False, True])
+@pytest.mark.parametrize(
+    "path, expected", [("/expired", "auth_required"), ("/stub", "unexpected_response")]
+)
+async def test_200_stub_unlike_discovery_is_not_success(env, path, expected, client):
+    """Issue #43: a logged-out 200 was reported as success and verified HTTP."""
+    make, counts, server = env
+    router = make(path, client=client)
+    result = await _run(router)
+    assert result["outcome"] == expected
+    assert counts()[0] == 0
+    action = router._registry.get_site("local.test").actions[0]
+    assert action.transport is Transport.HTTP_CANDIDATE
 
 
 def test_cli_exits_nonzero_with_machine_readable_outcome(monkeypatch):
