@@ -14,7 +14,7 @@ import httpx
 from site2cli.auth.manager import AuthManager
 from site2cli.config import get_config
 from site2cli.models import EndpointInfo, SiteEntry
-from site2cli.outcome import Outcome, classify_exception, classify_response
+from site2cli.outcome import SAFE_METHODS, Outcome, classify_exception, classify_response
 
 
 class DirectAPIExecutor:
@@ -145,6 +145,20 @@ class DirectAPIExecutor:
                     query_params[p.name] = params[p.name]
                 elif p.location == "body":
                     body_params[p.name] = params[p.name]
+
+        # Discovery only sees the arguments one page load used; an argument it
+        # did not record must never be dropped silently (issue #41).
+        unknown = sorted(set(params) - {p.name for p in endpoint.parameters})
+        if unknown and endpoint.method.upper() in SAFE_METHODS:
+            query_params.update({name: params[name] for name in unknown})
+        elif unknown:
+            known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
+            return {
+                "outcome": Outcome.FAILED.value,
+                "error": f"Unknown argument(s): {', '.join(unknown)}. Known: {known}",
+                "dispatched": False,  # rejected before any request was built
+                "invalid_arguments": True,
+            }
 
         headers = self._headers(site, expects_json)
         cookies = self._auth.get_httpx_cookies(site.domain)

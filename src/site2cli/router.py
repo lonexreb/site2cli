@@ -82,6 +82,11 @@ class Router:
                     requires_review=True,
                 )
 
+            if result.get("invalid_arguments"):
+                # A caller error says nothing about the action and must not be
+                # retried on a tier that would act on the same arguments.
+                return result
+
             outcome = outcome_of(result)
             if tier is Tier.API:
                 self._record_http_evidence(domain, action, outcome)
