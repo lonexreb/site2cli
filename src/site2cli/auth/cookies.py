@@ -186,6 +186,8 @@ def to_httpx_cookies(cookies: list[dict[str, Any]] | dict[str, str] | None) -> h
         if "." not in domain:
             # The stdlib jar treats a dotless request host such as "localhost"
             # as "localhost.local"; without this the cookie is never sent.
+            # ponytail: a request to a host literally named "localhost.local"
+            # would get this cookie too; needs a custom cookie policy to split.
             domain += ".local"
         jar.jar.set_cookie(
             Cookie(

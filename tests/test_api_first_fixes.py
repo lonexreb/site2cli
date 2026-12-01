@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from site2cli.config import reset_config
+from site2cli.discovery.client_generator import generate_client_code
 from site2cli.models import EndpointInfo, SiteEntry
 from site2cli.router import Router
 from site2cli.tiers.direct_api import DirectAPIExecutor
@@ -55,13 +56,24 @@ def base_url() -> Iterator[str]:
 
 
 @pytest.mark.asyncio
-async def test_json_endpoint_is_asked_for_json(base_url: str) -> None:
+@pytest.mark.parametrize("use_client", [False, True])
+async def test_json_endpoint_is_asked_for_json(
+    base_url: str, tmp_path: Path, use_client: bool
+) -> None:
     endpoint = EndpointInfo(
-        method="GET", path_pattern="/grid", response_content_type="application/json"
+        method="GET",
+        path_pattern="/grid",
+        description="grid",
+        response_content_type="application/json",
     )
-    result = await DirectAPIExecutor().execute(
-        SiteEntry(domain="local.test", base_url=base_url), endpoint, {}
-    )
+    site = SiteEntry(domain="local.test", base_url=base_url)
+    if use_client:
+        spec = {"info": {"title": "L"}, "paths": {"/grid": {"get": {"operationId": "grid"}}}}
+        path = tmp_path / "client.py"
+        path.write_text(generate_client_code(spec))
+        site.client_module_path = str(path)
+    result = await DirectAPIExecutor().execute(site, endpoint, {})
+    assert result["transport"] == ("generated_client" if use_client else "http")
     assert result["data"] == {"rows": [1]}
 
 
