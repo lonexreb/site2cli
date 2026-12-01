@@ -1,0 +1,133 @@
+"""Regressions found driving a real admin site API-first (tracking issue #52)."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Iterator
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from site2cli.config import reset_config
+from site2cli.discovery.client_generator import generate_client_code
+from site2cli.models import EndpointInfo, SiteEntry
+from site2cli.router import Router
+from site2cli.tiers.direct_api import DirectAPIExecutor
+
+
+@pytest.fixture(autouse=True)
+def _isolate_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    reset_config()
+    yield
+    reset_config()
+
+
+class _Site(BaseHTTPRequestHandler):
+    """Serves JSON only to clients that ask for it, like a page/data endpoint."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/":
+            body, ctype = "<html><script>fetch('/items')</script></html>", "text/html"
+        elif "json" in self.headers.get("Accept", "") or self.path == "/items":
+            body, ctype = '{"rows": [1]}', "application/json"
+        else:
+            body, ctype = "<html>grid page</html>", "text/html"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)  # HTTP/1.1: casing is preserved
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def base_url() -> Iterator[str]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Site)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_client", [False, True])
+async def test_json_endpoint_is_asked_for_json(
+    base_url: str, tmp_path: Path, use_client: bool
+) -> None:
+    endpoint = EndpointInfo(
+        method="GET",
+        path_pattern="/grid",
+        description="grid",
+        response_content_type="application/json",
+    )
+    site = SiteEntry(domain="local.test", base_url=base_url)
+    if use_client:
+        spec = {"info": {"title": "L"}, "paths": {"/grid": {"get": {"operationId": "grid"}}}}
+        path = tmp_path / "client.py"
+        path.write_text(generate_client_code(spec))
+        site.client_module_path = str(path)
+    result = await DirectAPIExecutor().execute(site, endpoint, {})
+    assert result["transport"] == ("generated_client" if use_client else "http")
+    assert result["data"] == {"rows": [1]}
+
+
+def test_run_json_output_is_parseable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from site2cli import cli
+
+    payload = {"outcome": "success", "data": {"text": "[red]x[/red] " + "long " * 100}}
+
+    async def fake_execute(self: Router, domain: str, action: str, params: dict) -> dict:
+        return payload
+
+    monkeypatch.setattr(Router, "execute", fake_execute)
+    result = CliRunner().invoke(cli.app, ["run", "local.test", "act", "--json"])
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == payload
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_is_reported_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    anthropic = pytest.importorskip("anthropic")
+    from site2cli.tiers.browser_explorer import BrowserExplorer
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    llm = MagicMock()
+    llm.messages.create.side_effect = RuntimeError("401 invalid x-api-key")
+    monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: llm)
+    monkeypatch.setattr(
+        "site2cli.browser.detectors.detect_auth_page", AsyncMock(side_effect=OSError)
+    )
+    monkeypatch.setattr("site2cli.browser.a11y.extract_a11y_tree", AsyncMock(return_value=[]))
+    page = AsyncMock(url="http://local.test/")
+    page.evaluate.return_value = []
+    page.title.return_value = "t"
+
+    result = await BrowserExplorer()._llm_driven_interaction(page, "goal")
+
+    assert result["outcome"] == "failed"
+    assert "401 invalid x-api-key" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_capture_sees_json_with_capitalised_content_type(base_url: str) -> None:
+    try:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            await (await pw.chromium.launch()).close()
+    except Exception as exc:  # package or browser binary missing
+        pytest.skip(f"Chromium not available: {type(exc).__name__}")
+    from site2cli.discovery.capture import TrafficCapture
+
+    exchanges = await TrafficCapture("127.0.0.1").capture_page_traffic(
+        base_url + "/", duration_seconds=1
+    )
+    assert any(e.request.url.endswith("/items") for e in exchanges)

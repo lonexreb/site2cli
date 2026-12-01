@@ -147,7 +147,13 @@ class TrafficCapture:
                 if request_id not in request_data:
                     return
                 response = params.get("response", {})
-                resp_ct = response.get("headers", {}).get("content-type", "")
+                # Header names keep the server's casing over HTTP/1.1
+                # ("Content-Type"); only HTTP/2 lower-cases them.
+                resp_ct = next(
+                    (v for k, v in response.get("headers", {}).items()
+                     if k.lower() == "content-type"),
+                    response.get("mimeType", ""),
+                )
 
                 # Only capture API-like responses
                 req_info = request_data[request_id]

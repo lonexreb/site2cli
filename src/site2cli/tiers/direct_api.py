@@ -102,7 +102,7 @@ class DirectAPIExecutor:
                 kwargs["proxy"] = proxy_url
             client = client_class(
                 base_url=site.base_url,
-                headers=self._auth.get_auth_headers(site.domain, site.auth_type),
+                headers=self._headers(site, _expects_json(endpoint)),
                 cookies=self._auth.get_httpx_cookies(site.domain),
                 **kwargs,
             )
@@ -115,6 +115,14 @@ class DirectAPIExecutor:
             return client, method
         except Exception:
             return None
+
+    def _headers(self, site: SiteEntry, expects_json: bool) -> dict[str, str]:
+        headers = dict(self._auth.get_auth_headers(site.domain, site.auth_type))
+        if expects_json:
+            # Endpoints that serve both a page and data pick by Accept; httpx's
+            # default "*/*" gets the HTML page.
+            headers.setdefault("Accept", "application/json")
+        return headers
 
     async def _execute_http(
         self,
@@ -138,7 +146,7 @@ class DirectAPIExecutor:
                 elif p.location == "body":
                     body_params[p.name] = params[p.name]
 
-        headers = self._auth.get_auth_headers(site.domain, site.auth_type)
+        headers = self._headers(site, expects_json)
         cookies = self._auth.get_httpx_cookies(site.domain)
 
         client_kwargs: dict = {

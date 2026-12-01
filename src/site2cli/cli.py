@@ -418,7 +418,9 @@ def run(
     else:
         indent = None if compact else 2
         if json_output or compact:
-            console.print(json.dumps(result, indent=indent, default=str))
+            # Plain print: Rich would wrap long lines and read "[...]" as markup,
+            # corrupting JSON that another program is going to parse.
+            print(json.dumps(result, indent=indent, default=str))
         else:
             from rich.json import JSON
 
