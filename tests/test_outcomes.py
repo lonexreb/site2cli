@@ -293,6 +293,18 @@ async def test_rate_limit_wins_over_challenge_header(env):
     assert router._browser.calls == 0
 
 
+@pytest.mark.asyncio
+async def test_unknown_argument_on_a_write_stops_before_any_tier_acts(env):
+    """Issue #41: a caller error is not retried in a browser and is not counted."""
+    make, counts, server = env
+    router = make("/ok", "POST")
+    result = await router.execute("local.test", "act", {"surprise": "1"})
+    assert result["outcome"] == "failed" and result["dispatched"] is False
+    assert "surprise" in result["error"]
+    assert server.hits == {} and router._browser.calls == 0
+    assert counts()[:2] == (0, 0)
+
+
 def test_cli_exits_nonzero_with_machine_readable_outcome(monkeypatch):
     from typer.testing import CliRunner
 

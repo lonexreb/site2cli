@@ -13,7 +13,7 @@ import pytest
 
 from site2cli.config import reset_config
 from site2cli.discovery.client_generator import generate_client_code
-from site2cli.models import EndpointInfo, SiteEntry
+from site2cli.models import EndpointInfo, ParameterInfo, SiteEntry
 from site2cli.router import Router
 from site2cli.tiers.direct_api import DirectAPIExecutor
 
@@ -131,3 +131,45 @@ async def test_capture_sees_json_with_capitalised_content_type(base_url: str) ->
         base_url + "/", duration_seconds=1
     )
     assert any(e.request.url.endswith("/items") for e in exchanges)
+
+
+class _Echo(BaseHTTPRequestHandler):
+    hits = 0
+
+    def _serve(self) -> None:
+        type(self).hits += 1
+        body = json.dumps({"path": self.path}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _serve  # noqa: N815
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_undiscovered_arguments_are_never_dropped() -> None:
+    """Issue #41: a filter discovery never saw was ignored and reported as success."""
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Echo)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        site = SiteEntry(domain="local.test", base_url=f"http://127.0.0.1:{srv.server_address[1]}")
+        known = [ParameterInfo(name="namespace")]
+        args = {"namespace": "orders", "filters[status]": "complete"}
+
+        get = EndpointInfo(method="GET", path_pattern="/grid", parameters=known)
+        result = await DirectAPIExecutor().execute(site, get, args)
+        assert result["data"] == {"path": "/grid?namespace=orders&filters%5Bstatus%5D=complete"}
+
+        post = EndpointInfo(method="POST", path_pattern="/grid", parameters=known)
+        result = await DirectAPIExecutor().execute(site, post, args)
+        assert result["outcome"] == "failed" and result["dispatched"] is False
+        assert "filters[status]" in result["error"] and "namespace" in result["error"]
+        assert _Echo.hits == 1  # the POST never left the process
+    finally:
+        srv.shutdown()
+        srv.server_close()
