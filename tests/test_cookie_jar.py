@@ -126,3 +126,12 @@ async def test_stored_cookies_reach_local_server_on_both_paths(tmp_path, use_cli
 
     assert result["transport"] == ("generated_client" if use_client else "http")
     assert result["data"] == {"cookie": "session=abc"}
+
+
+def test_cookie_for_dotless_host_is_sent() -> None:
+    """A cookie stored for "localhost" must reach http://localhost (dev servers, intranets)."""
+    jar = to_httpx_cookies([{"name": "sid", "value": "v", "domain": "localhost", "path": "/admin"}])
+    client = httpx.Client(cookies=jar)
+    assert client.build_request("GET", "http://localhost:7780/admin/x").headers["cookie"] == "sid=v"
+    assert "cookie" not in client.build_request("GET", "http://localhost:7780/other").headers
+    assert "cookie" not in client.build_request("GET", "http://example.com/admin/x").headers

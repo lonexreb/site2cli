@@ -138,7 +138,11 @@ class DirectAPIExecutor:
                 elif p.location == "body":
                     body_params[p.name] = params[p.name]
 
-        headers = self._auth.get_auth_headers(site.domain, site.auth_type)
+        headers = dict(self._auth.get_auth_headers(site.domain, site.auth_type))
+        if expects_json:
+            # Endpoints that serve both a page and data pick by Accept; httpx's
+            # default "*/*" gets the HTML page.
+            headers.setdefault("Accept", "application/json")
         cookies = self._auth.get_httpx_cookies(site.domain)
 
         client_kwargs: dict = {

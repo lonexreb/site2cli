@@ -270,9 +270,13 @@ Respond with ONLY the JSON object."""
                 import re
                 json_match = re.search(r"\{.*\}", text, re.DOTALL)
                 if not json_match:
+                    result_data = {"error": "LLM reply contained no JSON instruction"}
                     break
                 instruction = json.loads(json_match.group())
-            except Exception:
+            except Exception as e:
+                # Say why the loop stopped (bad API key, unknown model, bad JSON)
+                # instead of a generic "did not reach the goal".
+                result_data = {"error": f"LLM step failed: {type(e).__name__}: {e}"[:300]}
                 break
 
             action = instruction.get("action", "fail")
