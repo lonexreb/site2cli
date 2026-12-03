@@ -13,6 +13,8 @@ import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import get_config
+from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
+from site2cli.discovery.spec_generator import make_operation_id
 from site2cli.har import HarRecorder
 from site2cli.models import EndpointInfo, SiteEntry
 from site2cli.outcome import (
@@ -53,11 +55,11 @@ class DirectAPIExecutor:
         # Try to use generated client first
         call = self._load_client_call(site, endpoint, params)
         if call is not None:
-            client, method = call
+            client, method, call_params = call
             # From here the request may reach the server: never fall through
             # to a second request, whatever happens.
             try:
-                data = method(**params)
+                data = method(**call_params)
             except Exception as exc:
                 return {**classify_exception(exc), **self._transport("generated_client")}
             finally:
@@ -76,14 +78,24 @@ class DirectAPIExecutor:
 
     def _load_client_call(
         self, site: SiteEntry, endpoint: EndpointInfo, params: dict
-    ) -> tuple[Any, Callable[..., Any]] | None:
-        """Resolve the generated client method for an endpoint.
+    ) -> tuple[Any, Callable[..., Any], dict[str, Any]] | None:
+        """Resolve the generated client method and its Python-named arguments.
 
         Returns None when the client cannot be used. Nothing is dispatched
         here, so the caller may safely use raw HTTP instead.
         """
         client_path = Path(site.client_module_path) if site.client_module_path else None
         if not client_path or not client_path.exists():
+            return None
+
+        # Callers pass the discovered (wire) names; generated methods take
+        # Python identifiers. An argument discovery did not record is left to
+        # raw HTTP, which forwards or rejects it (issue #41).
+        py_names = {p.name: _sanitize_name(p.name) for p in endpoint.parameters}
+        if not set(params) <= set(py_names):
+            return None
+        call_params = {py_names[name]: value for name, value in params.items()}
+        if len(call_params) != len(params):
             return None
 
         try:
@@ -103,6 +115,9 @@ class DirectAPIExecutor:
             )
             if not client_class:
                 return None
+            # A client generated before issue #42 sends the sanitised names.
+            if set(call_params) != set(params) and not getattr(module, "WIRE_NAMES", False):
+                return None
 
             kwargs: dict[str, Any] = {}
             proxy_url = self._config.proxy.get_httpx_proxy()
@@ -117,8 +132,13 @@ class DirectAPIExecutor:
                 cookies=self._auth.get_httpx_cookies(site.domain),
                 **kwargs,
             )
-            method = getattr(client, endpoint.description.replace(" ", "_").lower(), None)
-            if method is None:
+            # Same naming as the generator, so no description is needed.
+            name = _operation_id_to_method(make_operation_id(endpoint))
+            method = getattr(client, name, None)
+            # ponytail: endpoints whose IDs collide get _2, _3... suffixes in the
+            # spec and cannot be told apart here, so they use raw HTTP. Upgrade:
+            # pass the registry action name (the unique ID) into execute().
+            if method is None or hasattr(client, f"{name}_2"):
                 client.close()
                 return None
             if self._har is not None:
@@ -131,8 +151,8 @@ class DirectAPIExecutor:
                 for event, hooks in self._har.event_hooks().items():
                     http.event_hooks[event].extend(hooks)
             # Reject bad arguments now rather than after a request is built.
-            inspect.signature(method).bind(**params)
-            return client, method
+            inspect.signature(method).bind(**call_params)
+            return client, method, call_params
         except Exception:
             return None
 
