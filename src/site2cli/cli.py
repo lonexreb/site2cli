@@ -1521,6 +1521,73 @@ def screenshot(
     console.print(f"[dim]{result.width}x{result.height}, {result.format}[/dim]")
 
 
+@app.command()
+def stats(
+    site: Optional[str] = typer.Argument(
+        None,
+        help="Site key (host or host:port); all sites when omitted",
+        autocompletion=_complete_site,
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Output as JSON"),
+) -> None:
+    """Show usage metrics recorded by `run`: attempts, tiers, outcomes, latency, LLM tokens.
+
+    One attempt is one tier trying one action, so a run that falls back from the
+    API tier to the browser counts as two. Calls rejected for invalid arguments
+    are not attempts. "Successes without an LLM" counts successful attempts that
+    used zero LLM tokens; it is a count, not a cost estimate. Only site keys,
+    action names, tiers, outcomes, timings and token counts are stored.
+    """
+    registry = _get_registry()
+    key = site
+    if site is not None:
+        candidates = registry.matching_sites(site)
+        if len(candidates) > 1:
+            console.print(
+                f"[red]'{escape(site)}' matches several sites: {', '.join(candidates)}[/red]"
+            )
+            raise typer.Exit(1)
+        # No match: keep the name as typed, so a removed or never-registered
+        # site that still has recorded attempts can be read.
+        key = candidates[0] if candidates else site
+    summary = registry.metrics_summary(key)
+    if site is not None and not candidates and not summary["attempts"]:
+        console.print(f"[red]Site {escape(site)} not found.[/red]")
+        raise typer.Exit(1)
+
+    if json_output:
+        print(json.dumps(summary, indent=2))  # plain print: Rich wraps and eats brackets
+        return
+    if not summary["attempts"]:
+        console.print(
+            "[yellow]No runs recorded yet.[/yellow] Metrics are written by `site2cli run`."
+        )
+        return
+
+    console.print(f"[bold]{escape(key) if key else 'All sites'}[/bold]")
+    console.print(f"  Attempts: {summary['attempts']}")
+    console.print(
+        f"  Successes without an LLM: {summary['successes_without_llm']}"
+        f" of {summary['successes']} successful attempts"
+    )
+    console.print(
+        f"  LLM tokens: {summary['llm_input_tokens']} in, {summary['llm_output_tokens']} out"
+    )
+    tiers = Table(title="By tier")
+    tiers.add_column("Tier", style="bold")
+    tiers.add_column("Attempts")
+    tiers.add_column("Median latency (ms)")
+    for tier, count in sorted(summary["by_tier"].items()):
+        tiers.add_row(tier, str(count), f"{summary['median_latency_ms'][tier]:g}")
+    console.print(tiers)
+    outcomes = Table(title="By outcome")
+    outcomes.add_column("Outcome", style="bold")
+    outcomes.add_column("Attempts")
+    for outcome, count in sorted(summary["by_outcome"].items()):
+        outcomes.add_row(outcome, str(count))
+    console.print(outcomes)
+
+
 # --- Site Management Commands ---
 
 sites_app = typer.Typer(help="Manage discovered sites")

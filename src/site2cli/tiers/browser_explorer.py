@@ -130,6 +130,7 @@ class BrowserExplorer:
 
         max_steps = 25
         history: list[dict] = []
+        usage = {"input_tokens": 0, "output_tokens": 0}  # summed over every LLM step
         result_data: dict = {}
         # Only an explicit "done" from the agent counts as completion; an LLM
         # error, an unparseable reply or running out of steps does not.
@@ -270,6 +271,8 @@ Respond with ONLY the JSON object."""
                     max_tokens=1024,
                     messages=[{"role": "user", "content": prompt}],
                 )
+                for key in usage:
+                    usage[key] += int(getattr(getattr(response, "usage", None), key, 0) or 0)
                 text = response.content[0].text.strip()
                 # Parse JSON from response
                 import re
@@ -439,6 +442,7 @@ Respond with ONLY the JSON object."""
             "steps_taken": len(history),
             "history": history,
             "outcome": outcome,
+            "llm_usage": usage,  # the router stores this in the metrics table
         }
         if outcome != "success":
             result["error"] = result_data.get("error") or "Browser agent did not reach the goal"
