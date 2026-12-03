@@ -91,7 +91,10 @@ ORDER_PAGE = "/admin/sales/order/view/"
 class _Admin(BaseHTTPRequestHandler):
     """Pages need the session cookie or the login header; otherwise a 200 login form."""
 
+    accepts: list[str] = []
+
     def do_GET(self) -> None:  # noqa: N802
+        type(self).accepts.append(self.headers.get("Accept", ""))
         url = urlparse(self.path)
         query = parse_qs(url.query)
         logged_in = "sid=ok" in self.headers.get("Cookie", "") or self.headers.get("X-Login")
@@ -330,6 +333,16 @@ def test_stored_cookies_and_query_arguments_reach_the_page(base_url: str) -> Non
     assert code == 0
     assert out["data"]["items"] == []
     assert out["data"]["notes"] == ["We couldn't find any records."]
+
+
+def test_table_action_asks_for_html_like_a_page_navigation(base_url: str) -> None:
+    """A page request says so: servers pick a representation by Accept, and
+    trace tools recognise a navigation by it."""
+    assert _discover(base_url, "-H", "X-Login: 1").exit_code == 0
+    _Admin.accepts.clear()
+    code, _out = _run(base_url, "-H", "X-Login: 1")
+    assert code == 0
+    assert _Admin.accepts and all(a.startswith("text/html") for a in _Admin.accepts)
 
 
 def test_logged_out_page_is_auth_required_not_an_empty_table(base_url: str) -> None:
