@@ -83,9 +83,12 @@ def test_bash_splits_a_port_key_at_the_colon(registry: SiteRegistry) -> None:
 
 
 def test_completion_flags_are_enabled() -> None:
-    result = CliRunner().invoke(cli.app, ["--help"])
-    assert "--install-completion" in result.output
-    assert "--show-completion" in result.output
+    # Read the options themselves: rendered --help is coloured in CI, which
+    # splits the flag names with escape codes.
+    import typer
+
+    options = {opt for p in typer.main.get_command(cli.app).params for opt in p.opts}
+    assert {"--install-completion", "--show-completion"} <= options
 
 
 def test_site_argument_completes_to_registry_keys(registry: SiteRegistry) -> None:
