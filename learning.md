@@ -91,6 +91,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   literally. A missing path argument, one containing `/` or `\`, or one equal to `.` or `..`, is
   now rejected before dispatch, and accepted values are percent-encoded — an argument must not be
   able to change which endpoint is called.
+- **Retries need a budget the caller can see.** A rate-limited read is re-sent at most 3 times
+  within 5 seconds of waiting; a server asking for longer gets no early retry — the result comes
+  back as `rate_limited` with the parsed wait, attempts made and why it stopped. Writes are never
+  re-sent. The budget is per call, not shared across concurrent runs.
+- **Merging hides drift.** Because re-discovery keeps the first run's types and response shape,
+  a diff of "known" against "merged" shows nothing. The re-discovery diff compares against the
+  raw capture, and reports endpoints not seen this run as information, not as removals.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -120,6 +127,10 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   that collaborator gains a method: the tier raised, and the router fell through to the browser.
 - Do not exercise credential storage against the developer's real keychain; patch `keyring` with
   an in-memory dict and drive the CLI in-process.
+- A test that greps rendered `--help` passes locally and fails in CI, where Rich colours the
+  output and splits flag names with escape codes. Assert on the command's options instead.
+- Read-only code paths (shell completion) must check the registry file exists before opening it:
+  opening `SiteRegistry` creates the database.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -141,3 +152,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - `--header` is sent by the browser to every host the page contacts, third parties included.
 - Colliding operation IDs (`_2` suffixes) fall back to raw HTTP because the executor is not given
   the action name.
+- Shell completion: bash treats `:` as a word break, so nothing is offered after the colon of a
+  `host:port` site (zsh and fish are fine). Not tried in a real interactive shell.
+- Rate-limit retry ignores `X-RateLimit-*` headers and has no CLI flag; pagination (#7's second
+  part) is not started.

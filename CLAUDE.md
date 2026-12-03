@@ -25,7 +25,8 @@ src/site2cli/
 │   ├── js_client_generator.py # Zero-dep ES-module JS client (.mjs)
 │   ├── coverage_report.py  # Dark-theme HTML coverage report with gap detection
 │   ├── trace.py        # Portable Trace JSON (save_trace / load_trace) for offline replay
-│   └── table_actions.py # Register a server-rendered HTML table as a runnable action (`discover --table`)
+│   ├── table_actions.py # Register a server-rendered HTML table as a runnable action (`discover --table`)
+│   └── spec_diff.py    # What a re-discovery changed, as plain records
 ├── browser/
 │   ├── retry.py        # Async retry with delay for browser actions
 │   ├── wait.py         # Rich wait conditions (network-idle, selector, stable)
@@ -107,12 +108,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 715 unit/integration tests (no network)
+pytest                    # 778 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 721 tests (715 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 784 tests (778 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -170,6 +171,9 @@ pytest -v                 # Verbose output
 - `test_har_browser_tiers.py` — HAR recording for workflow, browser and `--session` runs (real Chromium, skips if absent)
 - `test_stored_headers.py` — `auth header set|list|remove`: keyring storage, exact host:port scoping, redaction
 - `test_table_path_params.py` — Table actions with path parameters; path arguments validated before dispatch
+- `test_rediscovery_diff.py` — What changed on a re-discovery (added endpoints, parameters, not seen this run)
+- `test_completion.py` — Shell completion of site and action names from the registry
+- `test_rate_limit_retry.py` — Bounded retry on HTTP 429: Retry-After parsing, budgets, no retry of writes
 
 
 ## Live Validation (8 Experiments)
