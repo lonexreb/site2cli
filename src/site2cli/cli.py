@@ -8,7 +8,7 @@ import contextvars
 import json
 import re
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlparse
 
 import typer
@@ -17,6 +17,9 @@ from rich.table import Table
 
 from site2cli import __version__
 from site2cli.config import extra_headers, get_config
+
+if TYPE_CHECKING:
+    from site2cli.models import EndpointInfo, ParameterInfo
 
 app = typer.Typer(
     name="site2cli",
@@ -117,6 +120,54 @@ def _run_async(coro):
             # Carry context variables (e.g. --header values) into the worker thread.
             return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result()
     return loop.run_until_complete(coro)
+
+
+def _merge_endpoints(
+    known: list[EndpointInfo], seen: list[EndpointInfo]
+) -> list[EndpointInfo]:
+    """Fold a new capture's endpoints into those earlier runs found (same site).
+
+    ``known`` endpoints keep their position and description, so their operation
+    IDs (and with them the registry action names) do not change. An endpoint is
+    the same when method and path pattern match; its parameters become the union.
+    A parameter only one run used cannot be mandatory, so it stops being required.
+    """
+    # ponytail: the first run's example values and response schema win; recording
+    # every observed example per parameter needs a list field on ParameterInfo.
+    def key(ep: EndpointInfo) -> tuple[str, str]:
+        return (ep.method.upper(), ep.path_pattern)
+
+    def optional(param: ParameterInfo) -> ParameterInfo:
+        if param.location == "path":
+            return param
+        return param.model_copy(update={"required": False})
+
+    fresh = {key(ep): ep for ep in reversed(seen)}
+    merged = []
+    for old in known:
+        new = fresh.pop(key(old), None)
+        if new is None:
+            merged.append(old)
+            continue
+        had = {(p.name, p.location) for p in old.parameters}
+        now = {(p.name, p.location) for p in new.parameters}
+        params = [p if (p.name, p.location) in now else optional(p) for p in old.parameters]
+        params += [optional(p) for p in new.parameters if (p.name, p.location) not in had]
+        update: dict = {"parameters": params}
+        old_props = (old.request_schema or {}).get("properties")
+        new_props = (new.request_schema or {}).get("properties")
+        if isinstance(old_props, dict) and isinstance(new_props, dict):
+            required = [
+                r for r in old.request_schema.get("required", [])
+                if r in new.request_schema.get("required", [])
+            ]
+            update["request_schema"] = {
+                **old.request_schema,
+                "properties": {**new_props, **old_props},
+                "required": required,
+            }
+        merged.append(old.model_copy(update=update))
+    return merged + [ep for ep in seen if fresh.get(key(ep)) is ep]
 
 
 # --- Core Commands ---
@@ -268,6 +319,20 @@ def discover(
         with console.status("[bold green]Enhancing with LLM analysis..."):
             endpoints = _run_async(analyzer.analyze_with_llm(endpoints))
 
+    # Step 3b: merge with what earlier runs on this site already know (#46).
+    # Done here rather than in the registry because the spec and both clients
+    # are generated from this endpoint list; merging only at storage would
+    # leave them describing the latest page alone.
+    registry = _get_registry()
+    previous = registry.get_site(domain)
+    known_actions = [a for a in (previous.actions if previous else []) if a.endpoint]
+    endpoints = _merge_endpoints([a.endpoint for a in known_actions], endpoints)
+    if known_actions:
+        console.print(
+            f"  Merged with {len(known_actions)} known endpoints:"
+            f" [bold]{len(endpoints)}[/bold] in total"
+        )
+
     # Step 4: Generate OpenAPI spec
     api = DiscoveredAPI(
         site_url=domain,
@@ -312,30 +377,15 @@ def discover(
     console.print(f"  Wrote coverage report to [bold]{report_path}[/bold]")
 
     # Step 6: Register site
-    registry = _get_registry()
     action_names = make_unique_operation_ids(endpoints)
-    # Captured in a browser, so each endpoint starts as an unverified HTTP
-    # candidate. Re-discovery drops old "verified" evidence but keeps an
-    # explicit browser-only requirement the user set.
-    from site2cli.models import Transport
-
-    previous = registry.get_site(domain)
-    browser_only = {
-        a.name for a in (previous.actions if previous else [])
-        if a.transport is Transport.BROWSER_REQUIRED
-    }
+    # Known actions come first in ``endpoints``, in registry order, so each one
+    # keeps its counters, tier, health and transport evidence. A newly seen
+    # endpoint was only captured in a browser: an unverified HTTP candidate.
     actions = [
-        SiteAction(
-            name=name,
-            description=ep.description,
-            tier=Tier.API,
-            endpoint=ep,
-            transport=(
-                Transport.BROWSER_REQUIRED if name in browser_only
-                else Transport.HTTP_CANDIDATE
-            ),
-        )
-        for ep, name in zip(endpoints, action_names)
+        known_actions[i].model_copy(update={"name": name, "endpoint": ep})
+        if i < len(known_actions)
+        else SiteAction(name=name, description=ep.description, tier=Tier.API, endpoint=ep)
+        for i, (ep, name) in enumerate(zip(endpoints, action_names))
     ]
     site = SiteEntry(
         domain=domain,
@@ -346,6 +396,8 @@ def discover(
         openapi_spec_path=str(spec_path.resolve()),
         client_module_path=str(client_path.resolve()),
     )
+    if previous:
+        site.discovered_at = previous.discovered_at
     registry.add_site(site)
 
     # Summary
@@ -380,12 +432,31 @@ def run(
     session: Optional[str] = typer.Option(None, "--session", help="Session name to reuse"),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL for requests"),
     header: Optional[list[str]] = typer.Option(None, "--header", "-H", help=_HEADER_HELP),
+    har: Optional[Path] = typer.Option(
+        None,
+        "--har",
+        help="Write the direct-API requests of this run as HAR 1.2 (appends to an existing HAR)",
+    ),
+    har_keep_secrets: bool = typer.Option(
+        False, "--har-keep-secrets", help="Do not redact cookies, auth headers and tokens in --har"
+    ),
 ) -> None:
     """Execute a discovered action on a site."""
     from site2cli.router import Router
 
     headers = _parse_headers(header)
     extra_headers.set(headers)
+    recorder = None
+    if har:
+        from site2cli.har import HarRecorder
+
+        if session:
+            # A session run executes inside the daemon, which this process cannot observe.
+            raise typer.BadParameter("--har cannot be combined with --session yet")
+        try:
+            recorder = HarRecorder(har, redact=not har_keep_secrets)
+        except (ValueError, OSError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--har") from exc
 
     config = get_config()
     if no_headless:
@@ -396,7 +467,7 @@ def run(
         config.proxy.url = proxy
 
     registry = _get_registry()
-    router = Router(registry)
+    router = Router(registry, har=recorder)
 
     # Parse key=value params
     param_dict = {}
@@ -421,6 +492,17 @@ def run(
             )
         else:
             result = _run_async(router.execute(domain, action, param_dict))
+
+    if recorder is not None:
+        recorder.save()
+        if isinstance(result, dict):
+            result = {**result, "har_path": str(recorder.path), "har_entries": recorder.recorded}
+        if not recorder.recorded:
+            # Only the direct-API tier is recorded; say so rather than imply a capture.
+            Console(stderr=True).print(
+                "[yellow]--har: no direct-API request was made; "
+                "workflow and browser tiers are not recorded[/yellow]"
+            )
 
     if isinstance(result, dict) and "error" in result and "available_actions" in result:
         console.print(f"[red]{result['error']}[/red]")
