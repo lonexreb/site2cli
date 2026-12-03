@@ -2,17 +2,56 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qsl, urlparse
 
+from site2cli.discovery.analyzer import _normalize_path
 from site2cli.discovery.spec_generator import make_unique_operation_ids
 from site2cli.models import EndpointInfo, ParameterInfo, SiteAction, SiteEntry, Tier
 from site2cli.outcome import Outcome
 from site2cli.registry import SiteRegistry
 from site2cli.tiers.direct_api import DirectAPIExecutor
 
+# Magento-style /key/value/ pairs: the key names the parameter (order_id/230, id/353).
+_ID_KEY = re.compile(r"(?:[a-z0-9]+_)*id", re.IGNORECASE)
+
 
 class TableDiscoveryError(Exception):
     """The page could not be registered; nothing was written."""
+
+
+def _parameterise(path: str, taken: set[str]) -> tuple[str, dict[str, str], str]:
+    """Turn id-like segments of ``path`` into ``{name}`` placeholders (#71).
+
+    Uses the analyzer's normaliser, so a table page and a JSON endpoint agree on
+    what is an id (numbers, UUIDs, ObjectIDs); words are never parameterised.
+    Returns the pattern, the values found, and the path the action is named
+    after: a ``key/value`` pair is left out of it, so the name carries no id.
+    ``taken`` are names already used by the URL's query parameters.
+    """
+    # ponytail: only a key that is "id" or ends in "_id" names its parameter;
+    # other ids are id, id_2, ... A filter held in a path segment that is not
+    # id-like (Magento's base64 /filter/<blob>/) stays literal. Upgrade: let the
+    # caller mark a segment, e.g. discover --table --path-param filter.
+    raw = path.split("/")
+    normalised = _normalize_path(path).split("/")
+    pattern, label = list(raw), list(raw)
+    values: dict[str, str] = {}
+    for i, segment in enumerate(raw):
+        if len(normalised) != len(raw) or normalised[i] != "{id}" or segment == "{id}":
+            continue
+        paired = i > 0 and _ID_KEY.fullmatch(raw[i - 1]) is not None
+        base = raw[i - 1] if paired else "id"
+        name, n = base, 1
+        while name in values or name in taken:
+            n += 1
+            name = f"{base}_{n}"
+        values[name] = segment
+        pattern[i] = f"{{{name}}}"
+        if paired and name == base:
+            label[i - 1] = label[i] = ""
+    named_after = re.sub(r"/{2,}", "/", "/".join(label))
+    return "/".join(pattern), values, named_after
 
 
 async def discover_table_action(
@@ -24,15 +63,23 @@ async def discover_table_action(
     proxy, outcome classification), so a page that registers is a page that runs.
     Returns the stored action and the rows of this first fetch.
     """
-    # ponytail: the path is stored literally, so a page per record
-    # (/order/view/order_id/300/) is one action per record. Upgrade: accept a
-    # {placeholder} in the URL plus an example value to fetch at discovery.
     parsed = urlparse(url)
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    path = parsed.path or "/"
+    pattern, path_values, named_after = _parameterise(path, set(query))
     endpoint = EndpointInfo(
         method="GET",
-        path_pattern=parsed.path or "/",
-        parameters=[ParameterInfo(name=k, location="query", example=v) for k, v in query.items()],
+        path_pattern=pattern,
+        parameters=[
+            *(
+                ParameterInfo(name=k, location="path", required=True, example=v)
+                for k, v in path_values.items()
+            ),
+            *(ParameterInfo(name=k, location="query", example=v) for k, v in query.items()),
+        ],
+        # The operation ID is built from the description when there is one, so
+        # the name survives a later full discover, which recomputes every ID.
+        description=f"GET {named_after}" if named_after != path else "",
         response_content_type="text/html",
         # "candidates" asks this one fetch for the tables not chosen; it is not stored.
         html_table={"select": "" if select == "auto" else select, "columns": [], "candidates": 1},
@@ -44,7 +91,7 @@ async def discover_table_action(
             domain=domain, base_url=base_url, description=f"Auto-discovered API for {domain}"
         )
 
-    result = await DirectAPIExecutor().execute(site, endpoint, query)
+    result = await DirectAPIExecutor().execute(site, endpoint, {**query, **path_values})
     if result.get("outcome") != Outcome.SUCCESS.value:
         raise TableDiscoveryError(
             f"No table registered ({result.get('outcome')}): {result.get('error')}"

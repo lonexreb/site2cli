@@ -8,6 +8,7 @@ import inspect
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -192,10 +193,21 @@ class DirectAPIExecutor:
         query_params = {}
         body_params = {}
         for p in endpoint.parameters:
-            if p.name in params:
-                if p.location == "path":
-                    url = url.replace(f"{{{p.name}}}", str(params[p.name]))
-                elif p.location == "query":
+            placeholder = f"{{{p.name}}}"
+            if p.location == "path" and placeholder in url:
+                # A placeholder left in the URL, or a value that adds a path
+                # segment, would be a successful request to the wrong page (#71).
+                value = str(params[p.name]) if p.name in params else None
+                if value is None:
+                    return _invalid_arguments(f"Missing required path argument: {p.name}")
+                if not value or value in (".", "..") or "/" in value or "\\" in value:
+                    return _invalid_arguments(
+                        f"Invalid value for path argument {p.name}: {value!r}"
+                        " (must be one non-empty path segment)"
+                    )
+                url = url.replace(placeholder, quote(value, safe=""))
+            elif p.name in params:
+                if p.location == "query":
                     query_params[p.name] = params[p.name]
                 elif p.location == "body":
                     body_params[p.name] = params[p.name]
@@ -207,12 +219,7 @@ class DirectAPIExecutor:
             query_params.update({name: params[name] for name in unknown})
         elif unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
-            return {
-                "outcome": Outcome.FAILED.value,
-                "error": f"Unknown argument(s): {', '.join(unknown)}. Known: {known}",
-                "dispatched": False,  # rejected before any request was built
-                "invalid_arguments": True,
-            }
+            return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
 
         headers = self._headers(site, expects_json)
         cookies = self._auth.get_httpx_cookies(site.domain)
@@ -249,6 +256,16 @@ class DirectAPIExecutor:
     def _transport(self, name: str) -> dict:
         """Non-secret description of how the request was sent."""
         return {"transport": name, "via_proxy": bool(self._config.proxy.get_httpx_proxy())}
+
+
+def _invalid_arguments(error: str) -> dict:
+    """A caller error, rejected before any request was built."""
+    return {
+        "outcome": Outcome.FAILED.value,
+        "error": error,
+        "dispatched": False,
+        "invalid_arguments": True,
+    }
 
 
 def _expects_json(endpoint: EndpointInfo) -> bool:
