@@ -17,7 +17,9 @@ from typing import Any
 import httpx
 
 from site2cli import __version__
+from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers
+from site2cli.registry import site_key
 
 REDACTED = "[redacted]"
 _SECRET_NAME = re.compile(
@@ -96,7 +98,7 @@ class HarRecorder:
                 # ponytail: cookies are not parsed into the cookies arrays; the
                 # (redacted) Cookie/Set-Cookie headers are the only record.
                 "cookies": [],
-                "headers": self._headers(request.headers),
+                "headers": self._headers(request.headers, request.url),
                 "queryString": [{"name": k, "value": v} for k, v in query],
                 "headersSize": -1,
                 "bodySize": 0,
@@ -141,7 +143,7 @@ class HarRecorder:
             "statusText": response.reason_phrase,
             "httpVersion": response.http_version,
             "cookies": [],
-            "headers": self._headers(response.headers),
+            "headers": self._headers(response.headers, response.request.url),
             # Response bodies are not written: only their size and type.
             "content": {
                 "size": size,
@@ -155,9 +157,13 @@ class HarRecorder:
     def _value(self, name: str, value: str) -> str:
         return REDACTED if self._redact and _SECRET_NAME.search(name) else value
 
-    def _headers(self, headers: httpx.Headers) -> list[dict[str, str]]:
-        # A header given with --header is a credential whatever it is called.
-        extra = {name.lower() for name in extra_headers.get()} if self._redact else set()
+    def _headers(self, headers: httpx.Headers, url: httpx.URL) -> list[dict[str, str]]:
+        # A header given with --header, or stored for this site with
+        # `auth header set`, is a credential whatever it is called.
+        extra: set[str] = set()
+        if self._redact:
+            stored = AuthManager().header_names(site_key(str(url)))
+            extra = {name.lower() for name in [*extra_headers.get(), *stored]}
         return [
             {"name": k, "value": REDACTED if k.lower() in extra else self._value(k, v)}
             for k, v in headers.multi_items()

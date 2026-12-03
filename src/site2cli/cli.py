@@ -85,7 +85,8 @@ def _browser_options(headless: bool, profile: str | None, proxy: str | None) -> 
 
 _HEADER_HELP = (
     'Extra request header as "Name: value" (repeatable). Sent with every request, '
-    "including browser requests to other hosts; never saved."
+    "including browser requests to other hosts; never saved. To set one once for a "
+    "site, and only that site: site2cli auth header set."
 )
 
 
@@ -758,15 +759,25 @@ def scrape(
         site2cli scrape https://example.com --format text
         site2cli scrape https://example.com --format html --full-page
     """
+    from site2cli.auth.manager import AuthManager
     from site2cli.content.converter import fetch_and_convert
+    from site2cli.registry import site_key
 
+    headers = _parse_headers(header)
+    explicit = {name.lower() for name in headers}
+    stored = {  # set once with `auth header set`; --header of the same name wins
+        name: value
+        for name, value in AuthManager().get_headers(site_key(url)).items()
+        if name.lower() not in explicit
+    }
     with console.status("[bold green]Fetching and converting..."):
         result = fetch_and_convert(
             url,
             output_format=output_format,
             main_content_only=main_content,
             proxy=proxy,
-            headers=_parse_headers(header),
+            headers=headers,
+            site_headers=stored,
         )
 
     content = result["content"]
@@ -1524,8 +1535,80 @@ def auth_logout(domain: str = typer.Argument(help="Site domain")) -> None:
     """Clear stored authentication for a site."""
     from site2cli.auth.manager import AuthManager
 
-    AuthManager().clear_auth(domain)
+    auth = AuthManager()
+    auth.clear_auth(domain)
+    auth.clear_headers(_header_site(domain))
     console.print(f"[green]Cleared auth for {domain}[/green]")
+
+
+auth_header_app = typer.Typer(help="Request headers sent to one site on every command")
+auth_app.add_typer(auth_header_app, name="header")
+
+
+def _header_site(site: str) -> str:
+    """Key that stored headers use: where the site's requests go (host or host:port)."""
+    from site2cli.registry import site_key
+
+    if "://" in site:
+        return site_key(site)
+    entry = _get_registry().get_site(site)
+    return site_key(entry.base_url) if entry else site.lower()
+
+
+@auth_header_app.command("set")
+def auth_header_set(
+    site: str = typer.Argument(help="Site key (host or host:port) or URL"),
+    header: Optional[str] = typer.Argument(
+        None, help='Header as "Name: value"; prompted for (hidden) when omitted'
+    ),
+) -> None:
+    """Store a request header for a site, in the system keyring.
+
+    It is then sent with every discover, run, scrape and MCP request to that
+    site, and only to that host and port. --header of the same name wins.
+    """
+    from site2cli.auth.manager import AuthManager
+
+    if header is None:
+        header = typer.prompt("Header (Name: value)", hide_input=True)
+    try:
+        ((name, value),) = _parse_headers([header]).items()
+    except typer.BadParameter as exc:
+        raise typer.BadParameter(exc.message, param_hint="HEADER") from None
+    key = _header_site(site)
+    AuthManager().store_header(key, name, value)
+    console.print(f"[green]Stored header {escape(name)} for {escape(key)}[/green]")
+
+
+@auth_header_app.command("list")
+def auth_header_list(
+    site: str = typer.Argument(help="Site key (host or host:port) or URL"),
+) -> None:
+    """List the names of the headers stored for a site. Values are never shown."""
+    from site2cli.auth.manager import AuthManager
+
+    key = _header_site(site)
+    names = AuthManager().header_names(key)
+    if not names:
+        console.print(f"No headers stored for {escape(key)}")
+        return
+    for name in names:
+        print(name)
+
+
+@auth_header_app.command("remove")
+def auth_header_remove(
+    site: str = typer.Argument(help="Site key (host or host:port) or URL"),
+    name: str = typer.Argument(help="Header name"),
+) -> None:
+    """Remove a stored header from a site."""
+    from site2cli.auth.manager import AuthManager
+
+    key = _header_site(site)
+    if not AuthManager().remove_header(key, name):
+        console.print(f"[red]No header {escape(name)} stored for {escape(key)}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[green]Removed header {escape(name)} from {escape(key)}[/green]")
 
 
 # --- Profile Commands ---

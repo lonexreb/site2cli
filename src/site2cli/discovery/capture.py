@@ -157,6 +157,14 @@ class TrafficCapture:
             # --header values may be secrets: keep them out of the capture, and
             # so out of the trace, spec and client built from it.
             hidden = {name.lower() for name in extra_headers.get()}
+            # Same for headers stored with `auth header set`, per destination.
+            from site2cli.auth.manager import AuthManager
+            from site2cli.registry import site_key
+
+            stored = {
+                site: {name.lower() for name in names}
+                for site, names in AuthManager().header_index().items()
+            }
 
             def on_request_will_be_sent(params: dict) -> None:
                 req = params.get("request", {})
@@ -164,10 +172,11 @@ class TrafficCapture:
                 if not self._note_request(url):
                     return
                 request_id = params.get("requestId", "")
+                secret = hidden | stored.get(site_key(url), set())
                 headers = [
                     CapturedHeader(name=k, value=v)
                     for k, v in req.get("headers", {}).items()
-                    if k.lower() not in hidden
+                    if k.lower() not in secret
                 ]
                 body = params.get("request", {}).get("postData")
                 ct = req.get("headers", {}).get("Content-Type") or req.get(

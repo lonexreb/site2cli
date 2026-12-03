@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -67,6 +68,69 @@ class AuthManager:
                 _OLD_KEYRING_SERVICE, f"{domain}:token:{token_type}"
             )
         return token
+
+    # --- Stored request headers (issue #48) ---
+    # Values are credentials and live in the keyring. The names are kept in a
+    # small index file because a keyring cannot be listed, and so that a site
+    # without stored headers never costs a keyring call.
+    # ponytail: the index is rewritten whole and unlocked; two concurrent
+    # `auth header set` calls can lose one name. Lock the file if that matters.
+
+    def header_index(self) -> dict[str, list[str]]:
+        """Header names stored per site key. Names only, never values."""
+        path = self._credentials_dir / "headers.json"
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_header_names(self, site: str, names: list[str]) -> None:
+        index = {k: v for k, v in self.header_index().items() if k != site}
+        if names:
+            index[site] = sorted(names, key=str.lower)
+        (self._credentials_dir / "headers.json").write_text(
+            json.dumps(index, indent=2), encoding="utf-8"
+        )
+
+    def header_names(self, site: str) -> list[str]:
+        """Names of the headers stored for a site key (``host`` or ``host:port``)."""
+        return list(self.header_index().get(site, []))
+
+    def store_header(self, site: str, name: str, value: str) -> None:
+        """Store a request header to send to this site, and only this site."""
+        keyring.set_password(KEYRING_SERVICE, f"{site}:header:{name.lower()}", value)
+        others = [n for n in self.header_names(site) if n.lower() != name.lower()]
+        self._write_header_names(site, [*others, name])
+
+    def get_headers(self, site: str) -> dict[str, str]:
+        """Stored headers for exactly this site key; another port is another site."""
+        headers: dict[str, str] = {}
+        for name in self.header_names(site):
+            value = keyring.get_password(KEYRING_SERVICE, f"{site}:header:{name.lower()}")
+            if value is not None:
+                headers[name] = value
+        return headers
+
+    def remove_header(self, site: str, name: str) -> bool:
+        """Remove one stored header. Returns False when it was not stored."""
+        names = self.header_names(site)
+        kept = [n for n in names if n.lower() != name.lower()]
+        if len(kept) == len(names):
+            return False
+        try:
+            keyring.delete_password(KEYRING_SERVICE, f"{site}:header:{name.lower()}")
+        except keyring.errors.PasswordDeleteError:
+            pass
+        self._write_header_names(site, kept)
+        return True
+
+    def clear_headers(self, site: str) -> None:
+        """Remove every stored header of a site."""
+        for name in self.header_names(site):
+            self.remove_header(site, name)
 
     def get_auth_headers(self, domain: str, auth_type: AuthType) -> dict[str, str]:
         """Get authentication headers for a domain based on auth type."""
@@ -135,8 +199,6 @@ class AuthManager:
                 KEYRING_SERVICE, f"{domain}:token:refresh", token_data.refresh_token
             )
         # Metadata to JSON
-        import json
-
         meta = {
             "expires_at": token_data.expires_at,
             "scope": token_data.scope,
@@ -149,8 +211,6 @@ class AuthManager:
 
     def get_oauth_token(self, domain: str) -> OAuthTokenData | None:
         """Reconstruct OAuthTokenData from keyring + metadata."""
-        import json
-
         from site2cli.models import OAuthTokenData
 
         access_token = self.get_token(domain, "bearer")
@@ -224,6 +284,7 @@ class AuthManager:
             except keyring.errors.PasswordDeleteError:
                 pass
         self._cookie_mgr.clear(domain)
+        self.clear_headers(domain)
         # Clean up OAuth metadata
         for pattern in [f"{domain}.oauth_meta.json", f"{domain}.oauth.json"]:
             meta_file = self._credentials_dir / pattern

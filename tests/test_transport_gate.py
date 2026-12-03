@@ -36,6 +36,9 @@ class _NoAuth:
     def get_auth_headers(self, *a: object) -> dict:
         return {}
 
+    def get_headers(self, *a: object) -> dict:
+        return {}
+
     def get_httpx_cookies(self, *a: object) -> None:
         return None
 

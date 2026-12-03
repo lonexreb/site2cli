@@ -25,6 +25,7 @@ from site2cli.outcome import (
     classify_response,
     shape_failure,
 )
+from site2cli.registry import site_key
 
 
 class DirectAPIExecutor:
@@ -167,7 +168,10 @@ class DirectAPIExecutor:
 
     def _headers(self, site: SiteEntry, expects_json: bool) -> dict[str, str]:
         headers = dict(self._auth.get_auth_headers(site.domain, site.auth_type))
-        headers.update(extra_headers.get())  # --header wins over stored auth
+        # Headers stored once with `auth header set` (#48), keyed by where the
+        # request goes: another port on the same host is another site.
+        headers.update(self._auth.get_headers(site_key(site.base_url)))
+        headers.update(extra_headers.get())  # --header wins over anything stored
         if expects_json:
             # Endpoints that serve both a page and data pick by Accept; httpx's
             # default "*/*" gets the HTML page.
