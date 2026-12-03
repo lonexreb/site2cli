@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from site2cli.auth.manager import AuthManager
-from site2cli.config import get_config
+from site2cli.config import extra_headers, get_config
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
 from site2cli.discovery.spec_generator import make_operation_id
 from site2cli.har import HarRecorder
@@ -158,6 +158,7 @@ class DirectAPIExecutor:
 
     def _headers(self, site: SiteEntry, expects_json: bool) -> dict[str, str]:
         headers = dict(self._auth.get_auth_headers(site.domain, site.auth_type))
+        headers.update(extra_headers.get())  # --header wins over stored auth
         if expects_json:
             # Endpoints that serve both a page and data pick by Accept; httpx's
             # default "*/*" gets the HTML page.

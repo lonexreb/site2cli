@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from site2cli import __version__
+from site2cli.config import extra_headers
 
 REDACTED = "[redacted]"
 _SECRET_NAME = re.compile(
@@ -155,7 +156,12 @@ class HarRecorder:
         return REDACTED if self._redact and _SECRET_NAME.search(name) else value
 
     def _headers(self, headers: httpx.Headers) -> list[dict[str, str]]:
-        return [{"name": k, "value": self._value(k, v)} for k, v in headers.multi_items()]
+        # A header given with --header is a credential whatever it is called.
+        extra = {name.lower() for name in extra_headers.get()} if self._redact else set()
+        return [
+            {"name": k, "value": REDACTED if k.lower() in extra else self._value(k, v)}
+            for k, v in headers.multi_items()
+        ]
 
     def _body(self, body: bytes, mime: str) -> str:
         text = body.decode("utf-8", errors="replace")

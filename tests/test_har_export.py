@@ -207,3 +207,26 @@ def test_cli_run_har_refuses_bad_targets_before_sending(base_url: str, tmp_path:
     assert in_session.exit_code == 2
     assert not_har.read_text() == '{"mine": true}'
     assert _Api.hits == 0
+
+
+def test_header_given_on_the_command_line_is_redacted_whatever_its_name(
+    base_url: str, tmp_path: Path
+) -> None:
+    from site2cli.config import extra_headers
+
+    _register(base_url)
+    out = tmp_path / "network.har"
+    try:
+        result = CliRunner().invoke(
+            cli.app,
+            ["run", "local.test", "orders", "--json", "--har", str(out)]
+            + ["-H", "X-Door: KNOCK-SECRET"],
+        )
+    finally:
+        extra_headers.set({})  # CliRunner runs in this process
+    assert result.exit_code == 0, result.output
+    sent = json.loads(out.read_text())["log"]["entries"][0]["request"]["headers"]
+    assert {"name": "x-door", "value": REDACTED} in [
+        {"name": h["name"].lower(), "value": h["value"]} for h in sent
+    ]
+    assert "KNOCK-SECRET" not in out.read_text()

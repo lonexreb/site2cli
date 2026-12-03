@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
 from pathlib import Path
 
 from pydantic import BaseModel, Field
+
+# Extra request headers for the current command (issue #48), read by the
+# browser context factory, the direct-API tier and discovery. Values may be
+# secrets: they live in memory only and are never written to the config file,
+# registry, spec or trace.
+extra_headers: ContextVar[dict[str, str]] = ContextVar("site2cli_extra_headers", default={})
 
 
 def _default_data_dir() -> Path:
