@@ -37,13 +37,21 @@ class Router:
         domain: str,
         action_name: str,
         params: dict,
+        *,
+        all_pages: bool = False,
     ) -> dict:
         """Execute an action using the best available tier.
 
         Tries tiers in order: API (3) → Workflow (2) → Browser (1).
         Falls back to lower tiers on failure.
+
+        With ``all_pages`` only the direct-API tier runs (no other tier can
+        paginate). The whole walk is one ``run``: it counts as one success or
+        one failure of the action, however many pages were fetched.
         """
         site = self._registry.get_site(domain)
+        if not site and all_pages:
+            return _no_all_pages(f"'{domain}' is not a discovered site")
         if not site:
             candidates = self._registry.matching_sites(domain)
             if len(candidates) > 1:
@@ -73,11 +81,21 @@ class Router:
         # Try the action's current tier, then fall back
         failures: list[dict] = []
         browser_only = action.transport is Transport.BROWSER_REQUIRED
-        for tier in _tier_fallback_order(action.tier):
+        tiers = _tier_fallback_order(action.tier)
+        if all_pages:
+            if browser_only or action.endpoint is None:
+                return _no_all_pages(f"{domain}/{action.name} has no direct-API endpoint")
+            tiers = [Tier.API]
+        for tier in tiers:
             if tier is Tier.API and browser_only:
                 continue  # explicit requirement; survives any success count
             try:
-                result = await self._execute_tier(site, action, tier, params)
+                if all_pages:
+                    result = await self._direct_api.execute_all_pages(
+                        site, action.endpoint, params
+                    )
+                else:
+                    result = await self._execute_tier(site, action, tier, params)
             except (TierUnavailableError, ImportError):
                 # ImportError: an optional dependency (e.g. Playwright) is absent.
                 continue  # Nothing was dispatched; not a failure of the action.
@@ -189,6 +207,16 @@ class Router:
                 new_tier = Tier.API
 
             self._registry.update_action_tier(domain, action.name, new_tier)
+
+
+def _no_all_pages(why: str) -> dict:
+    """`--all-pages` refused before anything was dispatched."""
+    return failure(
+        Outcome.FAILED,
+        f"--all-pages needs a discovered direct-API action: {why}",
+        dispatched=False,
+        invalid_arguments=True,
+    )
 
 
 def _may_use_direct_http(action: SiteAction) -> bool:

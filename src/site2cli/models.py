@@ -135,6 +135,10 @@ class EndpointInfo(BaseModel):
     # Set for a page whose rows live in an HTML table (issue #50):
     # {"select": "" | "<index>" | "<id or class>", "columns": [...seen at discovery]}.
     html_table: dict | None = None
+    # How `run --all-pages` walks this collection, detected at discovery (issue #7):
+    # {"style": "page" | "offset", "param": "<query parameter>", "size_param": "<if seen>"}
+    # or {"style": "link"} for an RFC 8288 `Link: <...>; rel="next"` response header.
+    pagination: dict | None = None
 
 
 class DiscoveredAPI(BaseModel):
