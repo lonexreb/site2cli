@@ -6,7 +6,7 @@ import asyncio
 import atexit
 import json
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlparse
 
 import typer
@@ -15,6 +15,9 @@ from rich.table import Table
 
 from site2cli import __version__
 from site2cli.config import get_config
+
+if TYPE_CHECKING:
+    from site2cli.models import EndpointInfo, ParameterInfo
 
 app = typer.Typer(
     name="site2cli",
@@ -92,6 +95,54 @@ def _run_async(coro):
         with concurrent.futures.ThreadPoolExecutor() as pool:
             return pool.submit(asyncio.run, coro).result()
     return loop.run_until_complete(coro)
+
+
+def _merge_endpoints(
+    known: list[EndpointInfo], seen: list[EndpointInfo]
+) -> list[EndpointInfo]:
+    """Fold a new capture's endpoints into those earlier runs found (same site).
+
+    ``known`` endpoints keep their position and description, so their operation
+    IDs (and with them the registry action names) do not change. An endpoint is
+    the same when method and path pattern match; its parameters become the union.
+    A parameter only one run used cannot be mandatory, so it stops being required.
+    """
+    # ponytail: the first run's example values and response schema win; recording
+    # every observed example per parameter needs a list field on ParameterInfo.
+    def key(ep: EndpointInfo) -> tuple[str, str]:
+        return (ep.method.upper(), ep.path_pattern)
+
+    def optional(param: ParameterInfo) -> ParameterInfo:
+        if param.location == "path":
+            return param
+        return param.model_copy(update={"required": False})
+
+    fresh = {key(ep): ep for ep in reversed(seen)}
+    merged = []
+    for old in known:
+        new = fresh.pop(key(old), None)
+        if new is None:
+            merged.append(old)
+            continue
+        had = {(p.name, p.location) for p in old.parameters}
+        now = {(p.name, p.location) for p in new.parameters}
+        params = [p if (p.name, p.location) in now else optional(p) for p in old.parameters]
+        params += [optional(p) for p in new.parameters if (p.name, p.location) not in had]
+        update: dict = {"parameters": params}
+        old_props = (old.request_schema or {}).get("properties")
+        new_props = (new.request_schema or {}).get("properties")
+        if isinstance(old_props, dict) and isinstance(new_props, dict):
+            required = [
+                r for r in old.request_schema.get("required", [])
+                if r in new.request_schema.get("required", [])
+            ]
+            update["request_schema"] = {
+                **old.request_schema,
+                "properties": {**new_props, **old_props},
+                "required": required,
+            }
+        merged.append(old.model_copy(update=update))
+    return merged + [ep for ep in seen if fresh.get(key(ep)) is ep]
 
 
 # --- Core Commands ---
@@ -239,6 +290,20 @@ def discover(
         with console.status("[bold green]Enhancing with LLM analysis..."):
             endpoints = _run_async(analyzer.analyze_with_llm(endpoints))
 
+    # Step 3b: merge with what earlier runs on this site already know (#46).
+    # Done here rather than in the registry because the spec and both clients
+    # are generated from this endpoint list; merging only at storage would
+    # leave them describing the latest page alone.
+    registry = _get_registry()
+    previous = registry.get_site(domain)
+    known_actions = [a for a in (previous.actions if previous else []) if a.endpoint]
+    endpoints = _merge_endpoints([a.endpoint for a in known_actions], endpoints)
+    if known_actions:
+        console.print(
+            f"  Merged with {len(known_actions)} known endpoints:"
+            f" [bold]{len(endpoints)}[/bold] in total"
+        )
+
     # Step 4: Generate OpenAPI spec
     api = DiscoveredAPI(
         site_url=domain,
@@ -283,30 +348,15 @@ def discover(
     console.print(f"  Wrote coverage report to [bold]{report_path}[/bold]")
 
     # Step 6: Register site
-    registry = _get_registry()
     action_names = make_unique_operation_ids(endpoints)
-    # Captured in a browser, so each endpoint starts as an unverified HTTP
-    # candidate. Re-discovery drops old "verified" evidence but keeps an
-    # explicit browser-only requirement the user set.
-    from site2cli.models import Transport
-
-    previous = registry.get_site(domain)
-    browser_only = {
-        a.name for a in (previous.actions if previous else [])
-        if a.transport is Transport.BROWSER_REQUIRED
-    }
+    # Known actions come first in ``endpoints``, in registry order, so each one
+    # keeps its counters, tier, health and transport evidence. A newly seen
+    # endpoint was only captured in a browser: an unverified HTTP candidate.
     actions = [
-        SiteAction(
-            name=name,
-            description=ep.description,
-            tier=Tier.API,
-            endpoint=ep,
-            transport=(
-                Transport.BROWSER_REQUIRED if name in browser_only
-                else Transport.HTTP_CANDIDATE
-            ),
-        )
-        for ep, name in zip(endpoints, action_names)
+        known_actions[i].model_copy(update={"name": name, "endpoint": ep})
+        if i < len(known_actions)
+        else SiteAction(name=name, description=ep.description, tier=Tier.API, endpoint=ep)
+        for i, (ep, name) in enumerate(zip(endpoints, action_names))
     ]
     site = SiteEntry(
         domain=domain,
@@ -317,6 +367,8 @@ def discover(
         openapi_spec_path=str(spec_path.resolve()),
         client_module_path=str(client_path.resolve()),
     )
+    if previous:
+        site.discovered_at = previous.discovered_at
     registry.add_site(site)
 
     # Summary
