@@ -1,0 +1,96 @@
+"""What a re-discovery changed about a site's known endpoints (issue #13).
+
+Re-discovery merges (issue #46): nothing is ever removed, so there is no
+"removed" record. A known endpoint the run did not see is reported as
+information only; the page may simply not have called it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from site2cli.models import EndpointInfo
+
+ADDED = "added"
+PARAM_ADDED = "param_added"
+PARAM_CHANGED = "param_changed"
+RESPONSE_CHANGED = "response_changed"
+NOT_SEEN = "not_seen"
+
+
+@dataclass(frozen=True)
+class EndpointChange:
+    kind: str
+    method: str
+    path: str
+    detail: str
+
+
+def _key(ep: EndpointInfo) -> tuple[str, str]:
+    return (ep.method.upper(), ep.path_pattern)
+
+
+def _response_keys(ep: EndpointInfo) -> set[str] | None:
+    props = (ep.response_schema or {}).get("properties")
+    return set(props) if isinstance(props, dict) else None
+
+
+def diff_endpoints(
+    known: list[EndpointInfo], merged: list[EndpointInfo], seen: list[EndpointInfo]
+) -> list[EndpointChange]:
+    """Compare what was ``known`` with the ``merged`` result and this run's ``seen``.
+
+    Records come in ``merged`` order, the not-seen ones last.
+    """
+    before = {_key(ep): ep for ep in known}
+    this_run = {_key(ep): ep for ep in reversed(seen)}  # first occurrence wins, as in the merge
+    changes: list[EndpointChange] = []
+    for ep in merged:
+        method, path = _key(ep)
+        old = before.get((method, path))
+        if old is None:
+            changes.append(EndpointChange(ADDED, method, path, "new endpoint"))
+            continue
+        new = this_run.get((method, path))
+        if new is None:
+            continue
+        had = {(p.name, p.location): p for p in old.parameters}
+        fresh = {(p.name, p.location): p for p in new.parameters}
+        for param in ep.parameters:
+            ident = (param.name, param.location)
+            was = had.get(ident)
+            need = "required" if param.required else "optional"
+            if was is None:
+                detail = f'added param "{param.name}" ({need})'
+                changes.append(EndpointChange(PARAM_ADDED, method, path, detail))
+                continue
+            if was.required != param.required:
+                detail = f'param "{param.name}" is now {need}'
+                changes.append(EndpointChange(PARAM_CHANGED, method, path, detail))
+            now = fresh.get(ident)
+            if now is not None and now.param_type != was.param_type:
+                # The merge keeps the stored type; this only reports the disagreement.
+                detail = (
+                    f'param "{param.name}" looked like {now.param_type} this run'
+                    f" (stored as {was.param_type})"
+                )
+                changes.append(EndpointChange(PARAM_CHANGED, method, path, detail))
+        # ponytail: response changes are top-level key names of a JSON object only;
+        # arrays, nested objects and value types need a recursive schema diff. The
+        # merge keeps the stored schema, so the same difference shows on every run.
+        old_keys, new_keys = _response_keys(old), _response_keys(new)
+        if old_keys is not None and new_keys is not None and old_keys != new_keys:
+            parts = []
+            if new_keys - old_keys:
+                parts.append("new keys " + ", ".join(sorted(new_keys - old_keys)))
+            if old_keys - new_keys:
+                parts.append("missing keys " + ", ".join(sorted(old_keys - new_keys)))
+            detail = "response this run: " + "; ".join(parts)
+            changes.append(EndpointChange(RESPONSE_CHANGED, method, path, detail))
+    changes += [
+        EndpointChange(NOT_SEEN, *_key(ep), "known, not seen this run")
+        for ep in known
+        # A table action is fetched from its page, never seen in captured traffic.
+        if _key(ep) not in this_run and not ep.html_table
+    ]
+    return changes
