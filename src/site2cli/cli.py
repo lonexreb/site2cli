@@ -21,6 +21,7 @@ from site2cli.config import extra_headers, get_config
 from site2cli.models import CaptureStats
 
 if TYPE_CHECKING:
+    from site2cli.discovery.spec_diff import EndpointChange
     from site2cli.models import EndpointInfo, ParameterInfo
 
 app = typer.Typer(
@@ -177,6 +178,25 @@ def _print_capture_stats(stats: CaptureStats) -> None:
             f"    dropped ({labels.get(d.reason, d.reason)}, "
             f"{escape(d.content_type or 'no content type')}): {escape(d.url[:200])}",
             soft_wrap=True,
+        )
+
+
+def _print_rediscovery_diff(domain: str, changes: list[EndpointChange]) -> None:
+    """Say what a re-discovery changed about a known site (issue #13)."""
+    marks = {"added": "[green]+[/green]", "not_seen": "[dim]?[/dim]"}
+    unseen = sum(c.kind == "not_seen" for c in changes)
+    changed = len(changes) - unseen
+    summary = f"{changed} change{'s' * (changed != 1)}" if changed else "no changes"
+    if unseen:
+        summary += f", {unseen} known endpoint{'s' * (unseen != 1)} not seen this run"
+    console.print(f"  Re-discovered {escape(domain)}: {summary}", soft_wrap=True)
+    for c in changes:
+        detail = f" ({c.detail})" if c.kind in marks else f": {c.detail}"
+        console.print(
+            f"    {marks.get(c.kind, '[yellow]~[/yellow]')} {c.method}"
+            f" {escape(c.path + detail)}",
+            soft_wrap=True,
+            highlight=False,
         )
 
 
@@ -481,11 +501,18 @@ def discover(
     if previous and previous.domain != domain:
         previous = None  # a bare host can resolve to another port's site (#44)
     known_actions = [a for a in (previous.actions if previous else []) if a.endpoint]
+    seen_endpoints = endpoints
     endpoints = _merge_endpoints([a.endpoint for a in known_actions], endpoints)
     if known_actions:
         console.print(
             f"  Merged with {len(known_actions)} known endpoints:"
             f" [bold]{len(endpoints)}[/bold] in total"
+        )
+        from site2cli.discovery.spec_diff import diff_endpoints
+
+        known_endpoints = [a.endpoint for a in known_actions]
+        _print_rediscovery_diff(
+            domain, diff_endpoints(known_endpoints, endpoints, seen_endpoints)
         )
 
     # Step 4: Generate OpenAPI spec

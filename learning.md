@@ -88,9 +88,9 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   header columns over a header-less label/value table, and lists the tables it did not pick so
   the choice is visible and correctable.
 - **A path template must be filled or refused.** An unsubstituted `{order_id}` used to be sent
-  literally. A missing path argument, or one containing `/`, `\` or `..`, is now rejected before
-  dispatch, and accepted values are percent-encoded — an argument must not be able to change
-  which endpoint is called.
+  literally. A missing path argument, one containing `/` or `\`, or one equal to `.` or `..`, is
+  now rejected before dispatch, and accepted values are percent-encoded — an argument must not be
+  able to change which endpoint is called.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 

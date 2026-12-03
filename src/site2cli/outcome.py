@@ -7,6 +7,8 @@ success, promote the action, or try another tier.
 
 from __future__ import annotations
 
+import math
+from email.utils import parsedate_to_datetime
 from enum import Enum
 
 import httpx
@@ -176,6 +178,32 @@ def classify_response(
     if mismatch:
         return {**base, **mismatch}
     return {**base, "outcome": Outcome.SUCCESS.value}
+
+
+def parse_retry_after(value: str | None, now: float) -> tuple[float | None, str | None]:
+    """Seconds to wait asked for by a ``Retry-After`` header, or why there is none.
+
+    Accepts delta-seconds or an HTTP-date (``now`` is epoch seconds). A value
+    that is absent, unparseable, negative or already in the past yields
+    ``(None, reason)``: the caller backs off instead of retrying at once.
+    """
+    if value is None or not value.strip():
+        return None, "no Retry-After header"
+    text = value.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None, f"unparseable Retry-After: {text[:80]!r}"
+        seconds = when.timestamp() - now
+        if seconds < 0:
+            return None, f"Retry-After date is in the past: {text[:80]!r}"
+        return seconds, None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None, f"invalid Retry-After: {text[:80]!r}"
+    return seconds, None
 
 
 def classify_exception(exc: Exception) -> dict:
