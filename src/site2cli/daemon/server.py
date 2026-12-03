@@ -168,17 +168,23 @@ class DaemonServer:
 
                 explored = await BrowserExplorer().explore(url, params["action"])
                 exchanges = explored.get("exchanges", [])
+                stats = explored.get("stats")
             else:
                 exchanges = await capture.capture_page_traffic(
                     url, duration_seconds=params.get("duration", 15)
                 )
+                stats = capture.stats
             result = {"domain": domain, "exchanges": len(exchanges)}
             if params.get("trace_path"):
                 # Hand the capture back as a trace file; it does not fit a reply.
                 from site2cli.discovery.trace import save_trace
 
                 save_trace(
-                    exchanges, Path(params["trace_path"]), site_url=url, target_domain=domain
+                    exchanges,
+                    Path(params["trace_path"]),
+                    site_url=url,
+                    target_domain=domain,
+                    stats=stats,
                 )
                 result["trace_path"] = params["trace_path"]
             return result

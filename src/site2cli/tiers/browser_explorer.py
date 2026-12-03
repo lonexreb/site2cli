@@ -39,6 +39,7 @@ class BrowserExplorer:
         return {
             "exchanges": capture.get_api_exchanges(),
             "summary": capture.summarize(),
+            "stats": capture.stats,
         }
 
     async def execute_action(

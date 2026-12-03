@@ -12,7 +12,13 @@ from site2cli.models import (
     CapturedHeader,
     CapturedRequest,
     CapturedResponse,
+    CaptureStats,
+    DroppedRequest,
 )
+
+# ponytail: keeps a few examples per drop reason, not every dropped request.
+# Raise this (or add a --verbose listing) if three per reason is not enough.
+DROPPED_EXAMPLES_PER_REASON = 3
 
 
 class TrafficCapture:
@@ -23,9 +29,37 @@ class TrafficCapture:
         self.exchanges: list[CapturedExchange] = []
         self._pending: dict[str, tuple[CapturedRequest, float]] = {}
         self._config = get_config()
+        self.stats = CaptureStats()
 
     def _should_capture(self, url: str) -> bool:
         """Filter to only capture relevant API-like requests."""
+        return self._drop_reason(url) is None
+
+    def _record_drop(self, url: str, reason: str, content_type: str | None = None) -> None:
+        setattr(self.stats, reason, getattr(self.stats, reason) + 1)
+        if sum(d.reason == reason for d in self.stats.dropped) < DROPPED_EXAMPLES_PER_REASON:
+            self.stats.dropped.append(
+                DroppedRequest(url=url, reason=reason, content_type=content_type)
+            )
+
+    def _note_request(self, url: str) -> bool:
+        """Count a request; False (and counted as dropped) if the URL filter rejects it."""
+        self.stats.seen += 1
+        reason = self._drop_reason(url)
+        if reason:
+            self._record_drop(url, reason)
+        return reason is None
+
+    def _note_response(self, url: str, content_type: str | None) -> bool:
+        """Count a response as kept or non-API; True if it should be kept."""
+        if self._is_api_like(url, content_type):
+            self.stats.kept += 1
+            return True
+        self._record_drop(url, "non_api", content_type)
+        return False
+
+    def _drop_reason(self, url: str) -> str | None:
+        """Why the URL filter rejects this request: "static", "other_domain" or None."""
         parsed = urlparse(url)
 
         # Skip static assets
@@ -35,7 +69,7 @@ class TrafficCapture:
         }
         path_lower = parsed.path.lower()
         if any(path_lower.endswith(ext) for ext in skip_extensions):
-            return False
+            return "static"
 
         # If we have a target domain, filter to it
         if self.target_domain:
@@ -43,9 +77,9 @@ class TrafficCapture:
             host = parsed.hostname or ""
             host = host.replace("www.", "")
             if target not in host:
-                return False
+                return "other_domain"
 
-        return True
+        return None
 
     def _is_api_like(self, url: str, content_type: str | None) -> bool:
         """Check if a request looks like an API call."""
@@ -122,7 +156,7 @@ class TrafficCapture:
             def on_request_will_be_sent(params: dict) -> None:
                 req = params.get("request", {})
                 url = req.get("url", "")
-                if not self._should_capture(url):
+                if not self._note_request(url):
                     return
                 request_id = params.get("requestId", "")
                 headers = [
@@ -161,7 +195,7 @@ class TrafficCapture:
 
                 # Only capture API-like responses
                 req_info = request_data[request_id]
-                if not self._is_api_like(req_info["request"].url, resp_ct):
+                if not self._note_response(req_info["request"].url, resp_ct):
                     return
 
                 # Try to get response body
@@ -218,12 +252,15 @@ class TrafficCapture:
             except Exception:
                 pass
 
+            self.stats.final_url = page.url
+
             # Detect auth pages and log warning
             try:
                 from site2cli.browser.detectors import detect_auth_page
 
                 auth_result = await detect_auth_page(page)
                 if auth_result.detected:
+                    self.stats.auth_page = auth_result.kind
                     import logging
 
                     logging.getLogger("site2cli").warning(
