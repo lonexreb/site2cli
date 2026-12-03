@@ -9,6 +9,12 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   agent (Claude Code) then drives `site2cli run`. On WebArena-Verified shop-admin this answered
   31 of 32 attempted retrieval tasks from one discovered endpoint. That is not a benchmark score:
   the 32 were picked because that endpoint could answer them.
+- **Second scorer run, with table actions.** 25 more retrieval tasks were answered from
+  server-rendered pages through `discover --table` and `run --har`; the official scorer passed 24.
+  Together with the first run that is 55 of 57 attempted, out of 86 retrieval tasks (182 tasks on
+  the site). Still not a benchmark score: 29 retrieval tasks and all 96 mutate/navigate tasks are
+  unattempted, and which page and filter to use was planned by the calling agent. The HAR files
+  were the ones `run --har` recorded, not hand-built as in the first run.
 - **A benchmark finds bugs unit tests do not.** Every bug below was invisible to 620 passing tests
   because the fixtures were friendlier than a real server (lower-case headers, dotted hostnames,
   JSON regardless of `Accept`, honest status codes).
@@ -30,6 +36,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 | A hostname identifies a site | Two apps on one host, different ports, shared one registry row, spec and client | #60 |
 | Re-discovering a site refreshes it | It replaced parameters, spec and client with one page's view and reset the stats | #61 |
 | Every page's data arrives as JSON | Reviews, search terms, reports and order lines are server-rendered tables with no data request at all | #65 |
+| A table cell belongs to one row | The best-seller report's period cell uses `rowspan`; every later row came back shifted one column | #70 |
 | One page shows what a site can do | Each admin grid is its own page; one run now loads several in one browser session | #64 |
 
 ## Design rules that came out of it
@@ -69,6 +76,14 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **Redirects carry secrets too.** A `Location: /home?token=...` put the token into the HAR's
   response header and `redirectURL` even though request URLs were redacted. Redact every place a
   URL is written, not just the request line.
+- **Forwarding unknown arguments pays off twice.** Because safe-method calls pass unrecorded
+  arguments through (#41), a table action accepted Magento's grid controls with no extra code:
+  `limit=200`, `page=2`, and `filter=<base64 of "detail=disappointed">` for a full-text review
+  search that the truncated grid text could not answer.
+- **A wrong-shaped success is still the worst outcome.** The rowspan bug returned
+  `{"Interval": "Cruise Dual Analog Watch", "Product": "$55.00"}` with `outcome: success`. It was
+  caught by reading rows, not by any check. Shape checks compare key names, not whether a price
+  sits in the price column.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -104,10 +119,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 ## Open questions
 
 - Mutate and navigate tasks (96 of 182 on shop-admin) are untested.
-- HTML table actions (#65) reach the 54 retrieval tasks that had no JSON endpoint, but this is
-  not yet measured against the scorer. Known gaps: the review grid truncates review text, an
-  order page is one action per order (literal paths), and the best-seller report takes its filter
-  in a path segment, so it returns the unfiltered report.
+- Table actions: an order page is one action per order (literal paths, #71) and `--table auto`
+  picked the totals table on a one-item order (#72). Review ratings live on the review edit page,
+  which is a form, not a table, so the 20 rating tasks are still unreachable.
+- Ties: "top-2 best-selling" with two products tied for second failed the scorer. The tool
+  returns rows in report order; how to answer a tie is the caller's decision.
 - Multi-page discover waits the full capture window on every page (about 15 s each).
 - If discovery itself runs logged out, the stub response is what gets recorded as "expected".
 - Stored cookies are one jar per host. Two apps on one host that use the same cookie name and
