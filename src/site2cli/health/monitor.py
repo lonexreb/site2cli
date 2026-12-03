@@ -32,7 +32,7 @@ class HealthMonitor:
                 status = await self._check_endpoint(site, action.endpoint)
             else:
                 status = HealthStatus.UNKNOWN
-            self._registry.update_health(domain, action.name, status)
+            self._registry.update_health(site.domain, action.name, status)
             results[action.name] = status
 
         return results

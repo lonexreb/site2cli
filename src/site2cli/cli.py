@@ -6,7 +6,7 @@ import asyncio
 import atexit
 import json
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlparse
 
 import typer
@@ -18,7 +18,10 @@ from site2cli import __version__
 from site2cli.config import get_config
 from site2cli.models import CaptureStats
 
-app =typer.Typer(
+if TYPE_CHECKING:
+    from site2cli.models import EndpointInfo, ParameterInfo
+
+app = typer.Typer(
     name="site2cli",
     help="Turn any website into a CLI/API for AI agents.",
     invoke_without_command=True,
@@ -116,6 +119,54 @@ def _print_capture_stats(stats: CaptureStats) -> None:
         )
 
 
+def _merge_endpoints(
+    known: list[EndpointInfo], seen: list[EndpointInfo]
+) -> list[EndpointInfo]:
+    """Fold a new capture's endpoints into those earlier runs found (same site).
+
+    ``known`` endpoints keep their position and description, so their operation
+    IDs (and with them the registry action names) do not change. An endpoint is
+    the same when method and path pattern match; its parameters become the union.
+    A parameter only one run used cannot be mandatory, so it stops being required.
+    """
+    # ponytail: the first run's example values and response schema win; recording
+    # every observed example per parameter needs a list field on ParameterInfo.
+    def key(ep: EndpointInfo) -> tuple[str, str]:
+        return (ep.method.upper(), ep.path_pattern)
+
+    def optional(param: ParameterInfo) -> ParameterInfo:
+        if param.location == "path":
+            return param
+        return param.model_copy(update={"required": False})
+
+    fresh = {key(ep): ep for ep in reversed(seen)}
+    merged = []
+    for old in known:
+        new = fresh.pop(key(old), None)
+        if new is None:
+            merged.append(old)
+            continue
+        had = {(p.name, p.location) for p in old.parameters}
+        now = {(p.name, p.location) for p in new.parameters}
+        params = [p if (p.name, p.location) in now else optional(p) for p in old.parameters]
+        params += [optional(p) for p in new.parameters if (p.name, p.location) not in had]
+        update: dict = {"parameters": params}
+        old_props = (old.request_schema or {}).get("properties")
+        new_props = (new.request_schema or {}).get("properties")
+        if isinstance(old_props, dict) and isinstance(new_props, dict):
+            required = [
+                r for r in old.request_schema.get("required", [])
+                if r in new.request_schema.get("required", [])
+            ]
+            update["request_schema"] = {
+                **old.request_schema,
+                "properties": {**new_props, **old_props},
+                "required": required,
+            }
+        merged.append(old.model_copy(update=update))
+    return merged + [ep for ep in seen if fresh.get(key(ep)) is ep]
+
+
 # --- Core Commands ---
 
 
@@ -171,12 +222,28 @@ def discover(
         SiteEntry,
         Tier,
     )
+    from site2cli.registry import site_key
 
     # Normalize URL
     if not url.startswith("http"):
         url = f"https://{url}"
     parsed = urlparse(url)
-    domain = parsed.hostname or url
+    host = parsed.hostname or url
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    # A non-default port is part of the key: two apps on one host are two sites.
+    # A site registered before that (bare host, same base_url) keeps its key.
+    registry = _get_registry()
+    previous = registry.get_site(site_key(url))
+    domain = previous.domain if previous and previous.base_url == base_url else site_key(url)
+    taken = registry.get_site(domain)
+    if taken and taken.domain == domain and taken.base_url != base_url:
+        # Writing would repoint an existing site at another port or scheme.
+        console.print(
+            f"[red]'{domain}' is already registered for {taken.base_url}.[/red]"
+            f" Remove it first with: site2cli sites remove {domain}"
+        )
+        raise typer.Exit(1)
+    file_stem = domain.replace(":", "_")  # ":" is not allowed in Windows file names
 
     config = get_config()
     config.browser.headless = headless
@@ -209,7 +276,7 @@ def discover(
             )
 
     # Step 1: Capture traffic (or replay from a saved trace)
-    capture = TrafficCapture(target_domain=domain)
+    capture = TrafficCapture(target_domain=host)
 
     if replay:
         trace = load_trace(Path(replay))
@@ -234,7 +301,7 @@ def discover(
 
     if save_trace_path:
         trace_out = Path(save_trace_path)
-        save_trace(exchanges, trace_out, site_url=url, target_domain=domain, stats=stats)
+        save_trace(exchanges, trace_out, site_url=url, target_domain=host, stats=stats)
         console.print(f"  Saved trace to [bold]{trace_out}[/bold]")
 
     api_exchanges = [
@@ -274,10 +341,25 @@ def discover(
         with console.status("[bold green]Enhancing with LLM analysis..."):
             endpoints = _run_async(analyzer.analyze_with_llm(endpoints))
 
+    # Step 3b: merge with what earlier runs on this site already know (#46).
+    # Done here rather than in the registry because the spec and both clients
+    # are generated from this endpoint list; merging only at storage would
+    # leave them describing the latest page alone.
+    previous = registry.get_site(domain)
+    if previous and previous.domain != domain:
+        previous = None  # a bare host can resolve to another port's site (#44)
+    known_actions = [a for a in (previous.actions if previous else []) if a.endpoint]
+    endpoints = _merge_endpoints([a.endpoint for a in known_actions], endpoints)
+    if known_actions:
+        console.print(
+            f"  Merged with {len(known_actions)} known endpoints:"
+            f" [bold]{len(endpoints)}[/bold] in total"
+        )
+
     # Step 4: Generate OpenAPI spec
     api = DiscoveredAPI(
         site_url=domain,
-        base_url=f"{parsed.scheme}://{parsed.netloc}",
+        base_url=base_url,
         endpoints=endpoints,
         auth_type=auth_type,
         description=f"Auto-discovered API for {domain}",
@@ -289,13 +371,13 @@ def discover(
         spec_path = Path(output)
     else:
         ext = "yaml" if spec_format.lower() in ("yaml", "yml") else "json"
-        spec_path = config.specs_dir / f"{domain}.{ext}"
+        spec_path = config.specs_dir / f"{file_stem}.{ext}"
     save_spec(spec, spec_path)
     console.print(f"  Saved OpenAPI spec to [bold]{spec_path}[/bold]")
 
     # Step 5: Generate Python client
     client_code = generate_client_code(spec)
-    client_path = config.clients_dir / f"{domain.replace('.', '_')}_client.py"
+    client_path = config.clients_dir / f"{file_stem.replace('.', '_')}_client.py"
     save_client(client_code, client_path)
     console.print(f"  Generated Python client at [bold]{client_path}[/bold]")
 
@@ -303,7 +385,7 @@ def discover(
     js_path = (
         Path(js_client)
         if js_client
-        else config.clients_dir / f"{domain.replace('.', '_')}_client.mjs"
+        else config.clients_dir / f"{file_stem.replace('.', '_')}_client.mjs"
     )
     save_js_client(generate_js_client(spec), js_path)
     console.print(f"  Generated JS client at [bold]{js_path}[/bold]")
@@ -312,36 +394,21 @@ def discover(
     report_path = (
         Path(report)
         if report
-        else config.specs_dir / f"{domain}.report.html"
+        else config.specs_dir / f"{file_stem}.report.html"
     )
     save_report(api, report_path, api_exchanges)
     console.print(f"  Wrote coverage report to [bold]{report_path}[/bold]")
 
     # Step 6: Register site
-    registry = _get_registry()
     action_names = make_unique_operation_ids(endpoints)
-    # Captured in a browser, so each endpoint starts as an unverified HTTP
-    # candidate. Re-discovery drops old "verified" evidence but keeps an
-    # explicit browser-only requirement the user set.
-    from site2cli.models import Transport
-
-    previous = registry.get_site(domain)
-    browser_only = {
-        a.name for a in (previous.actions if previous else [])
-        if a.transport is Transport.BROWSER_REQUIRED
-    }
+    # Known actions come first in ``endpoints``, in registry order, so each one
+    # keeps its counters, tier, health and transport evidence. A newly seen
+    # endpoint was only captured in a browser: an unverified HTTP candidate.
     actions = [
-        SiteAction(
-            name=name,
-            description=ep.description,
-            tier=Tier.API,
-            endpoint=ep,
-            transport=(
-                Transport.BROWSER_REQUIRED if name in browser_only
-                else Transport.HTTP_CANDIDATE
-            ),
-        )
-        for ep, name in zip(endpoints, action_names)
+        known_actions[i].model_copy(update={"name": name, "endpoint": ep})
+        if i < len(known_actions)
+        else SiteAction(name=name, description=ep.description, tier=Tier.API, endpoint=ep)
+        for i, (ep, name) in enumerate(zip(endpoints, action_names))
     ]
     site = SiteEntry(
         domain=domain,
@@ -352,6 +419,8 @@ def discover(
         openapi_spec_path=str(spec_path.resolve()),
         client_module_path=str(client_path.resolve()),
     )
+    if previous:
+        site.discovered_at = previous.discovered_at
     registry.add_site(site)
 
     # Summary
@@ -385,9 +454,29 @@ def run(
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile to use"),
     session: Optional[str] = typer.Option(None, "--session", help="Session name to reuse"),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL for requests"),
+    har: Optional[Path] = typer.Option(
+        None,
+        "--har",
+        help="Write the direct-API requests of this run as HAR 1.2 (appends to an existing HAR)",
+    ),
+    har_keep_secrets: bool = typer.Option(
+        False, "--har-keep-secrets", help="Do not redact cookies, auth headers and tokens in --har"
+    ),
 ) -> None:
     """Execute a discovered action on a site."""
     from site2cli.router import Router
+
+    recorder = None
+    if har:
+        from site2cli.har import HarRecorder
+
+        if session:
+            # A session run executes inside the daemon, which this process cannot observe.
+            raise typer.BadParameter("--har cannot be combined with --session yet")
+        try:
+            recorder = HarRecorder(har, redact=not har_keep_secrets)
+        except (ValueError, OSError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--har") from exc
 
     config = get_config()
     if no_headless:
@@ -398,7 +487,7 @@ def run(
         config.proxy.url = proxy
 
     registry = _get_registry()
-    router = Router(registry)
+    router = Router(registry, har=recorder)
 
     # Parse key=value params
     param_dict = {}
@@ -422,6 +511,17 @@ def run(
             )
         else:
             result = _run_async(router.execute(domain, action, param_dict))
+
+    if recorder is not None:
+        recorder.save()
+        if isinstance(result, dict):
+            result = {**result, "har_path": str(recorder.path), "har_entries": recorder.recorded}
+        if not recorder.recorded:
+            # Only the direct-API tier is recorded; say so rather than imply a capture.
+            Console(stderr=True).print(
+                "[yellow]--har: no direct-API request was made; "
+                "workflow and browser tiers are not recorded[/yellow]"
+            )
 
     if isinstance(result, dict) and "error" in result and "available_actions" in result:
         console.print(f"[red]{result['error']}[/red]")
