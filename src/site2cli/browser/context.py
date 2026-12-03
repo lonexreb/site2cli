@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -133,6 +135,67 @@ async def _apply_extra_headers(page: Page) -> None:
     headers = extra_headers.get()
     if headers:
         await page.set_extra_http_headers(headers)
+    await _apply_stored_headers(page)
+
+
+async def _apply_stored_headers(page: Page) -> None:
+    """Send headers stored with `auth header set` to their own site only.
+
+    Unlike --header, which the user typed for this command, a stored header is
+    easy to forget, so it is added per request and only when the request goes
+    to the exact site (host and port) it was stored for. Other hosts the page
+    contacts never see it, and neither does a redirect that leaves the site.
+    An explicit --header of the same name wins.
+
+    Done with CDP's Fetch domain rather than page.route(): Playwright re-sends
+    route.continue_(headers=...) along every redirect hop, and fulfilling a
+    fetched response makes Chromium treat the page as public and block its
+    requests to other local hosts. A CDP override covers one hop only.
+
+    ponytail: Chromium only (like discovery), and only this page's own target:
+    popups, workers and cross-site iframes do not get the header, and http and
+    https on default ports share one site key. Upgrade: attach to child targets.
+    """
+    from site2cli.auth.manager import AuthManager
+    from site2cli.registry import site_key
+
+    auth = AuthManager()
+    sites = set(auth.header_index())
+    if not sites:
+        return  # nothing stored: no interception, no keyring access
+    explicit = {name.lower() for name in extra_headers.get()}
+    values: dict[str, dict[str, str]] = {}
+    pending: set[asyncio.Task[None]] = set()
+    client = await page.context.new_cdp_session(page)
+
+    async def on_paused(event: dict[str, Any]) -> None:
+        request = event["request"]
+        key = site_key(request["url"])
+        if key in sites and key not in values:
+            values[key] = {
+                name: value
+                for name, value in auth.get_headers(key).items()
+                if name.lower() not in explicit
+            }
+        params: dict[str, Any] = {"requestId": event["requestId"]}
+        stored = values.get(key)
+        if stored:
+            replaced = {name.lower() for name in stored}
+            merged = {k: v for k, v in request["headers"].items() if k.lower() not in replaced}
+            merged.update(stored)
+            params["headers"] = [{"name": k, "value": v} for k, v in merged.items()]
+        with contextlib.suppress(Exception):  # the page may already be closed
+            await client.send("Fetch.continueRequest", params)
+
+    def schedule(event: dict[str, Any]) -> None:
+        task = asyncio.ensure_future(on_paused(event))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
+    client.on("Fetch.requestPaused", schedule)
+    # Every request is paused, not just the site's: a redirect hop to another
+    # host has to pass through here to be sent without the header.
+    await client.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
 
 
 async def _start_playwright() -> Playwright:

@@ -20,7 +20,9 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 import httpx
 
 from site2cli import __version__
+from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers
+from site2cli.registry import site_key
 
 REDACTED = "[redacted]"
 _SECRET_NAME = re.compile(
@@ -160,7 +162,7 @@ class HarRecorder:
             got = [(h["name"], h["value"]) for h in await response.headers_array()]
         except Exception:
             return  # the page closed under us; the request stays recorded without a response
-        entry["request"]["headers"] = self._headers(sent, extra)
+        entry["request"]["headers"] = self._headers(sent, extra, response.request.url)
         names = {k.lower(): v for k, v in got}
         length = names.get("content-length", "")
         size = int(length) if length.isdigit() else 0
@@ -172,7 +174,7 @@ class HarRecorder:
             # ponytail: Playwright does not report the protocol version here.
             "httpVersion": "HTTP/1.1",
             "cookies": [],
-            "headers": self._headers(got, extra),
+            "headers": self._headers(got, extra, response.request.url),
             # Response bodies are not written: only their size and type.
             "content": {"size": size, "mimeType": names.get("content-type", "")},
             "redirectURL": self._url(names.get("location", ""))[0],
@@ -231,7 +233,7 @@ class HarRecorder:
                 # ponytail: cookies are not parsed into the cookies arrays; the
                 # (redacted) Cookie/Set-Cookie headers are the only record.
                 "cookies": [],
-                "headers": self._headers(headers, extra),
+                "headers": self._headers(headers, extra, url),
                 "queryString": [{"name": k, "value": v} for k, v in query],
                 "headersSize": -1,
                 "bodySize": 0,
@@ -272,7 +274,9 @@ class HarRecorder:
             "statusText": response.reason_phrase,
             "httpVersion": response.http_version,
             "cookies": [],
-            "headers": self._headers(response.headers.multi_items(), self._extra_names()),
+            "headers": self._headers(
+                response.headers.multi_items(), self._extra_names(), str(response.request.url)
+            ),
             # Response bodies are not written: only their size and type.
             "content": {
                 "size": size,
@@ -299,7 +303,13 @@ class HarRecorder:
         # A header given with --header is a credential whatever it is called.
         return {name.lower() for name in extra_headers.get()} if self._redact else set()
 
-    def _headers(self, headers: Iterable[tuple[str, str]], extra: set[str]) -> list[dict[str, str]]:
+    def _headers(
+        self, headers: Iterable[tuple[str, str]], extra: set[str], url: str
+    ) -> list[dict[str, str]]:
+        if self._redact:
+            # So is a header stored for the request's site with `auth header set`.
+            stored = AuthManager().header_names(site_key(url))
+            extra = extra | {name.lower() for name in stored}
         return [
             {"name": k, "value": REDACTED if k.lower() in extra else self._header_value(k, v)}
             for k, v in headers

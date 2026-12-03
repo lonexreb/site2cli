@@ -184,6 +184,7 @@ def fetch_and_convert(
     cookies: dict[str, str] | None = None,
     proxy: str | None = None,
     timeout: int = 30,
+    site_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Fetch a URL and convert its content.
 
@@ -195,6 +196,8 @@ def fetch_and_convert(
         cookies: Cookies to send.
         proxy: Proxy URL.
         timeout: Request timeout in seconds.
+        site_headers: Headers stored for this URL's site. Unlike ``headers``,
+            they are dropped when a redirect leaves that site (host and port).
 
     Returns:
         Dict with content, url, status_code, and content_type.
@@ -208,6 +211,19 @@ def fetch_and_convert(
         client_kwargs["headers"] = headers
     if cookies:
         client_kwargs["cookies"] = cookies
+    if site_headers:
+        from site2cli.registry import site_key
+
+        def scope_to_site(request: httpx.Request) -> None:
+            # Runs for every hop; a redirect copies the previous hop's headers.
+            same_site = site_key(str(request.url)) == site_key(url)
+            for name, value in site_headers.items():
+                if same_site:
+                    request.headers[name] = value
+                else:
+                    request.headers.pop(name, None)
+
+        client_kwargs["event_hooks"] = {"request": [scope_to_site]}
 
     with httpx.Client(**client_kwargs) as client:
         response = client.get(url)

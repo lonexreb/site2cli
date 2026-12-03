@@ -345,3 +345,35 @@ def test_page_request_without_a_response_keeps_its_form_body_redacted(tmp_path: 
     assert entry["request"]["postData"]["text"] == "user=alice&password=%5Bredacted%5D"
     assert entry["response"]["status"] == 0
     assert "PW-SECRET" not in text and "CSRF-SECRET" not in text
+
+
+def test_stored_site_header_is_sent_by_a_workflow_run_but_kept_out_of_the_har(
+    base_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stored headers (#48) meet page recording (#51): sent, never written."""
+    from site2cli.registry import site_key
+
+    _require_chromium()
+    _register(base_url)
+    store: dict[tuple[str, str], str] = {}
+    keyring = "site2cli.auth.manager.keyring."
+    monkeypatch.setattr(keyring + "set_password", lambda s, k, v: store.__setitem__((s, k), v))
+    monkeypatch.setattr(keyring + "get_password", lambda s, k: store.get((s, k)))
+    AuthManager().store_header(site_key(base_url), "X-Door", "STORED-SECRET")
+    out = tmp_path / "network.har"
+
+    async def run() -> dict:
+        recorder = HarRecorder(out)
+        registry = SiteRegistry(get_config().db_path)
+        try:
+            return await Router(registry, har=recorder).execute("local.test", "page", {})
+        finally:
+            recorder.save()
+            registry.close()
+
+    result = asyncio.run(run())
+
+    assert result["transport"] == "workflow", result
+    assert _Site.doors == ["STORED-SECRET"]  # the header really was sent
+    assert "STORED-SECRET" not in out.read_text()
+    assert _headers(_entries(out)[2]["request"])["x-door"] == REDACTED
