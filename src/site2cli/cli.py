@@ -598,13 +598,16 @@ def run(
                 request["har_keep_secrets"] = har_keep_secrets
             result = _daemon_call("execute", request)
         else:
-            result = _run_async(router.execute(domain, action, param_dict))
+            try:
+                result = _run_async(router.execute(domain, action, param_dict))
+            finally:
+                if recorder is not None:
+                    recorder.save()  # also when a tier raised: requests were sent
 
     if recorder is not None:
         if session:
             recorded = result.get("har_entries", 0) if isinstance(result, dict) else 0
         else:
-            recorder.save()
             recorded = recorder.recorded
             if isinstance(result, dict):
                 result = {**result, "har_path": str(recorder.path), "har_entries": recorded}

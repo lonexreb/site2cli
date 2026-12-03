@@ -137,10 +137,17 @@ class HarRecorder:
 
     async def flush(self) -> None:
         """Wait for page exchanges still being read; call before closing the page."""
-        tasks, self._page_tasks = self._page_tasks, []
-        if not tasks:
-            return
-        _done, late = await asyncio.wait(tasks, timeout=5)
+        deadline = time.monotonic() + 5
+        late: set[asyncio.Future[None]] = set()
+        # A response that lands while we wait adds a task; drain those too.
+        while self._page_tasks and time.monotonic() < deadline:
+            tasks, self._page_tasks = self._page_tasks, []
+            _done, pending = await asyncio.wait(
+                [*late, *tasks], timeout=max(deadline - time.monotonic(), 0)
+            )
+            late = set(pending)
+        late.update(self._page_tasks)
+        self._page_tasks = []
         for task in late:
             task.cancel()  # the entry keeps what was known when the page went away
 
@@ -168,7 +175,7 @@ class HarRecorder:
             "headers": self._headers(got, extra),
             # Response bodies are not written: only their size and type.
             "content": {"size": size, "mimeType": names.get("content-type", "")},
-            "redirectURL": names.get("location", ""),
+            "redirectURL": self._url(names.get("location", ""))[0],
             "headersSize": -1,
             "bodySize": size if length.isdigit() else -1,
         }
@@ -271,7 +278,7 @@ class HarRecorder:
                 "size": size,
                 "mimeType": response.headers.get("content-type", ""),
             },
-            "redirectURL": response.headers.get("location", ""),
+            "redirectURL": self._url(response.headers.get("location", ""))[0],
             "headersSize": -1,
             "bodySize": size,
         }
@@ -294,9 +301,13 @@ class HarRecorder:
 
     def _headers(self, headers: Iterable[tuple[str, str]], extra: set[str]) -> list[dict[str, str]]:
         return [
-            {"name": k, "value": REDACTED if k.lower() in extra else self._value(k, v)}
+            {"name": k, "value": REDACTED if k.lower() in extra else self._header_value(k, v)}
             for k, v in headers
         ]
+
+    def _header_value(self, name: str, value: str) -> str:
+        # A redirect target can carry a token in its query string.
+        return self._url(value)[0] if name.lower() == "location" else self._value(name, value)
 
     def _body(self, body: bytes, mime: str) -> str:
         text = body.decode("utf-8", errors="replace")
