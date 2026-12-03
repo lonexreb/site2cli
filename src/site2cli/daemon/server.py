@@ -171,7 +171,9 @@ class DaemonServer:
                 stats = explored.get("stats")
             else:
                 exchanges = await capture.capture_page_traffic(
-                    url, duration_seconds=params.get("duration", 15)
+                    url,
+                    duration_seconds=params.get("duration", 15),
+                    more_urls=params.get("more_urls") or [],
                 )
                 stats = capture.stats
             result = {"domain": domain, "exchanges": len(exchanges)}

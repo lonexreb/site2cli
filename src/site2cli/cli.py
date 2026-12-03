@@ -197,7 +197,10 @@ def _merge_endpoints(
 
 @app.command()
 def discover(
-    url: str = typer.Argument(help="URL or domain to discover APIs for"),
+    urls: list[str] = typer.Argument(
+        help="URL or domain to discover APIs for. Several pages of one site may be"
+        " given: they are loaded in turn in one browser session and merged."
+    ),
     action: Optional[str] = typer.Option(
         None, "--action", "-a", help="Specific action to discover"
     ),
@@ -258,9 +261,23 @@ def discover(
     )
     from site2cli.registry import site_key
 
-    # Normalize URL
-    if not url.startswith("http"):
-        url = f"https://{url}"
+    # Normalize URLs
+    urls = [u if u.startswith("http") else f"https://{u}" for u in urls]
+    url, more_urls = urls[0], urls[1:]
+    strangers = [u for u in more_urls if site_key(u) != site_key(url)]
+    if strangers:
+        console.print(
+            f"[red]All pages must belong to one site ({site_key(url)}).[/red]"
+            f" Not on it: {escape(', '.join(strangers))}",
+            soft_wrap=True,
+        )
+        raise typer.Exit(1)
+    if more_urls and action:
+        console.print(
+            "[red]--action explores from a single start URL.[/red]"
+            " Give one URL, or drop --action to load each page as it is."
+        )
+        raise typer.Exit(1)
     parsed = urlparse(url)
     host = parsed.hostname or url
     base_url = f"{parsed.scheme}://{parsed.netloc}"
@@ -320,6 +337,7 @@ def discover(
                 "discover",
                 {
                     "url": url,
+                    "more_urls": more_urls,
                     "session": session,
                     "action": action,
                     "trace_path": replay,
@@ -346,7 +364,9 @@ def discover(
                 result = await explorer.explore(url, goal)
                 return result.get("exchanges", []), result.get("stats")
             else:
-                kept = await capture.capture_page_traffic(url, duration_seconds=15)
+                kept = await capture.capture_page_traffic(
+                    url, duration_seconds=15, more_urls=more_urls
+                )
                 return kept, capture.stats
 
         with console.status("[bold green]Launching browser and capturing traffic..."):
@@ -367,6 +387,16 @@ def discover(
             " (stored cookies may be missing, expired or rejected)",
             soft_wrap=True,
         )
+
+    if stats and len(stats.pages) > 1:
+        for visit in stats.pages:
+            note = "" if visit.kept else " [yellow](kept nothing)[/yellow]"
+            if visit.auth_page:
+                note += f" [yellow]({visit.auth_page} page: {escape(visit.final_url)})[/yellow]"
+            console.print(
+                f"  {escape(visit.url)}: {visit.kept} API-like of {visit.seen} requests{note}",
+                soft_wrap=True,
+            )
 
     if not api_exchanges:
         if stats and stats.seen:
