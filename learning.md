@@ -63,6 +63,12 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **An empty result and a login page must not look alike.** A table action with no matching
   table on a 200 page is `unexpected_response`, or `auth_required` when it is a login page —
   never a successful empty list.
+- **A secret configured once needs a narrower blast radius than one typed now.** `--header` goes
+  to every host the page contacts and says so. A header stored with `auth header set` is easy to
+  forget, so it is sent only to its exact host and port, and dropped on a redirect that leaves it.
+- **Redirects carry secrets too.** A `Location: /home?token=...` put the token into the HAR's
+  response header and `redirectURL` even though request URLs were redacted. Redact every place a
+  URL is written, not just the request line.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -83,6 +89,15 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - A new feature in a new module cannot be seen failing "without the fix" test by test: the test
   file fails at import. Disable one branch of the new code instead to prove a test bites.
 - Registry actions come back in name order, not insertion order; do not rely on position.
+- Playwright facts that cost time: `route.continue_(headers=...)` re-sends the headers on every
+  redirect hop (a stored secret reached another host); `route.fetch` + `fulfill` makes Chromium
+  block the page's requests to other loopback hosts; `request.headers` omits `Cookie` (use
+  `headers_array()` after the response); page event handlers run in the context of whoever started
+  the browser, so in a daemon session a ContextVar must be read at attach time.
+- Test stubs that replace a whole collaborator (`DirectAPIExecutor._auth`) break silently when
+  that collaborator gains a method: the tier raised, and the router fell through to the browser.
+- Do not exercise credential storage against the developer's real keychain; patch `keyring` with
+  an in-memory dict and drive the CLI in-process.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -97,8 +112,9 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - If discovery itself runs logged out, the stub response is what gets recorded as "expected".
 - Stored cookies are one jar per host. Two apps on one host that use the same cookie name and
   path overwrite each other, and `store_cookies` replaces the whole jar.
-- HAR export covers the direct-API tier only; URL-path secrets (Magento `/key/<hash>/`) and nested
-  JSON bodies are not redacted.
+- HAR export now covers all tiers and `--session`; URL-path secrets (Magento `/key/<hash>/`),
+  nested JSON bodies, popups and service-worker requests are not covered.
+- Stored headers are Chromium-only in the browser and are not sent by crawl, monitor or extract.
 - `--header` is sent by the browser to every host the page contacts, third parties included.
 - Colliding operation IDs (`_2` suffixes) fall back to raw HTTP because the executor is not given
   the action name.
