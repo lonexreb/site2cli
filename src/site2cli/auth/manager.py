@@ -223,9 +223,7 @@ class AuthManager:
                 keyring.delete_password(KEYRING_SERVICE, f"{domain}:{suffix}")
             except keyring.errors.PasswordDeleteError:
                 pass
-        cookie_file = self._credentials_dir / f"{domain}.cookies.json"
-        if cookie_file.exists():
-            cookie_file.unlink()
+        self._cookie_mgr.clear(domain)
         # Clean up OAuth metadata
         for pattern in [f"{domain}.oauth_meta.json", f"{domain}.oauth.json"]:
             meta_file = self._credentials_dir / pattern

@@ -45,11 +45,22 @@ class Router:
         """
         site = self._registry.get_site(domain)
         if not site:
+            candidates = self._registry.matching_sites(domain)
+            if len(candidates) > 1:
+                return {
+                    **failure(
+                        Outcome.FAILED,
+                        f"'{domain}' matches several sites: {', '.join(candidates)}",
+                        dispatched=False,
+                    ),
+                    "candidates": candidates,
+                }
             try:
                 return await self._fallback_browser(domain, action_name, params)
             except SessionError as exc:
                 return failure(Outcome.FAILED, str(exc), dispatched=False)
 
+        domain = site.domain  # the stored key, whichever name it was found by
         action = _find_action(site, action_name)
         if not action:
             # A known site with an unknown action is a user error: fail fast
@@ -141,7 +152,9 @@ class Router:
         self, domain: str, action_name: str, params: dict
     ) -> dict:
         """Fall back to browser exploration for unknown sites."""
-        url = f"https://{domain}"
+        # Nothing is stored for an unknown site; https is only a guess, so a
+        # caller who knows better can pass a full URL.
+        url = domain if "://" in domain else f"https://{domain}"
         goal = f"{action_name}: {params}" if params else action_name
         result = await self._browser.execute_action(url, goal, params)
         return _as_failure(result, outcome_of(result), Tier.BROWSER)

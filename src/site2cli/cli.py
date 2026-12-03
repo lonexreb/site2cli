@@ -200,12 +200,28 @@ def discover(
         SiteEntry,
         Tier,
     )
+    from site2cli.registry import site_key
 
     # Normalize URL
     if not url.startswith("http"):
         url = f"https://{url}"
     parsed = urlparse(url)
-    domain = parsed.hostname or url
+    host = parsed.hostname or url
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    # A non-default port is part of the key: two apps on one host are two sites.
+    # A site registered before that (bare host, same base_url) keeps its key.
+    registry = _get_registry()
+    previous = registry.get_site(site_key(url))
+    domain = previous.domain if previous and previous.base_url == base_url else site_key(url)
+    taken = registry.get_site(domain)
+    if taken and taken.domain == domain and taken.base_url != base_url:
+        # Writing would repoint an existing site at another port or scheme.
+        console.print(
+            f"[red]'{domain}' is already registered for {taken.base_url}.[/red]"
+            f" Remove it first with: site2cli sites remove {domain}"
+        )
+        raise typer.Exit(1)
+    file_stem = domain.replace(":", "_")  # ":" is not allowed in Windows file names
 
     config = get_config()
     config.browser.headless = headless
@@ -238,7 +254,7 @@ def discover(
             )
 
     # Step 1: Capture traffic (or replay from a saved trace)
-    capture = TrafficCapture(target_domain=domain)
+    capture = TrafficCapture(target_domain=host)
 
     if replay:
         trace = load_trace(Path(replay))
@@ -261,7 +277,7 @@ def discover(
 
     if save_trace_path:
         trace_out = Path(save_trace_path)
-        save_trace(exchanges, trace_out, site_url=url, target_domain=domain)
+        save_trace(exchanges, trace_out, site_url=url, target_domain=host)
         console.print(f"  Saved trace to [bold]{trace_out}[/bold]")
 
     api_exchanges = [
@@ -294,8 +310,9 @@ def discover(
     # Done here rather than in the registry because the spec and both clients
     # are generated from this endpoint list; merging only at storage would
     # leave them describing the latest page alone.
-    registry = _get_registry()
     previous = registry.get_site(domain)
+    if previous and previous.domain != domain:
+        previous = None  # a bare host can resolve to another port's site (#44)
     known_actions = [a for a in (previous.actions if previous else []) if a.endpoint]
     endpoints = _merge_endpoints([a.endpoint for a in known_actions], endpoints)
     if known_actions:
@@ -307,7 +324,7 @@ def discover(
     # Step 4: Generate OpenAPI spec
     api = DiscoveredAPI(
         site_url=domain,
-        base_url=f"{parsed.scheme}://{parsed.netloc}",
+        base_url=base_url,
         endpoints=endpoints,
         auth_type=auth_type,
         description=f"Auto-discovered API for {domain}",
@@ -319,13 +336,13 @@ def discover(
         spec_path = Path(output)
     else:
         ext = "yaml" if spec_format.lower() in ("yaml", "yml") else "json"
-        spec_path = config.specs_dir / f"{domain}.{ext}"
+        spec_path = config.specs_dir / f"{file_stem}.{ext}"
     save_spec(spec, spec_path)
     console.print(f"  Saved OpenAPI spec to [bold]{spec_path}[/bold]")
 
     # Step 5: Generate Python client
     client_code = generate_client_code(spec)
-    client_path = config.clients_dir / f"{domain.replace('.', '_')}_client.py"
+    client_path = config.clients_dir / f"{file_stem.replace('.', '_')}_client.py"
     save_client(client_code, client_path)
     console.print(f"  Generated Python client at [bold]{client_path}[/bold]")
 
@@ -333,7 +350,7 @@ def discover(
     js_path = (
         Path(js_client)
         if js_client
-        else config.clients_dir / f"{domain.replace('.', '_')}_client.mjs"
+        else config.clients_dir / f"{file_stem.replace('.', '_')}_client.mjs"
     )
     save_js_client(generate_js_client(spec), js_path)
     console.print(f"  Generated JS client at [bold]{js_path}[/bold]")
@@ -342,7 +359,7 @@ def discover(
     report_path = (
         Path(report)
         if report
-        else config.specs_dir / f"{domain}.report.html"
+        else config.specs_dir / f"{file_stem}.report.html"
     )
     save_report(api, report_path, api_exchanges)
     console.print(f"  Wrote coverage report to [bold]{report_path}[/bold]")

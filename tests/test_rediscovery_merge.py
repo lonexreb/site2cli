@@ -22,6 +22,7 @@ from site2cli.models import (
     SiteAction,
     Transport,
 )
+from site2cli.registry import site_key
 
 GRID = "get_admin_mui_index_render"
 
@@ -96,9 +97,9 @@ def test_second_page_merges_into_the_existing_action(base_url: str, tmp_path: Pa
     )
     registry = _get_registry()
     for _ in range(8):
-        registry.record_action_result("127.0.0.1", GRID, success=True)
-    registry.record_action_result("127.0.0.1", GRID, success=False)
-    registry.update_action_transport("127.0.0.1", GRID, Transport.HTTP_VERIFIED)
+        registry.record_action_result(site_key(base_url), GRID, success=True)
+    registry.record_action_result(site_key(base_url), GRID, success=False)
+    registry.update_action_transport(site_key(base_url), GRID, Transport.HTTP_VERIFIED)
 
     _discover_page(
         base_url,
@@ -136,7 +137,29 @@ def test_explicit_browser_requirement_survives_rediscovery(
 ) -> None:
     _discover_page(base_url, tmp_path, "customer", ["/api/customers"])
     _get_registry().update_action_transport(
-        "127.0.0.1", "get_api_customers", Transport.BROWSER_REQUIRED
+        site_key(base_url), "get_api_customers", Transport.BROWSER_REQUIRED
     )
     _discover_page(base_url, tmp_path, "customer", ["/api/customers"])
     assert _actions()["get_api_customers"].transport is Transport.BROWSER_REQUIRED
+
+
+def test_another_port_on_the_host_is_not_merged_into(base_url: str, tmp_path: Path) -> None:
+    """A bare host resolves to the only site on it; discovery must not merge across ports."""
+    _discover_page(base_url, tmp_path, "customer", ["/api/customers"])
+    exchange = CapturedExchange(
+        request=CapturedRequest(method="GET", url="http://127.0.0.1/api/orders"),
+        response=CapturedResponse(
+            status=200, body='{"items": []}', content_type="application/json"
+        ),
+    )
+    trace = save_trace([exchange], tmp_path / "plain.json")
+    result = CliRunner().invoke(
+        app, ["discover", "http://127.0.0.1/", "--replay", str(trace), "--no-enhance"]
+    )
+    assert result.exit_code == 0, result.output
+    registry = _get_registry()
+    plain = registry.get_site("127.0.0.1")
+    ported = registry.get_site(site_key(base_url))
+    assert plain is not None and ported is not None
+    assert [a.name for a in plain.actions] == ["get_api_orders"]
+    assert [a.name for a in ported.actions] == ["get_api_customers"]

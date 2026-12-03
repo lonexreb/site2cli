@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import urlparse
 
 from site2cli.config import get_config
 from site2cli.discovery.analyzer import TrafficAnalyzer
@@ -45,9 +46,9 @@ class SelfHealer:
             return {"status": "error", "message": f"Action {action_name} not found"}
 
         # Re-capture traffic
-        capture = TrafficCapture(target_domain=domain)
+        capture = TrafficCapture(target_domain=urlparse(site.base_url).hostname or domain)
         try:
-            await capture.capture_page_traffic(f"https://{domain}", duration_seconds=15)
+            await capture.capture_page_traffic(site.base_url, duration_seconds=15)
         except Exception as e:
             return {"status": "error", "message": f"Failed to capture traffic: {e}"}
 
