@@ -14,7 +14,13 @@ import httpx
 from site2cli.auth.manager import AuthManager
 from site2cli.config import get_config
 from site2cli.models import EndpointInfo, SiteEntry
-from site2cli.outcome import SAFE_METHODS, Outcome, classify_exception, classify_response
+from site2cli.outcome import (
+    SAFE_METHODS,
+    Outcome,
+    classify_exception,
+    classify_response,
+    shape_failure,
+)
 
 
 class DirectAPIExecutor:
@@ -55,6 +61,9 @@ class DirectAPIExecutor:
             finally:
                 with contextlib.suppress(Exception):
                     client.close()
+            mismatch = shape_failure(data, _expected_keys(endpoint))
+            if mismatch:
+                return {"data": data, **mismatch, **self._transport("generated_client")}
             return {
                 "outcome": Outcome.SUCCESS.value,
                 "data": data,
@@ -184,7 +193,9 @@ class DirectAPIExecutor:
                 return {**classify_exception(exc), **self._transport("http")}
 
         return {
-            **classify_response(response, expects_json=expects_json),
+            **classify_response(
+                response, expects_json=expects_json, expected_keys=_expected_keys(endpoint)
+            ),
             **self._transport("http"),
         }
 
@@ -198,3 +209,10 @@ def _expects_json(endpoint: EndpointInfo) -> bool:
     if endpoint.response_content_type:
         return "json" in endpoint.response_content_type.lower()
     return endpoint.response_schema is not None or endpoint.example_response is not None
+
+
+def _expected_keys(endpoint: EndpointInfo) -> frozenset[str]:
+    """Top-level response fields recorded at discovery, if it saw an object."""
+    if isinstance(endpoint.example_response, dict):
+        return frozenset(endpoint.example_response)
+    return frozenset((endpoint.response_schema or {}).get("properties") or ())
