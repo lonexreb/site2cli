@@ -6,6 +6,7 @@ import re
 
 from site2cli.browser.session import SessionError
 from site2cli.config import get_config
+from site2cli.har import HarRecorder
 from site2cli.models import SiteAction, SiteEntry, Tier, Transport
 from site2cli.outcome import (
     REJECTED,
@@ -24,12 +25,12 @@ from site2cli.tiers.direct_api import DirectAPIExecutor
 class Router:
     """Routes action execution to the best available tier."""
 
-    def __init__(self, registry: SiteRegistry) -> None:
+    def __init__(self, registry: SiteRegistry, har: HarRecorder | None = None) -> None:
         self._registry = registry
         self._config = get_config()
         self._browser = BrowserExplorer(registry=registry)
         self._workflow_player = WorkflowPlayer()
-        self._direct_api = DirectAPIExecutor()
+        self._direct_api = DirectAPIExecutor(har=har)
 
     async def execute(
         self,

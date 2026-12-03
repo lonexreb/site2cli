@@ -350,9 +350,29 @@ def run(
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile to use"),
     session: Optional[str] = typer.Option(None, "--session", help="Session name to reuse"),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL for requests"),
+    har: Optional[Path] = typer.Option(
+        None,
+        "--har",
+        help="Write the direct-API requests of this run as HAR 1.2 (appends to an existing HAR)",
+    ),
+    har_keep_secrets: bool = typer.Option(
+        False, "--har-keep-secrets", help="Do not redact cookies, auth headers and tokens in --har"
+    ),
 ) -> None:
     """Execute a discovered action on a site."""
     from site2cli.router import Router
+
+    recorder = None
+    if har:
+        from site2cli.har import HarRecorder
+
+        if session:
+            # A session run executes inside the daemon, which this process cannot observe.
+            raise typer.BadParameter("--har cannot be combined with --session yet")
+        try:
+            recorder = HarRecorder(har, redact=not har_keep_secrets)
+        except (ValueError, OSError) as exc:
+            raise typer.BadParameter(str(exc), param_hint="--har") from exc
 
     config = get_config()
     if no_headless:
@@ -363,7 +383,7 @@ def run(
         config.proxy.url = proxy
 
     registry = _get_registry()
-    router = Router(registry)
+    router = Router(registry, har=recorder)
 
     # Parse key=value params
     param_dict = {}
@@ -387,6 +407,17 @@ def run(
             )
         else:
             result = _run_async(router.execute(domain, action, param_dict))
+
+    if recorder is not None:
+        recorder.save()
+        if isinstance(result, dict):
+            result = {**result, "har_path": str(recorder.path), "har_entries": recorder.recorded}
+        if not recorder.recorded:
+            # Only the direct-API tier is recorded; say so rather than imply a capture.
+            Console(stderr=True).print(
+                "[yellow]--har: no direct-API request was made; "
+                "workflow and browser tiers are not recorded[/yellow]"
+            )
 
     if isinstance(result, dict) and "error" in result and "available_actions" in result:
         console.print(f"[red]{result['error']}[/red]")
