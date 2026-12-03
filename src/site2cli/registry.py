@@ -249,7 +249,8 @@ class SiteRegistry:
         return [
             row["domain"]
             for row in rows
-            if row["domain"].split(":")[0] == name or urlparse(row["base_url"]).netloc == name
+            if row["domain"].split(":")[0] == name
+            or urlparse(row["base_url"]).netloc.lower() == name.lower()
         ]
 
     def get_site(self, domain: str) -> SiteEntry | None:
@@ -261,6 +262,8 @@ class SiteRegistry:
         row = self.conn.execute(
             "SELECT * FROM sites WHERE domain = ?", (domain,)
         ).fetchone()
+        if row is None:  # removed by another process since the lookup above
+            return None
         actions = self._get_actions(domain)
         return SiteEntry(
             domain=row["domain"],

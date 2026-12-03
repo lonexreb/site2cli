@@ -96,9 +96,10 @@ class CookieManager:
 
     def clear(self, domain: str) -> None:
         """Remove all cookies for a domain."""
-        path = self._cookie_path(domain)
-        if path.exists():
-            path.unlink()
+        # Also the file an older version wrote under the raw "host:port" name.
+        for path in {self._cookie_path(domain), self._cookie_dir / f"{domain}.cookies.json"}:
+            if path.exists():
+                path.unlink()
 
     def export(self, domain: str) -> Path:
         """Export cookies to a JSON file in the current directory."""
@@ -168,6 +169,8 @@ def _host(domain: str) -> str:
     overwrite each other here; per-site jars would need the browser tiers to
     pass the site key instead of the page's hostname.
     """
+    if domain.count(":") > 1:
+        return domain  # IPv6 literal ("::1"); see site_key for the port caveat
     return domain.split(":")[0]
 
 

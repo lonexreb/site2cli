@@ -213,6 +213,14 @@ def discover(
     registry = _get_registry()
     previous = registry.get_site(site_key(url))
     domain = previous.domain if previous and previous.base_url == base_url else site_key(url)
+    taken = registry.get_site(domain)
+    if taken and taken.domain == domain and taken.base_url != base_url:
+        # Writing would repoint an existing site at another port or scheme.
+        console.print(
+            f"[red]'{domain}' is already registered for {taken.base_url}.[/red]"
+            f" Remove it first with: site2cli sites remove {domain}"
+        )
+        raise typer.Exit(1)
     file_stem = domain.replace(":", "_")  # ":" is not allowed in Windows file names
 
     config = get_config()

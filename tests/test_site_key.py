@@ -201,3 +201,48 @@ async def test_unknown_site_fallback_keeps_a_given_scheme() -> None:
 
     urls = [call.args[0] for call in router._browser.execute_action.call_args_list]
     assert urls == ["http://127.0.0.1:7780", "https://example.com"]
+
+
+def _trace(tmp_path: Path, url: str) -> str:
+    exchange = CapturedExchange(
+        request=CapturedRequest(method="GET", url=url),
+        response=CapturedResponse(
+            status=200, body='{"items": []}', content_type="application/json"
+        ),
+    )
+    return str(save_trace([exchange], tmp_path / "t.json"))
+
+
+def test_discover_refuses_to_repoint_a_legacy_row_at_another_port(tmp_path: Path) -> None:
+    registry = SiteRegistry(get_config().db_path)
+    registry.add_site(SiteEntry(domain="localhost", base_url="http://localhost:7780"))
+    registry.close()
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["discover", "http://localhost/", "--replay", _trace(tmp_path, "http://localhost/api/x")]
+        + ["--no-enhance"],
+    )
+
+    assert result.exit_code == 1 and "already registered" in result.output
+    registry = SiteRegistry(get_config().db_path)
+    assert registry.get_site("localhost").base_url == "http://localhost:7780"
+    registry.close()
+
+
+def test_legacy_row_matches_whatever_the_case_of_its_host(tmp_path: Path) -> None:
+    registry = SiteRegistry(tmp_path / "r.db")
+    registry.add_site(SiteEntry(domain="localhost", base_url="http://LOCALHOST:7780"))
+    assert registry.matching_sites("localhost:7780") == ["localhost"]
+    registry.close()
+
+
+def test_ipv6_host_keeps_its_cookies_and_logout_clears_legacy_files() -> None:
+    mgr = CookieManager()
+    mgr.set("::1", "sid", "v")
+    assert mgr.list("::1")[0]["domain"] == "::1"
+
+    legacy = mgr._cookie_dir / "localhost:7780.cookies.json"
+    legacy.write_text("[]")
+    mgr.clear("localhost:7780")
+    assert not legacy.exists()
