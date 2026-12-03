@@ -199,12 +199,10 @@ def test_cli_run_har_refuses_bad_targets_before_sending(base_url: str, tmp_path:
     args = ["run", "local.test", "orders", "name=desk"]
 
     clobber = CliRunner().invoke(cli.app, [*args, "--har", str(not_har)])
-    in_session = CliRunner().invoke(
-        cli.app, [*args, "--har", str(tmp_path / "n.har"), "--session", "s"]
-    )
+    in_session = CliRunner().invoke(cli.app, [*args, "--har", str(not_har), "--session", "s"])
 
     assert clobber.exit_code == 2
-    assert in_session.exit_code == 2
+    assert in_session.exit_code == 2  # checked here, before the daemon is asked
     assert not_har.read_text() == '{"mine": true}'
     assert _Api.hits == 0
 

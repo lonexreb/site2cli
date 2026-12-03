@@ -146,8 +146,28 @@ class DaemonServer:
 
             config = get_config()
             registry = SiteRegistry(config.db_path)
-            router = Router(registry)
-            result = await router.execute(domain, action, action_params)
+            recorder = None
+            if params.get("har_path"):
+                # The client cannot see this process's requests, so record here.
+                # ponytail: two concurrent runs appending to one file lose the
+                # first writer's entries; lock per path if that is ever needed.
+                from site2cli.har import HarRecorder
+
+                recorder = HarRecorder(
+                    Path(params["har_path"]), redact=not params.get("har_keep_secrets")
+                )
+            router = Router(registry, har=recorder)
+            try:
+                result = await router.execute(domain, action, action_params)
+            finally:
+                if recorder is not None:
+                    recorder.save()  # also when a tier raised: requests were sent
+            if recorder is not None and isinstance(result, dict):
+                result = {
+                    **result,
+                    "har_path": str(recorder.path),
+                    "har_entries": recorder.recorded,
+                }
             return result
 
         elif method == "discover":

@@ -28,8 +28,8 @@ class Router:
     def __init__(self, registry: SiteRegistry, har: HarRecorder | None = None) -> None:
         self._registry = registry
         self._config = get_config()
-        self._browser = BrowserExplorer(registry=registry)
-        self._workflow_player = WorkflowPlayer()
+        self._browser = BrowserExplorer(registry=registry, har=har)
+        self._workflow_player = WorkflowPlayer(har=har)
         self._direct_api = DirectAPIExecutor(har=har)
 
     async def execute(
