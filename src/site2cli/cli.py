@@ -23,6 +23,7 @@ from site2cli.models import CaptureStats
 if TYPE_CHECKING:
     from site2cli.discovery.spec_diff import EndpointChange
     from site2cli.models import EndpointInfo, ParameterInfo
+    from site2cli.registry import SiteRegistry
 
 app = typer.Typer(
     name="site2cli",
@@ -198,6 +199,61 @@ def _print_rediscovery_diff(domain: str, changes: list[EndpointChange]) -> None:
             soft_wrap=True,
             highlight=False,
         )
+
+
+def _record_spec_version(
+    registry: SiteRegistry,
+    domain: str,
+    spec: dict,
+    changes: list[EndpointChange],
+    old_spec_path: str | None,
+) -> None:
+    """Keep this discovery's spec in the site's history (issue #10).
+
+    Called before the spec file is overwritten. A version is added when the spec
+    differs from the latest one, or when the run saw breaking drift the latest
+    version does not already record: the merge keeps the stored types and
+    response shape, so such drift never changes the spec itself.
+    """
+    from site2cli.discovery.spec_diff import is_breaking
+    from site2cli.discovery.spec_generator import load_spec
+
+    versions = registry.list_spec_versions(domain)
+    if not versions and old_spec_path and Path(old_spec_path).is_file():
+        # A site discovered before history existed: its current spec is version 1.
+        try:
+            baseline = json.dumps(load_spec(Path(old_spec_path)), sort_keys=True)
+        except Exception as e:  # unreadable or hand-edited file: start from this run
+            console.print(f"  [yellow]Previous spec not kept in history: {escape(str(e))}[/yellow]")
+        else:
+            registry.add_spec_version(domain, baseline)
+            versions = registry.list_spec_versions(domain)
+    canonical = json.dumps(spec, sort_keys=True)
+    breaking = [f"{c.method} {c.path}: {c.detail}" for c in changes if is_breaking(c)]
+    if breaking:
+        console.print(
+            f"  [bold red]Breaking changes: {len(breaking)}[/bold red]"
+            " (callers written against the stored spec may fail; nothing was repaired)",
+            soft_wrap=True,
+        )
+    latest = versions[-1] if versions else None
+    if (
+        latest
+        and latest["spec_json"] == canonical
+        and (not breaking or breaking == latest["breaking"])
+    ):
+        return
+    unseen = sum(c.kind == "not_seen" for c in changes)
+    added = sum(c.kind == "added" for c in changes)
+    version = registry.add_spec_version(
+        domain,
+        canonical,
+        added=added,
+        changed=len(changes) - added - unseen,
+        not_seen=unseen,
+        breaking=breaking,
+    )
+    console.print(f"  Spec history: version {version} (site2cli sites history {escape(domain)})")
 
 
 def _merge_endpoints(
@@ -503,6 +559,7 @@ def discover(
     known_actions = [a for a in (previous.actions if previous else []) if a.endpoint]
     seen_endpoints = endpoints
     endpoints = _merge_endpoints([a.endpoint for a in known_actions], endpoints)
+    changes: list[EndpointChange] = []
     if known_actions:
         console.print(
             f"  Merged with {len(known_actions)} known endpoints:"
@@ -511,9 +568,8 @@ def discover(
         from site2cli.discovery.spec_diff import diff_endpoints
 
         known_endpoints = [a.endpoint for a in known_actions]
-        _print_rediscovery_diff(
-            domain, diff_endpoints(known_endpoints, endpoints, seen_endpoints)
-        )
+        changes = diff_endpoints(known_endpoints, endpoints, seen_endpoints)
+        _print_rediscovery_diff(domain, changes)
 
     # Step 4: Generate OpenAPI spec
     api = DiscoveredAPI(
@@ -531,6 +587,8 @@ def discover(
     else:
         ext = "yaml" if spec_format.lower() in ("yaml", "yml") else "json"
         spec_path = config.specs_dir / f"{file_stem}.{ext}"
+    old_spec_path = previous.openapi_spec_path if previous else None
+    _record_spec_version(registry, domain, spec, changes, old_spec_path)
     save_spec(spec, spec_path)
     console.print(f"  Saved OpenAPI spec to [bold]{spec_path}[/bold]")
 
@@ -1563,6 +1621,65 @@ def sites_transport(
         console.print(f"[red]No action '{action}' on {domain}.[/red]")
         raise typer.Exit(1)
     console.print(f"[green]{domain}/{action} is now {status}[/green]")
+
+
+@sites_app.command("history")
+def sites_history(
+    domain: str = typer.Argument(help="Site domain", autocompletion=_complete_site),
+    show: Optional[int] = typer.Option(None, "--show", help="Print this version's spec as JSON"),
+    json_output: bool = typer.Option(False, "--json", help="List versions as JSON"),
+) -> None:
+    """List the spec versions kept across discoveries of a site."""
+    registry = _get_registry()
+    site = registry.get_site(domain)
+    if not site:
+        console.print(f"[red]Site {domain} not found.[/red]")
+        raise typer.Exit(1)
+    versions = registry.list_spec_versions(site.domain)
+    if show is not None:
+        match = [v for v in versions if v["version"] == show]
+        if not match:
+            console.print(f"[red]{site.domain} has no spec version {show}.[/red]")
+            raise typer.Exit(1)
+        print(json.dumps(json.loads(match[0]["spec_json"]), indent=2))
+        return
+    if json_output:
+        listing = [
+            {
+                **{k: v for k, v in entry.items() if k not in ("spec_json", "breaking")},
+                "breaking": bool(entry["breaking"]),
+                "breaking_changes": entry["breaking"],
+            }
+            for entry in versions
+        ]
+        print(json.dumps(listing, indent=2))
+        return
+    if not versions:
+        console.print(
+            f"[yellow]No spec history for {site.domain}.[/yellow]"
+            " It is recorded from the next `site2cli discover`."
+        )
+        return
+    table = Table(title=f"Spec history for {site.domain}")
+    for column in ("Version", "Date (UTC)", "Added", "Changed", "Not seen", "Breaking"):
+        table.add_column(column)
+    for entry in versions:
+        table.add_row(
+            str(entry["version"]),
+            entry["created_at"][:16].replace("T", " "),
+            str(entry["added"]),
+            str(entry["changed"]),
+            str(entry["not_seen"]),
+            "[red]yes[/red]" if entry["breaking"] else "no",
+        )
+    console.print(table)
+    for entry in versions:
+        for line in entry["breaking"]:
+            console.print(
+                f"  v{entry['version']} [red]![/red] {escape(line)}",
+                soft_wrap=True,
+                highlight=False,
+            )
 
 
 @sites_app.command("remove")

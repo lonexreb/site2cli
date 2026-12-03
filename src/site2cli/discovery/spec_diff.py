@@ -94,3 +94,22 @@ def diff_endpoints(
         if _key(ep) not in this_run and not ep.html_table
     ]
     return changes
+
+
+def is_breaking(change: EndpointChange) -> bool:
+    """Would this change break a caller written against the stored spec?
+
+    Breaking: a parameter became (or arrived) required, a parameter's type
+    changed, a top-level response key disappeared. A new endpoint, a new
+    optional parameter, a parameter turning optional and new response keys are
+    not. Neither is ``not_seen``: the page may simply not have called it.
+    """
+    # ponytail: reads the detail text diff_endpoints writes above; give
+    # EndpointChange structured fields if a third consumer needs more than yes/no.
+    if change.kind == PARAM_ADDED:
+        return change.detail.endswith("(required)")
+    if change.kind == PARAM_CHANGED:
+        return not change.detail.endswith("is now optional")
+    if change.kind == RESPONSE_CHANGED:
+        return "missing keys" in change.detail
+    return False
