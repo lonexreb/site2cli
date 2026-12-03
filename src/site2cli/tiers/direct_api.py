@@ -314,6 +314,10 @@ class DirectAPIExecutor:
             return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
 
         headers = self._headers(site, expects_json)
+        if endpoint.html_table is not None:
+            # A table action wants the page itself: ask for HTML as a browser
+            # navigation does, rather than httpx's "*/*".
+            headers.setdefault("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
         cookies = self._auth.get_httpx_cookies(site.domain)
 
         client_kwargs: dict = {
