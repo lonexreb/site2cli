@@ -25,7 +25,7 @@ class CookieManager:
         self._cookie_dir.mkdir(parents=True, exist_ok=True)
 
     def _cookie_path(self, domain: str) -> Path:
-        return self._cookie_dir / f"{domain}.cookies.json"
+        return self._cookie_dir / f"{_host(domain)}.cookies.json"
 
     def _normalize_cookie(self, cookie: dict[str, Any]) -> dict[str, Any]:
         """Ensure cookie dict has all Playwright-required fields."""
@@ -81,7 +81,7 @@ class CookieManager:
         cookies.append(self._normalize_cookie({
             "name": name,
             "value": value,
-            "domain": domain if not domain.startswith(".") else domain,
+            "domain": _host(domain),
             "path": path,
             "secure": secure,
             "httpOnly": http_only,
@@ -148,7 +148,7 @@ class CookieManager:
             {
                 "name": name,
                 "value": value,
-                "domain": domain,
+                "domain": _host(domain),
                 "path": "/",
                 "secure": False,
                 "httpOnly": False,
@@ -157,6 +157,18 @@ class CookieManager:
             }
             for name, value in flat.items()
         ]
+
+
+def _host(domain: str) -> str:
+    """Drop the port from a site key ("localhost:7780" -> "localhost").
+
+    Cookies are scoped by host, never by port, so every app on a host shares
+    one stored jar, as it would in a browser.
+    ponytail: two apps on one host that use the same cookie name and path
+    overwrite each other here; per-site jars would need the browser tiers to
+    pass the site key instead of the page's hostname.
+    """
+    return domain.split(":")[0]
 
 
 def to_httpx_cookies(cookies: list[dict[str, Any]] | dict[str, str] | None) -> httpx.Cookies:

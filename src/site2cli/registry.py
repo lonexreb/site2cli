@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from site2cli.models import (
     AuthType,
@@ -21,6 +22,18 @@ from site2cli.models import (
     Tier,
     Transport,
 )
+
+
+def site_key(url: str) -> str:
+    """Registry key for a site URL: the host, plus the port when it is not the default.
+
+    ponytail: an IPv6 literal with a port gives an ambiguous key ("::1:8080");
+    bracket the host here if such sites ever need registering.
+    """
+    parsed = urlparse(url)
+    host = parsed.hostname or url
+    default = {"http": 80, "https": 443}.get(parsed.scheme)
+    return host if parsed.port in (None, default) else f"{host}:{parsed.port}"
 
 
 class SiteRegistry:
@@ -222,12 +235,32 @@ class SiteRegistry:
             ),
         )
 
+    def matching_sites(self, name: str) -> list[str]:
+        """Stored keys that ``name`` can mean.
+
+        An exact key wins. Otherwise a bare host matches keys that only add a
+        port ("localhost" -> "localhost:7780"), and "host:port" matches a row
+        written before ports were part of the key, by its base_url. More than
+        one result means the name is ambiguous.
+        """
+        rows = self.conn.execute("SELECT domain, base_url FROM sites").fetchall()
+        if any(row["domain"] == name for row in rows):
+            return [name]
+        return [
+            row["domain"]
+            for row in rows
+            if row["domain"].split(":")[0] == name or urlparse(row["base_url"]).netloc == name
+        ]
+
     def get_site(self, domain: str) -> SiteEntry | None:
+        """Look a site up by key, or by any name that means exactly one site."""
+        keys = self.matching_sites(domain)
+        if len(keys) != 1:
+            return None
+        domain = keys[0]
         row = self.conn.execute(
             "SELECT * FROM sites WHERE domain = ?", (domain,)
         ).fetchone()
-        if not row:
-            return None
         actions = self._get_actions(domain)
         return SiteEntry(
             domain=row["domain"],
