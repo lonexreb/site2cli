@@ -107,12 +107,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 700 unit/integration tests (no network)
+pytest                    # 715 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 706 tests (700 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 721 tests (715 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -169,6 +169,7 @@ pytest -v                 # Verbose output
 - `test_html_table_actions.py` — HTML table parsing, table actions through the API tier
 - `test_har_browser_tiers.py` — HAR recording for workflow, browser and `--session` runs (real Chromium, skips if absent)
 - `test_stored_headers.py` — `auth header set|list|remove`: keyring storage, exact host:port scoping, redaction
+- `test_table_path_params.py` — Table actions with path parameters; path arguments validated before dispatch
 
 
 ## Live Validation (8 Experiments)

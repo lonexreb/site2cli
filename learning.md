@@ -84,6 +84,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   `{"Interval": "Cruise Dual Analog Watch", "Product": "$55.00"}` with `outcome: success`. It was
   caught by reading rows, not by any check. Shape checks compare key names, not whether a price
   sits in the price column.
+- **Rank by what makes data data, then by size.** `--table auto` now prefers a table with named
+  header columns over a header-less label/value table, and lists the tables it did not pick so
+  the choice is visible and correctable.
+- **A path template must be filled or refused.** An unsubstituted `{order_id}` used to be sent
+  literally. A missing path argument, or one containing `/`, `\` or `..`, is now rejected before
+  dispatch, and accepted values are percent-encoded — an argument must not be able to change
+  which endpoint is called.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -119,8 +126,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 ## Open questions
 
 - Mutate and navigate tasks (96 of 182 on shop-admin) are untested.
-- Table actions: an order page is one action per order (literal paths, #71) and `--table auto`
-  picked the totals table on a one-item order (#72). Review ratings live on the review edit page,
+- Table actions: path parameters (#75) and header-aware selection (#74) landed; actions registered
+  earlier with literal paths are not upgraded. Review ratings live on the review edit page,
   which is a form, not a table, so the 20 rating tasks are still unreachable.
 - Ties: "top-2 best-selling" with two products tied for second failed the scorer. The tool
   returns rows in report order; how to answer a tie is the caller's decision.
