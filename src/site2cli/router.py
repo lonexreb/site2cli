@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 
 from site2cli.browser.session import SessionError
 from site2cli.config import get_config
@@ -16,7 +17,7 @@ from site2cli.outcome import (
     failure,
     outcome_of,
 )
-from site2cli.registry import SiteRegistry
+from site2cli.registry import SiteRegistry, site_key
 from site2cli.tiers.browser_explorer import BrowserExplorer
 from site2cli.tiers.cached_workflow import WorkflowPlayer, load_workflow
 from site2cli.tiers.direct_api import DirectAPIExecutor
@@ -76,6 +77,7 @@ class Router:
         for tier in _tier_fallback_order(action.tier):
             if tier is Tier.API and browser_only:
                 continue  # explicit requirement; survives any success count
+            started = time.monotonic()
             try:
                 result = await self._execute_tier(site, action, tier, params)
             except (TierUnavailableError, ImportError):
@@ -100,6 +102,7 @@ class Router:
                 return result
 
             outcome = outcome_of(result)
+            self._record_metric(domain, action.name, tier, result, outcome, started)
             if tier is Tier.API:
                 self._record_http_evidence(domain, action, outcome)
             if outcome is Outcome.SUCCESS:
@@ -156,8 +159,42 @@ class Router:
         # caller who knows better can pass a full URL.
         url = domain if "://" in domain else f"https://{domain}"
         goal = f"{action_name}: {params}" if params else action_name
+        started = time.monotonic()
         result = await self._browser.execute_action(url, goal, params)
-        return _as_failure(result, outcome_of(result), Tier.BROWSER)
+        outcome = outcome_of(result)
+        # The action of an unregistered site is the caller's free-text goal, so
+        # it is not stored; only the host (never the URL's path or query) is.
+        self._record_metric(site_key(url), "(unregistered)", Tier.BROWSER, result, outcome, started)
+        return _as_failure(result, outcome, Tier.BROWSER)
+
+    def _record_metric(
+        self,
+        site: str,
+        action_name: str,
+        tier: Tier,
+        result: object,
+        outcome: Outcome,
+        started: float,
+    ) -> None:
+        """Store one executed attempt for `site2cli stats`: names and numbers only."""
+        try:
+            info = result if isinstance(result, dict) else {}
+            usage = info.get("llm_usage") or {}
+            self._registry.record_metric(
+                site,
+                action_name,
+                tier.value,
+                str(info.get("transport") or ("browser" if tier is Tier.BROWSER else "")),
+                outcome.value,
+                int((time.monotonic() - started) * 1000),
+                int(usage.get("input_tokens") or 0),
+                int(usage.get("output_tokens") or 0),
+            )
+        except Exception:
+            # Deliberately swallowed, the one place that is right: metrics are
+            # bookkeeping, and a failed write (locked or read-only database, odd
+            # tier result) must never fail or change the run it describes.
+            pass
 
     def _record_http_evidence(
         self, domain: str, action: SiteAction, outcome: Outcome

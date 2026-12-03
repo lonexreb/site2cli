@@ -165,6 +165,22 @@ class SiteRegistry:
                 captured_at TEXT NOT NULL,
                 FOREIGN KEY (watch_id) REFERENCES monitor_watches(id)
             );
+
+            -- One row per executed tier attempt. Names and numbers only: no
+            -- argument values, URLs, headers or response data are stored here.
+            -- CREATE IF NOT EXISTS is the migration for databases made before it.
+            CREATE TABLE IF NOT EXISTS metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                site TEXT NOT NULL,
+                action TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                transport TEXT DEFAULT '',
+                outcome TEXT NOT NULL,
+                latency_ms INTEGER DEFAULT 0,
+                input_tokens INTEGER DEFAULT 0,
+                output_tokens INTEGER DEFAULT 0
+            );
         """)
 
     def add_site(self, site: SiteEntry) -> None:
@@ -344,6 +360,78 @@ class SiteRegistry:
             (health.value, datetime.utcnow().isoformat(), domain, action_name),
         )
         self.conn.commit()
+
+    # --- Usage metrics ---
+
+    def record_metric(
+        self,
+        site: str,
+        action: str,
+        tier: str,
+        transport: str,
+        outcome: str,
+        latency_ms: int,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+    ) -> None:
+        """Store one executed attempt.
+
+        ponytail: the table grows without bound (one small row per attempt).
+        Upgrade: prune by age here, e.g. DELETE FROM metrics WHERE ts < cutoff.
+        """
+        self.conn.execute(
+            """INSERT INTO metrics
+               (ts, site, action, tier, transport, outcome, latency_ms,
+                input_tokens, output_tokens)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                datetime.utcnow().isoformat(),
+                site,
+                action,
+                tier,
+                transport,
+                outcome,
+                latency_ms,
+                input_tokens,
+                output_tokens,
+            ),
+        )
+        self.conn.commit()
+
+    def metrics_summary(self, site: str | None = None) -> dict:
+        """Aggregate recorded attempts, for all sites or one exact site key.
+
+        ponytail: reads every matching row to take medians in Python; move the
+        aggregation into SQL (or prune by age) if the table gets large.
+        """
+        from statistics import median
+
+        where, args = (" WHERE site = ?", (site,)) if site is not None else ("", ())
+        rows = self.conn.execute(
+            "SELECT tier, outcome, latency_ms, input_tokens, output_tokens FROM metrics" + where,
+            args,
+        ).fetchall()
+        by_tier: dict[str, int] = {}
+        by_outcome: dict[str, int] = {}
+        latencies: dict[str, list[int]] = {}
+        for row in rows:
+            by_tier[row["tier"]] = by_tier.get(row["tier"], 0) + 1
+            by_outcome[row["outcome"]] = by_outcome.get(row["outcome"], 0) + 1
+            latencies.setdefault(row["tier"], []).append(row["latency_ms"])
+        succeeded = [row for row in rows if row["outcome"] == "success"]
+        return {
+            "site": site,
+            "attempts": len(rows),
+            "by_tier": by_tier,
+            "by_outcome": by_outcome,
+            "median_latency_ms": {tier: median(values) for tier, values in latencies.items()},
+            "llm_input_tokens": sum(row["input_tokens"] for row in rows),
+            "llm_output_tokens": sum(row["output_tokens"] for row in rows),
+            "successes": len(succeeded),
+            "successes_without_llm": sum(
+                1 for row in succeeded if row["input_tokens"] + row["output_tokens"] == 0
+            ),
+        }
 
     # --- Workflow CRUD ---
 
