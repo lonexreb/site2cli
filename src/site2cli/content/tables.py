@@ -195,8 +195,29 @@ def parse_tables(html: str) -> list[HtmlTable]:
     return parser.tables
 
 
+def rank_tables(tables: list[HtmlTable]) -> list[HtmlTable]:
+    """Tables that hold anything, most likely data table first (issue #72).
+
+    Size alone picks an order's six-row totals table over its one-row items
+    table, so a header row of named columns counts before size.
+    """
+    # ponytail: three fixed tiers (named header and 3+ columns, named header,
+    # no header), then data cells. A two-column table is ranked as label/value
+    # even when it is the real data; the caller lists the others so the user
+    # can pick one explicitly. Upgrade: score cell content, not just shape.
+
+    def rank(table: HtmlTable) -> tuple[int, int]:
+        columns = table.columns
+        named = any(not _GENERATED_NAME.fullmatch(c) for c in columns)
+        return (named + (named and len(columns) > 2), table.size)
+
+    # A table with no cells at all is layout, not an (empty) data table.
+    candidates = [t for t in tables if any(cells for _, cells in t.raw_rows)]
+    return sorted(candidates, key=rank, reverse=True)  # stable: page order breaks ties
+
+
 def select_table(tables: list[HtmlTable], select: str = "") -> HtmlTable | None:
-    """Pick a table: ``""`` = the one with most data cells, ``"2"`` = second on
+    """Pick a table: ``""`` = the best of :func:`rank_tables`, ``"2"`` = second on
     the page, anything else = an ``id`` or a class name (``#``/``.`` prefix optional)."""
     if select.isdigit():
         return tables[int(select) - 1] if 0 < int(select) <= len(tables) else None
@@ -205,9 +226,7 @@ def select_table(tables: list[HtmlTable], select: str = "") -> HtmlTable | None:
         return next((t for t in tables if t.id == name), None) or next(
             (t for t in tables if name in t.classes), None
         )
-    # A table with no cells at all is layout, not an (empty) data table.
-    candidates = [t for t in tables if any(cells for _, cells in t.raw_rows)]
-    return max(candidates, key=lambda t: t.size, default=None)
+    return next(iter(rank_tables(tables)), None)
 
 
 def table_result(result: dict, spec: dict) -> dict:
@@ -264,4 +283,17 @@ def table_result(result: dict, spec: dict) -> dict:
     }
     if notes:
         payload["notes"] = notes
+    if spec.get("candidates") and not select:
+        # Discovery only: what "auto" passed over, so the user can pick explicitly.
+        payload["candidates"] = [
+            {
+                "index": t.index,
+                "id": t.id,
+                "classes": list(t.classes),
+                "columns": t.columns,
+                "rows": len(t.rows()[0]),
+            }
+            for t in rank_tables(tables)
+            if t is not table
+        ]
     return {**result, "data": payload}

@@ -81,7 +81,8 @@ async def discover_table_action(
         # the name survives a later full discover, which recomputes every ID.
         description=f"GET {named_after}" if named_after != path else "",
         response_content_type="text/html",
-        html_table={"select": "" if select == "auto" else select, "columns": []},
+        # "candidates" asks this one fetch for the tables not chosen; it is not stored.
+        html_table={"select": "" if select == "auto" else select, "columns": [], "candidates": 1},
     )
 
     site = registry.get_site(domain)
@@ -96,7 +97,7 @@ async def discover_table_action(
             f"No table registered ({result.get('outcome')}): {result.get('error')}"
         )
     data = result["data"]
-    endpoint.html_table["columns"] = data["columns"]
+    endpoint.html_table = {"select": endpoint.html_table["select"], "columns": data["columns"]}
 
     def same_page(action: SiteAction) -> bool:
         ep = action.endpoint
