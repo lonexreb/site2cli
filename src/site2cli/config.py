@@ -108,6 +108,13 @@ class RateLimitConfig(BaseModel):
     backoff_seconds: float = 1.0  # first wait when the server names none; doubles each retry
 
 
+class PaginationConfig(BaseModel):
+    """Bounds of one ``run --all-pages``. Hitting either is reported, never silent."""
+
+    max_pages: int = 20  # requests for distinct pages per run (rate-limit retries excluded)
+    max_items: int = 1000  # items returned per run; the list is cut here
+
+
 class CrawlConfig(BaseModel):
     """Crawl configuration defaults."""
 
@@ -135,6 +142,7 @@ class Config(BaseModel):
     browser: BrowserConfig = Field(default_factory=BrowserConfig)
     proxy: ProxyConfig = Field(default_factory=ProxyConfig)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
+    pagination: PaginationConfig = Field(default_factory=PaginationConfig)
     crawl: CrawlConfig = Field(default_factory=CrawlConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
     log_level: str = "INFO"

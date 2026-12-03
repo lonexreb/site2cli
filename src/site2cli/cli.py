@@ -288,6 +288,9 @@ def _merge_endpoints(
         params = [p if (p.name, p.location) in now else optional(p) for p in old.parameters]
         params += [optional(p) for p in new.parameters if (p.name, p.location) not in had]
         update: dict = {"parameters": params}
+        if old.pagination is None and new.pagination is not None:
+            # A hint an earlier run recorded is kept; a first one is adopted.
+            update["pagination"] = new.pagination
         old_props = (old.request_schema or {}).get("properties")
         new_props = (new.request_schema or {}).get("properties")
         if isinstance(old_props, dict) and isinstance(new_props, dict):
@@ -680,9 +683,21 @@ def run(
     har_keep_secrets: bool = typer.Option(
         False, "--har-keep-secrets", help="Do not redact cookies, auth headers and tokens in --har"
     ),
+    all_pages: bool = typer.Option(
+        False,
+        "--all-pages",
+        help="Repeat a paginated GET action until the collection ends (direct API only;"
+        " bounded by pagination.max_pages / max_items; see \"pagination\" in the result)",
+    ),
 ) -> None:
     """Execute a discovered action on a site."""
     from site2cli.router import Router
+
+    if all_pages and session:
+        raise typer.BadParameter(
+            "not supported with --session (pages are fetched over direct HTTP)",
+            param_hint="--all-pages",
+        )
 
     headers = _parse_headers(header)
     extra_headers.set(headers)
@@ -733,7 +748,8 @@ def run(
             result = _daemon_call("execute", request)
         else:
             try:
-                result = _run_async(router.execute(domain, action, param_dict))
+                options = {"all_pages": True} if all_pages else {}
+                result = _run_async(router.execute(domain, action, param_dict, **options))
             finally:
                 if recorder is not None:
                     recorder.save()  # also when a tier raised: requests were sent
@@ -761,6 +777,13 @@ def run(
         # Machine-readable on stdout, non-zero exit: the action did not complete.
         print(json.dumps(result, indent=None if compact else 2, default=str))
         raise typer.Exit(1)
+
+    paging = result.get("pagination") if isinstance(result, dict) else None
+    if isinstance(paging, dict) and not paging.get("complete"):
+        # On stderr too: an output filter may drop the "pagination" field.
+        Console(stderr=True).print(
+            f"[yellow]--all-pages: list is incomplete ({paging.get('stopped')})[/yellow]"
+        )
 
     # Apply output filters
     if grep or limit is not None or keys_only:

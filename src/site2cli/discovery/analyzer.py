@@ -47,6 +47,50 @@ def _infer_query_param_type(value: str | None) -> str:
     return "string"
 
 
+# Lower-cased query parameter names. A name only counts with an integer example.
+_PAGE_PARAMS = (
+    "page", "p", "page[number]", "paging[current]", "page_number", "pagenumber", "pageno",
+    "currentpage",
+)
+_OFFSET_PARAMS = ("offset", "start", "page[offset]")
+_SIZE_PARAMS = (
+    "limit", "per_page", "perpage", "page_size", "pagesize", "page[size]", "page[limit]",
+    "paging[pagesize]",
+)
+_LINK_NEXT = re.compile(r"""<[^>]*>[^<]*\brel\s*=\s*(?:"[^"]*\bnext\b|next\b)""", re.IGNORECASE)
+
+
+def detect_pagination(
+    method: str, query_examples: dict[str, str | None], link_headers: list[str]
+) -> dict | None:
+    """Pagination hint for a GET endpoint, or None when nothing recognisable was seen.
+
+    In order: a page-number parameter, an offset parameter next to a page-size
+    parameter, a ``Link`` response header with ``rel="next"``. Cursor-in-body
+    pagination is not detected.
+    """
+    if method.upper() != "GET":
+        return None
+
+    def first(names: tuple[str, ...]) -> str | None:
+        for name, example in query_examples.items():
+            if name.lower() in names and re.fullmatch(r"\d+", example or ""):
+                return name
+        return None
+
+    size = first(_SIZE_PARAMS)
+    with_size = {"size_param": size} if size else {}
+    page = first(_PAGE_PARAMS)
+    if page:
+        return {"style": "page", "param": page, **with_size}
+    offset = first(_OFFSET_PARAMS)
+    if offset and size:  # "start" alone could be anything
+        return {"style": "offset", "param": offset, **with_size}
+    if any(_LINK_NEXT.search(value) for value in link_headers):
+        return {"style": "link"}
+    return None
+
+
 def _infer_json_schema(data: object) -> dict:
     """Infer a JSON Schema from a sample value."""
     if data is None:
@@ -203,6 +247,16 @@ class TrafficAnalyzer:
                     example_request=example_request,
                     example_response=example_response,
                     auth_required=auth_required,
+                    pagination=detect_pagination(
+                        method,
+                        seen_query_params,
+                        [
+                            h.value
+                            for exch in exchanges
+                            for h in exch.response.headers
+                            if h.name.lower() == "link"
+                        ],
+                    ),
                 )
             )
         return endpoints

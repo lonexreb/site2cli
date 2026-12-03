@@ -30,6 +30,7 @@ from site2cli.outcome import (
     shape_failure,
 )
 from site2cli.registry import site_key
+from site2cli.tiers.pagination import fetch_all_pages
 
 
 class DirectAPIExecutor:
@@ -102,6 +103,29 @@ class DirectAPIExecutor:
                     client.close()
 
         return await self._execute_http(site, endpoint, params, expects_json)
+
+    async def execute_all_pages(
+        self, site: SiteEntry, endpoint: EndpointInfo, params: dict
+    ) -> dict:
+        """Execute a paginated GET page by page; see ``fetch_all_pages``."""
+        if (endpoint.pagination or {}).get("style") == "link":
+            # The generated client returns the body only, and the next page is
+            # named in a response header: always raw HTTP, as for HTML tables.
+            expects_json = _expects_json(endpoint)
+
+            async def fetch(page_params: dict) -> dict:
+                return await self._execute_http(site, endpoint, page_params, expects_json)
+        else:
+            async def fetch(page_params: dict) -> dict:
+                return await self.execute(site, endpoint, page_params)
+
+        return await fetch_all_pages(
+            fetch,
+            endpoint,
+            params,
+            self._config.pagination,
+            site.base_url.rstrip("/") + endpoint.path_pattern,
+        )
 
     async def _retry_rate_limited(
         self, method: str, send: Callable[[], Awaitable[dict]]
