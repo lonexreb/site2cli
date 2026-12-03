@@ -11,12 +11,14 @@ from urllib.parse import urlparse
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from site2cli import __version__
 from site2cli.config import get_config
+from site2cli.models import CaptureStats
 
-app = typer.Typer(
+app =typer.Typer(
     name="site2cli",
     help="Turn any website into a CLI/API for AI agents.",
     invoke_without_command=True,
@@ -92,6 +94,26 @@ def _run_async(coro):
         with concurrent.futures.ThreadPoolExecutor() as pool:
             return pool.submit(asyncio.run, coro).result()
     return loop.run_until_complete(coro)
+
+
+def _print_capture_stats(stats: CaptureStats) -> None:
+    """Say what a capture saw and why it kept nothing (issue #49)."""
+    unanswered = stats.seen - stats.static - stats.other_domain - stats.non_api - stats.kept
+    console.print(
+        f"  Saw {stats.seen} requests: {stats.static} static assets, "
+        f"{stats.other_domain} on other domains, {stats.non_api} non-API (HTML/other), "
+        f"{stats.kept} API-like, {max(unanswered, 0)} without a response",
+        soft_wrap=True,
+    )
+    if stats.final_url:
+        console.print(f"  Landed on: {escape(stats.final_url)}", soft_wrap=True)
+    labels = {"static": "static", "other_domain": "other domain", "non_api": "non-API"}
+    for d in stats.dropped:
+        console.print(
+            f"    dropped ({labels.get(d.reason, d.reason)}, "
+            f"{escape(d.content_type or 'no content type')}): {escape(d.url[:200])}",
+            soft_wrap=True,
+        )
 
 
 # --- Core Commands ---
@@ -192,6 +214,7 @@ def discover(
     if replay:
         trace = load_trace(Path(replay))
         exchanges = trace.exchanges
+        stats = trace.stats
         console.print(f"  Replaying [bold]{len(exchanges)}[/bold] exchanges from {replay}")
     else:
         async def do_capture():
@@ -201,27 +224,39 @@ def discover(
 
                 explorer = BrowserExplorer()
                 result = await explorer.explore(url, goal)
-                return result.get("exchanges", [])
+                return result.get("exchanges", []), result.get("stats")
             else:
-                return await capture.capture_page_traffic(url, duration_seconds=15)
+                kept = await capture.capture_page_traffic(url, duration_seconds=15)
+                return kept, capture.stats
 
         with console.status("[bold green]Launching browser and capturing traffic..."):
-            exchanges = _run_async(do_capture())
+            exchanges, stats = _run_async(do_capture())
 
     if save_trace_path:
         trace_out = Path(save_trace_path)
-        save_trace(exchanges, trace_out, site_url=url, target_domain=domain)
+        save_trace(exchanges, trace_out, site_url=url, target_domain=domain, stats=stats)
         console.print(f"  Saved trace to [bold]{trace_out}[/bold]")
 
     api_exchanges = [
         ex for ex in exchanges if capture._is_api_like(ex.request.url, ex.response.content_type)
     ] if not action else exchanges
 
-    if not api_exchanges:
+    if stats and stats.auth_page:
         console.print(
-            "[yellow]No API traffic captured.[/yellow]"
-            " The site may not use XHR/Fetch APIs."
+            f"[yellow]Landed on a {stats.auth_page} page:[/yellow] {escape(stats.final_url)}"
+            " (stored cookies may be missing, expired or rejected)",
+            soft_wrap=True,
         )
+
+    if not api_exchanges:
+        if stats and stats.seen:
+            console.print("[yellow]No API traffic captured.[/yellow]")
+            _print_capture_stats(stats)
+        else:
+            console.print(
+                "[yellow]No API traffic captured.[/yellow]"
+                " The site may not use XHR/Fetch APIs."
+            )
         console.print("Try with --action to specify what to do on the site.")
         raise typer.Exit(1)
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from site2cli.models import CapturedExchange
+from site2cli.models import CapturedExchange, CaptureStats
 
 
 class Trace(BaseModel):
@@ -25,6 +25,7 @@ class Trace(BaseModel):
     target_domain: str | None = None
     captured_at: datetime = Field(default_factory=datetime.utcnow)
     exchanges: list[CapturedExchange] = Field(default_factory=list)
+    stats: CaptureStats | None = None  # absent in traces saved before issue #49
 
 
 def save_trace(
@@ -33,11 +34,13 @@ def save_trace(
     *,
     site_url: str = "",
     target_domain: str | None = None,
+    stats: CaptureStats | None = None,
 ) -> Path:
     trace = Trace(
         site_url=site_url,
         target_domain=target_domain,
         exchanges=exchanges,
+        stats=stats,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(trace.model_dump_json(indent=2), encoding="utf-8")
