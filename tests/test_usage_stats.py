@@ -262,10 +262,18 @@ def test_stats_unknown_site_exits_nonzero(cli_registry):
     assert result.exit_code == 1 and "not found" in result.output
 
 
-def test_stats_site_argument_uses_site_completion():
-    import click
-    import typer
-
-    command = typer.main.get_command(cli.app).commands["stats"]  # type: ignore[attr-defined]
-    site = next(p for p in command.params if p.name == "site")
-    assert isinstance(site, click.Argument) and site._custom_shell_complete is not None
+def test_stats_site_argument_completes_site_keys(cli_registry):
+    # Driven through the completion protocol: the argument's class differs
+    # between Typer versions, the suggestions do not.
+    result = CliRunner().invoke(
+        cli.app,
+        [],
+        prog_name="site2cli",
+        env={
+            "_SITE2CLI_COMPLETE": "complete_fish",
+            "_TYPER_COMPLETE_FISH_ACTION": "get-args",
+            "_TYPER_COMPLETE_ARGS": "site2cli stats o",
+        },
+    )
+    assert result.exit_code == 0, result.output
+    assert "other.test" in result.output and "shop.test" not in result.output
