@@ -50,6 +50,41 @@ def _get_registry():
     return SiteRegistry(config.db_path)
 
 
+def _complete_rows(sql: str, args: tuple[str, ...] = ()) -> list[tuple[str, str]]:
+    """Registry rows for shell completion. Runs on every TAB: never raises, never prints."""
+    try:
+        if not get_config().db_path.exists():
+            return []
+        registry = _get_registry()
+        try:
+            return [(row[0], row[1] or "") for row in registry.conn.execute(sql, args)]
+        finally:
+            registry.close()
+    except Exception:  # a broken registry means no suggestions, not a traceback in the prompt
+        return []
+
+
+def _complete_site(incomplete: str) -> list[tuple[str, str]]:
+    """Complete a site argument to registry keys (host or host:port)."""
+    rows = _complete_rows("SELECT domain, base_url FROM sites ORDER BY domain")
+    return [row for row in rows if row[0].startswith(incomplete)]
+
+
+def _complete_action(ctx: typer.Context, incomplete: str) -> list[tuple[str, str]]:
+    """Complete an action argument to the actions of the site already typed as ``domain``."""
+    typed = ctx.params.get("domain") or ""
+    sites = [key for key, _ in _complete_rows("SELECT domain, base_url FROM sites")]
+    # Same reading as SiteRegistry.matching_sites: an exact key, else a bare host
+    # that means exactly one stored site.
+    keys = [typed] if typed in sites else [k for k in sites if k.split(":")[0] == typed]
+    if len(keys) != 1:
+        return []
+    rows = _complete_rows(
+        "SELECT name, description FROM actions WHERE site_domain = ? ORDER BY name", (keys[0],)
+    )
+    return [row for row in rows if row[0].startswith(incomplete)]
+
+
 def _daemon_call(method: str, params: dict) -> dict:
     """Call the daemon, which owns named browser sessions.
 
@@ -534,8 +569,8 @@ def discover(
 
 @app.command()
 def run(
-    domain: str = typer.Argument(help="Site domain"),
-    action: str = typer.Argument(help="Action to execute"),
+    domain: str = typer.Argument(help="Site domain", autocompletion=_complete_site),
+    action: str = typer.Argument(help="Action to execute", autocompletion=_complete_action),
     params: Optional[list[str]] = typer.Argument(None, help="key=value parameters"),
     json_output: bool = typer.Option(False, "--json", help="Output raw JSON"),
     no_headless: bool = typer.Option(False, "--no-headless", help="Show browser window"),
@@ -1440,7 +1475,9 @@ def sites_list() -> None:
 
 
 @sites_app.command("show")
-def sites_show(domain: str = typer.Argument(help="Site domain to show")) -> None:
+def sites_show(
+    domain: str = typer.Argument(help="Site domain to show", autocompletion=_complete_site),
+) -> None:
     """Show details for a discovered site."""
     registry = _get_registry()
     site = registry.get_site(domain)
@@ -1479,8 +1516,8 @@ def sites_show(domain: str = typer.Argument(help="Site domain to show")) -> None
 
 @sites_app.command("transport")
 def sites_transport(
-    domain: str = typer.Argument(help="Site domain"),
-    action: str = typer.Argument(help="Action name"),
+    domain: str = typer.Argument(help="Site domain", autocompletion=_complete_site),
+    action: str = typer.Argument(help="Action name", autocompletion=_complete_action),
     status: str = typer.Argument(
         help="browser_required (never use direct HTTP) or http_candidate (allow it again)"
     ),
@@ -1502,7 +1539,9 @@ def sites_transport(
 
 
 @sites_app.command("remove")
-def sites_remove(domain: str = typer.Argument(help="Site domain to remove")) -> None:
+def sites_remove(
+    domain: str = typer.Argument(help="Site domain to remove", autocompletion=_complete_site),
+) -> None:
     """Remove a site from the registry."""
     registry = _get_registry()
     if registry.remove_site(domain):
@@ -1519,7 +1558,7 @@ app.add_typer(auth_app, name="auth")
 
 @auth_app.command("login")
 def auth_login(
-    domain: str = typer.Argument(help="Site domain"),
+    domain: str = typer.Argument(help="Site domain", autocompletion=_complete_site),
     method: str = typer.Option("cookie", help="Auth method: cookie, api-key, token"),
 ) -> None:
     """Set up authentication for a site."""
@@ -1548,7 +1587,9 @@ def auth_login(
 
 
 @auth_app.command("logout")
-def auth_logout(domain: str = typer.Argument(help="Site domain")) -> None:
+def auth_logout(
+    domain: str = typer.Argument(help="Site domain", autocompletion=_complete_site),
+) -> None:
     """Clear stored authentication for a site."""
     from site2cli.auth.manager import AuthManager
 
@@ -1574,7 +1615,9 @@ def _header_site(site: str) -> str:
 
 @auth_header_app.command("set")
 def auth_header_set(
-    site: str = typer.Argument(help="Site key (host or host:port) or URL"),
+    site: str = typer.Argument(
+        help="Site key (host or host:port) or URL", autocompletion=_complete_site
+    ),
     header: Optional[str] = typer.Argument(
         None, help='Header as "Name: value"; prompted for (hidden) when omitted'
     ),
@@ -1599,7 +1642,9 @@ def auth_header_set(
 
 @auth_header_app.command("list")
 def auth_header_list(
-    site: str = typer.Argument(help="Site key (host or host:port) or URL"),
+    site: str = typer.Argument(
+        help="Site key (host or host:port) or URL", autocompletion=_complete_site
+    ),
 ) -> None:
     """List the names of the headers stored for a site. Values are never shown."""
     from site2cli.auth.manager import AuthManager
@@ -1615,7 +1660,9 @@ def auth_header_list(
 
 @auth_header_app.command("remove")
 def auth_header_remove(
-    site: str = typer.Argument(help="Site key (host or host:port) or URL"),
+    site: str = typer.Argument(
+        help="Site key (host or host:port) or URL", autocompletion=_complete_site
+    ),
     name: str = typer.Argument(help="Header name"),
 ) -> None:
     """Remove a stored header from a site."""
@@ -1911,7 +1958,9 @@ app.add_typer(mcp_app, name="mcp")
 
 @mcp_app.command("generate")
 def mcp_generate(
-    domain: str = typer.Argument(help="Site domain to generate MCP server for"),
+    domain: str = typer.Argument(
+        help="Site domain to generate MCP server for", autocompletion=_complete_site
+    ),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Output file path"),
 ) -> None:
     """Generate an MCP server for a discovered site."""
@@ -1964,7 +2013,9 @@ def mcp_generate(
 
 @mcp_app.command("serve")
 def mcp_serve(
-    domain: str = typer.Argument(help="Site domain to serve MCP for"),
+    domain: str = typer.Argument(
+        help="Site domain to serve MCP for", autocompletion=_complete_site
+    ),
 ) -> None:
     """Start an MCP server for a discovered site."""
     from site2cli.config import get_config
@@ -2020,7 +2071,9 @@ app.add_typer(health_app, name="health")
 
 @health_app.command("check")
 def health_check(
-    domain: Optional[str] = typer.Argument(None, help="Site domain (all if omitted)"),
+    domain: Optional[str] = typer.Argument(
+        None, help="Site domain (all if omitted)", autocompletion=_complete_site
+    ),
 ) -> None:
     """Check health of discovered APIs."""
     from site2cli.health.monitor import HealthMonitor
@@ -2055,8 +2108,8 @@ def health_check(
 
 @health_app.command("repair")
 def health_repair(
-    domain: str = typer.Argument(help="Site domain"),
-    action: str = typer.Argument(help="Action to repair"),
+    domain: str = typer.Argument(help="Site domain", autocompletion=_complete_site),
+    action: str = typer.Argument(help="Action to repair", autocompletion=_complete_action),
 ) -> None:
     """Attempt to auto-repair a broken action."""
     from site2cli.health.self_heal import SelfHealer
@@ -2082,7 +2135,7 @@ app.add_typer(community_app, name="community")
 
 @community_app.command("export")
 def community_export(
-    domain: str = typer.Argument(help="Site domain to export"),
+    domain: str = typer.Argument(help="Site domain to export", autocompletion=_complete_site),
     output: Optional[str] = typer.Option(None, "--output", "-o"),
 ) -> None:
     """Export a site spec for community sharing."""
