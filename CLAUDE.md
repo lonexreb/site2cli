@@ -16,6 +16,7 @@ src/site2cli/
 ├── registry.py         # SQLite site registry
 ├── router.py           # Tier router (picks best execution method)
 ├── outcome.py          # Execution outcomes shared by all tiers (success, rejected, unknown...)
+├── har.py              # HAR 1.2 export of direct-API requests (`run --har`), secrets redacted
 ├── discovery/
 │   ├── capture.py      # CDP-based network traffic capture
 │   ├── analyzer.py     # LLM-assisted pattern analysis
@@ -23,7 +24,8 @@ src/site2cli/
 │   ├── client_generator.py # Python client code generation
 │   ├── js_client_generator.py # Zero-dep ES-module JS client (.mjs)
 │   ├── coverage_report.py  # Dark-theme HTML coverage report with gap detection
-│   └── trace.py        # Portable Trace JSON (save_trace / load_trace) for offline replay
+│   ├── trace.py        # Portable Trace JSON (save_trace / load_trace) for offline replay
+│   └── table_actions.py # Register a server-rendered HTML table as a runnable action (`discover --table`)
 ├── browser/
 │   ├── retry.py        # Async retry with delay for browser actions
 │   ├── wait.py         # Rich wait conditions (network-idle, selector, stable)
@@ -40,6 +42,7 @@ src/site2cli/
 ├── content/
 │   ├── converter.py    # HTML to markdown/text conversion, main content extraction
 │   ├── chunker.py      # RAG chunking (fixed / sentence / heading strategies)
+│   ├── tables.py       # HTML table parsing and selection (stdlib html.parser)
 │   └── pdf.py          # PDF parsing via pdfplumber (text / markdown / page count)
 ├── search/
 │   └── engine.py       # DuckDuckGo search + chained scrape / extract
@@ -104,12 +107,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 618 unit/integration tests (no network)
+pytest                    # 680 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 624 tests (618 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 686 tests (680 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -156,6 +159,14 @@ pytest -v                 # Verbose output
 - `test_session_browser.py` — Named sessions through the daemon with real Chromium (skips if absent)
 - `test_reliability_benchmark.py` — Runs experiment 16 once; fails if any scenario regresses
 - `test_transport_gate.py` — Transport status, evidence-based promotion, registry migration
+- `test_api_first_fixes.py` — Regressions from driving a real admin site API-first (headers, Accept, JSON output, unknown arguments, generated client)
+- `test_rediscovery_merge.py` — Re-discovery merges into existing actions and never across ports
+- `test_site_key.py` — Sites keyed by host plus non-default port; legacy rows; cookies per host
+- `test_discover_diagnostics.py` — Capture statistics and "why nothing was kept" output
+- `test_multi_page_discover.py` — Several pages of one site in one discover run (real Chromium, skips if absent)
+- `test_extra_headers.py` — `--header` on discover/run/scrape, never saved or printed
+- `test_har_export.py` — `run --har` output and redaction
+- `test_html_table_actions.py` — HTML table parsing, table actions through the API tier
 
 
 ## Live Validation (8 Experiments)
@@ -205,6 +216,7 @@ Heavy deps are optional to keep base install lightweight:
 - `RESEARCH-EXPERIMENT.md` — Experiment records, findings, learnings & mistakes
 - `RESEARCH-DEEP-DIVE.md` — Market analysis (Perplexity, WebMCP, competitive landscape)
 - `CLAUDE.md` — This file; conventions and project structure
+- `learning.md` — Running notes from driving real sites API-first: design rules, process notes, open questions
 
 ## Running
 

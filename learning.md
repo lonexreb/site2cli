@@ -29,6 +29,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 | Python-safe names are fine on the wire | `paging[pageSize]` was sent as `paging_pagesize` | #57 |
 | A hostname identifies a site | Two apps on one host, different ports, shared one registry row, spec and client | #60 |
 | Re-discovering a site refreshes it | It replaced parameters, spec and client with one page's view and reset the stats | #61 |
+| Every page's data arrives as JSON | Reviews, search terms, reports and order lines are server-rendered tables with no data request at all | #65 |
+| One page shows what a site can do | Each admin grid is its own page; one run now loads several in one browser session | #64 |
 
 ## Design rules that came out of it
 
@@ -54,6 +56,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   provenance, not by pattern.
 - **Say what was not done.** A PR that says "Closes #N" closes the issue even when half of its
   "Done when" is untouched; #51 was reopened for the workflow/browser part.
+- **Heuristics that pick "the biggest" are unstable.** The largest table on a page is the data
+  table until the result is empty, when a layout table wins. Table actions remember the column
+  names seen at discovery and prefer a table that shares them. Ids are no better: Magento's
+  best-seller table id is random per request.
+- **An empty result and a login page must not look alike.** A table action with no matching
+  table on a 200 page is `unexpected_response`, or `auth_required` when it is a login page —
+  never a successful empty list.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -71,13 +80,20 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   to prove a test fails without the fix.
 - CodeRabbit's best findings were again about seams and legacy data (a legacy row being repointed
   at another port, IPv6 hosts losing their cookie file), not style.
+- A new feature in a new module cannot be seen failing "without the fix" test by test: the test
+  file fails at import. Disable one branch of the new code instead to prove a test bites.
+- Registry actions come back in name order, not insertion order; do not rely on position.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
 ## Open questions
 
 - Mutate and navigate tasks (96 of 182 on shop-admin) are untested.
-- 54 of 86 retrieval tasks need data that exists only as server-rendered HTML tables (#50).
+- HTML table actions (#65) reach the 54 retrieval tasks that had no JSON endpoint, but this is
+  not yet measured against the scorer. Known gaps: the review grid truncates review text, an
+  order page is one action per order (literal paths), and the best-seller report takes its filter
+  in a path segment, so it returns the unfiltered report.
+- Multi-page discover waits the full capture window on every page (about 15 s each).
 - If discovery itself runs logged out, the stub response is what gets recorded as "expected".
 - Stored cookies are one jar per host. Two apps on one host that use the same cookie name and
   path overwrite each other, and `store_cookies` replaces the whole jar.
