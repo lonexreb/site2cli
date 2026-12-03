@@ -542,7 +542,7 @@ def run(
     har: Optional[Path] = typer.Option(
         None,
         "--har",
-        help="Write the direct-API requests of this run as HAR 1.2 (appends to an existing HAR)",
+        help="Write the requests of this run as HAR 1.2 (appends to an existing HAR)",
     ),
     har_keep_secrets: bool = typer.Option(
         False, "--har-keep-secrets", help="Do not redact cookies, auth headers and tokens in --har"
@@ -557,10 +557,8 @@ def run(
     if har:
         from site2cli.har import HarRecorder
 
-        if session:
-            # A session run executes inside the daemon, which this process cannot observe.
-            raise typer.BadParameter("--har cannot be combined with --session yet")
         try:
+            # With --session this only checks the path; the daemon does the recording.
             recorder = HarRecorder(har, redact=not har_keep_secrets)
         except (ValueError, OSError) as exc:
             raise typer.BadParameter(str(exc), param_hint="--har") from exc
@@ -586,30 +584,36 @@ def run(
 
     with console.status(f"[bold green]Executing {action} on {domain}..."):
         if session:
-            result = _daemon_call(
-                "execute",
-                {
-                    "session": session,
-                    "domain": domain,
-                    "action": action,
-                    "params": param_dict,
-                    "browser": _browser_options(not no_headless, profile, proxy),
-                    "headers": headers,
-                },
-            )
+            request = {
+                "session": session,
+                "domain": domain,
+                "action": action,
+                "params": param_dict,
+                "browser": _browser_options(not no_headless, profile, proxy),
+                "headers": headers,
+            }
+            if har:
+                # The run happens in the daemon, which this process cannot
+                # observe: it records, saves and reports the count back.
+                request["har_path"] = str(har.resolve())
+                request["har_keep_secrets"] = har_keep_secrets
+            result = _daemon_call("execute", request)
         else:
-            result = _run_async(router.execute(domain, action, param_dict))
+            try:
+                result = _run_async(router.execute(domain, action, param_dict))
+            finally:
+                if recorder is not None:
+                    recorder.save()  # also when a tier raised: requests were sent
 
     if recorder is not None:
-        recorder.save()
-        if isinstance(result, dict):
-            result = {**result, "har_path": str(recorder.path), "har_entries": recorder.recorded}
-        if not recorder.recorded:
-            # Only the direct-API tier is recorded; say so rather than imply a capture.
-            Console(stderr=True).print(
-                "[yellow]--har: no direct-API request was made; "
-                "workflow and browser tiers are not recorded[/yellow]"
-            )
+        if session:
+            recorded = result.get("har_entries", 0) if isinstance(result, dict) else 0
+        else:
+            recorded = recorder.recorded
+            if isinstance(result, dict):
+                result = {**result, "har_path": str(recorder.path), "har_entries": recorded}
+        if not recorded:
+            Console(stderr=True).print("[yellow]--har: no request was recorded[/yellow]")
 
     if isinstance(result, dict) and "error" in result and "available_actions" in result:
         console.print(f"[red]{result['error']}[/red]")

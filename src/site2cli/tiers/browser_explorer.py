@@ -11,13 +11,16 @@ from site2cli.discovery.capture import TrafficCapture
 if TYPE_CHECKING:
     from playwright.async_api import Page
 
+    from site2cli.har import HarRecorder
+
 
 class BrowserExplorer:
     """Tier 1 executor: uses LLM to drive browser interactions."""
 
-    def __init__(self, registry: object | None = None) -> None:
+    def __init__(self, registry: object | None = None, har: HarRecorder | None = None) -> None:
         self._config = get_config()
         self._registry = registry  # SiteRegistry for saving workflows
+        self._har = har  # records the requests of execute_action, not of explore
 
     async def explore(self, url: str, goal: str) -> dict:
         """Use LLM-driven browser to accomplish a goal on a website.
@@ -70,6 +73,7 @@ class BrowserExplorer:
         async with create_browser_context(
             profile=profile or config.browser.profile,
             inject_cookies_for=inject_cookies_for or domain,
+            har=self._har,
         ) as (_browser, _context, page):
             try:
                 await page.goto(url, wait_until="networkidle", timeout=config.browser.timeout_ms)

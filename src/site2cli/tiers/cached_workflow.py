@@ -13,6 +13,8 @@ from site2cli.models import ParameterInfo, RecordedWorkflow, WorkflowStep
 if TYPE_CHECKING:
     from playwright.async_api import Page
 
+    from site2cli.har import HarRecorder
+
 
 class WorkflowRecorder:
     """Records browser interactions as replayable workflows."""
@@ -72,8 +74,9 @@ class WorkflowRecorder:
 class WorkflowPlayer:
     """Replays recorded workflows with parameter substitution."""
 
-    def __init__(self) -> None:
+    def __init__(self, har: HarRecorder | None = None) -> None:
         self._config = get_config()
+        self._har = har
 
     async def replay(
         self,
@@ -96,6 +99,7 @@ class WorkflowPlayer:
         async with create_browser_context(
             profile=profile or config.browser.profile,
             inject_cookies_for=cookie_domain,
+            har=self._har,
         ) as (_browser, _context, page):
             if start_url:
                 await page.goto(

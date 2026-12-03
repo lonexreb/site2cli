@@ -199,12 +199,10 @@ def test_cli_run_har_refuses_bad_targets_before_sending(base_url: str, tmp_path:
     args = ["run", "local.test", "orders", "name=desk"]
 
     clobber = CliRunner().invoke(cli.app, [*args, "--har", str(not_har)])
-    in_session = CliRunner().invoke(
-        cli.app, [*args, "--har", str(tmp_path / "n.har"), "--session", "s"]
-    )
+    in_session = CliRunner().invoke(cli.app, [*args, "--har", str(not_har), "--session", "s"])
 
     assert clobber.exit_code == 2
-    assert in_session.exit_code == 2
+    assert in_session.exit_code == 2  # checked here, before the daemon is asked
     assert not_har.read_text() == '{"mine": true}'
     assert _Api.hits == 0
 
@@ -230,3 +228,60 @@ def test_header_given_on_the_command_line_is_redacted_whatever_its_name(
         {"name": h["name"].lower(), "value": h["value"]} for h in sent
     ]
     assert "KNOCK-SECRET" not in out.read_text()
+
+
+@pytest.mark.parametrize("redact", [True, False])
+def test_redirect_target_query_is_redacted_in_header_and_redirect_url(
+    tmp_path: Path, redact: bool
+) -> None:
+    recorder = HarRecorder(tmp_path / "r.har", redact=redact)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            302, headers={"Location": "/home?token=QUERY-SECRET&page=2"}
+        )
+    )
+    with httpx.Client(transport=transport, event_hooks=recorder.event_hooks()) as client:
+        client.get("http://local.test/login")
+    text = recorder.save().read_text()
+    response = json.loads(text)["log"]["entries"][0]["response"]
+    assert ("QUERY-SECRET" in text) is (not redact)
+    assert "page=2" in response["redirectURL"]
+    assert response["redirectURL"] == next(
+        h["value"] for h in response["headers"] if h["name"].lower() == "location"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_waits_for_a_response_that_arrives_while_flushing(tmp_path: Path) -> None:
+    import asyncio
+
+    recorder = HarRecorder(tmp_path / "f.har")
+    finished: list[str] = []
+
+    async def late() -> None:
+        await asyncio.sleep(0.05)
+        finished.append("late")
+
+    async def first() -> None:
+        await asyncio.sleep(0.05)
+        recorder._page_tasks.append(asyncio.ensure_future(late()))
+
+    recorder._page_tasks.append(asyncio.ensure_future(first()))
+    await recorder.flush()
+    assert finished == ["late"]
+
+
+def test_har_is_saved_when_the_run_raises(
+    base_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from site2cli.router import Router
+
+    async def boom(self: Router, domain: str, action: str, params: dict) -> dict:
+        raise RuntimeError("page.goto failed")
+
+    monkeypatch.setattr(Router, "execute", boom)
+    _register(base_url)
+    out = tmp_path / "network.har"
+    result = CliRunner().invoke(cli.app, ["run", "local.test", "orders", "--har", str(out)])
+    assert isinstance(result.exception, RuntimeError)
+    assert json.loads(out.read_text())["log"]["entries"] == []

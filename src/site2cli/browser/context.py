@@ -12,6 +12,8 @@ from site2cli.config import extra_headers, get_config
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Page, Playwright
 
+    from site2cli.har import HarRecorder
+
 _DEFAULT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -28,6 +30,7 @@ async def create_browser_context(
     inject_cookies_for: str | None = None,
     proxy: dict | None = None,
     headless: bool | None = None,
+    har: HarRecorder | None = None,
 ) -> AsyncIterator[tuple[Browser, BrowserContext, Page]]:
     """Create a browser context with cookies, profile, and session support.
 
@@ -40,6 +43,7 @@ async def create_browser_context(
         inject_cookies_for: Domain to inject stored cookies for.
         proxy: Playwright proxy dict; overrides the configured proxy.
         headless: Overrides the configured headless setting for a new browser.
+        har: Records the requests the yielded page makes (``run --har``).
 
     Yields:
         Tuple of (browser, context, page).
@@ -58,7 +62,13 @@ async def create_browser_context(
         try:
             browser, context, page = await _launch(pw, profile, proxy, headless, inject_cookies_for)
             await _apply_extra_headers(page)
-            yield browser, context, page  # type: ignore[misc]
+            if har:
+                har.attach_page(page)
+            try:
+                yield browser, context, page  # type: ignore[misc]
+            finally:
+                if har:
+                    await har.flush()  # while the page can still be asked for headers
         finally:
             try:
                 if browser:
@@ -104,9 +114,15 @@ async def create_browser_context(
             session_manager.register(session_name, browser, context, pw, profile)
     try:
         await _apply_extra_headers(page)
+        if har:
+            har.attach_page(page)
         yield browser, context, page  # type: ignore[misc]
     finally:
-        await _close_temp_page(context, page)
+        try:
+            if har:
+                await har.flush()
+        finally:
+            await _close_temp_page(context, page)
 
 
 async def _apply_extra_headers(page: Page) -> None:
