@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import importlib.util
 import inspect
-from collections.abc import Callable
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -24,6 +26,7 @@ from site2cli.outcome import (
     Outcome,
     classify_exception,
     classify_response,
+    parse_retry_after,
     shape_failure,
 )
 from site2cli.registry import site_key
@@ -32,10 +35,18 @@ from site2cli.registry import site_key
 class DirectAPIExecutor:
     """Tier 3 executor: uses generated API clients or direct HTTP calls."""
 
-    def __init__(self, har: HarRecorder | None = None) -> None:
+    def __init__(
+        self,
+        har: HarRecorder | None = None,
+        *,
+        clock: Callable[[], float] = time.time,
+        sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
         self._config = get_config()
         self._auth = AuthManager()
         self._har = har
+        self._clock = clock  # epoch seconds; only used to read Retry-After dates
+        self._sleep = sleeper
 
     async def execute(
         self,
@@ -68,24 +79,81 @@ class DirectAPIExecutor:
         if call is not None:
             client, method, call_params = call
             # From here the request may reach the server: never fall through
-            # to a second request, whatever happens.
+            # to raw HTTP, whatever happens. A rate-limit retry stays on this
+            # client, so the budget is never restarted by a change of path.
+            async def send_with_client() -> dict:
+                try:
+                    data = method(**call_params)
+                except Exception as exc:
+                    return {**classify_exception(exc), **self._transport("generated_client")}
+                mismatch = shape_failure(data, _expected_keys(endpoint))
+                if mismatch:
+                    return {"data": data, **mismatch, **self._transport("generated_client")}
+                return {
+                    "outcome": Outcome.SUCCESS.value,
+                    "data": data,
+                    **self._transport("generated_client"),
+                }
+
             try:
-                data = method(**call_params)
-            except Exception as exc:
-                return {**classify_exception(exc), **self._transport("generated_client")}
+                return await self._retry_rate_limited(endpoint.method, send_with_client)
             finally:
                 with contextlib.suppress(Exception):
                     client.close()
-            mismatch = shape_failure(data, _expected_keys(endpoint))
-            if mismatch:
-                return {"data": data, **mismatch, **self._transport("generated_client")}
-            return {
-                "outcome": Outcome.SUCCESS.value,
-                "data": data,
-                **self._transport("generated_client"),
-            }
 
         return await self._execute_http(site, endpoint, params, expects_json)
+
+    async def _retry_rate_limited(
+        self, method: str, send: Callable[[], Awaitable[dict]]
+    ) -> dict:
+        """Send, and re-send a rate-limited (HTTP 429) safe request within a budget.
+
+        Only ``SAFE_METHODS`` are re-sent. The server's ``Retry-After`` is
+        honoured exactly; without a usable one the wait doubles from
+        ``backoff_seconds``. A wait that does not fit in what is left of
+        ``max_wait_seconds`` is not slept: the rate-limited result is returned
+        with the parsed wait so the caller can decide.
+
+        The budget belongs to this one call. It is not shared with concurrent
+        calls or other processes, and the router never moves a rate-limited
+        action to another tier, so nothing restarts it.
+        """
+        limits = self._config.rate_limit
+        attempts = 0
+        waited = 0.0
+        while True:
+            attempts += 1
+            result = await send()
+            if result.get("outcome") != Outcome.RATE_LIMITED.value:
+                if attempts > 1:
+                    result["rate_limit"] = {"attempts": attempts, "waited_seconds": waited}
+                return result
+
+            seconds, reason = parse_retry_after(result.get("retry_after"), self._clock())
+            delay = seconds
+            if delay is None:
+                delay = limits.backoff_seconds * 2 ** (attempts - 1)
+            if method.upper() not in SAFE_METHODS:
+                stopped = f"{method.upper()} is not replay-safe; not retried"
+            elif attempts >= limits.max_attempts:
+                stopped = f"attempt budget used ({limits.max_attempts})"
+            elif waited + delay > limits.max_wait_seconds:
+                stopped = (
+                    f"waiting {delay:g}s more would exceed the"
+                    f" {limits.max_wait_seconds:g}s wait budget"
+                )
+            else:
+                await self._sleep(delay)
+                waited += delay
+                continue
+            result["rate_limit"] = {
+                "attempts": attempts,
+                "waited_seconds": waited,
+                "retry_after_seconds": seconds,
+                "stopped": stopped,
+                **({"retry_after_reason": reason} if reason else {}),
+            }
+            return result
 
     def _load_client_call(
         self, site: SiteEntry, endpoint: EndpointInfo, params: dict
@@ -236,22 +304,25 @@ class DirectAPIExecutor:
             client_kwargs["event_hooks"] = self._har.async_event_hooks()
 
         async with httpx.AsyncClient(**client_kwargs) as client:
-            try:
-                response = await client.request(
-                    endpoint.method,
-                    url,
-                    params=query_params or None,
-                    json=body_params or None,
-                )
-            except httpx.HTTPError as exc:
-                return {**classify_exception(exc), **self._transport("http")}
 
-        return {
-            **classify_response(
-                response, expects_json=expects_json, expected_keys=_expected_keys(endpoint)
-            ),
-            **self._transport("http"),
-        }
+            async def send() -> dict:
+                try:
+                    response = await client.request(
+                        endpoint.method,
+                        url,
+                        params=query_params or None,
+                        json=body_params or None,
+                    )
+                except httpx.HTTPError as exc:
+                    return {**classify_exception(exc), **self._transport("http")}
+                return {
+                    **classify_response(
+                        response, expects_json=expects_json, expected_keys=_expected_keys(endpoint)
+                    ),
+                    **self._transport("http"),
+                }
+
+            return await self._retry_rate_limited(endpoint.method, send)
 
     def _transport(self, name: str) -> dict:
         """Non-secret description of how the request was sent."""

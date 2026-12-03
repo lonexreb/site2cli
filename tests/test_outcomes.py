@@ -87,6 +87,10 @@ class _NoAuth:
         return []
 
 
+async def _no_sleep(seconds: float) -> None:
+    pass
+
+
 class _Browser:
     """Stands in for the browser tier and counts how often it is used."""
 
@@ -128,6 +132,7 @@ def env(tmp_path, server):
         registry.add_site(site)
         router = Router(registry)
         router._direct_api._auth = _NoAuth()
+        router._direct_api._sleep = _no_sleep  # rate-limit backoff (#7) must not slow the suite
         router._browser = _Browser()
         return router
 
