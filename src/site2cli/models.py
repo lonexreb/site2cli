@@ -79,6 +79,16 @@ class DroppedRequest(BaseModel):
     content_type: str | None = None
 
 
+class PageVisit(BaseModel):
+    """What one page of a multi-page capture contributed (issue #47)."""
+
+    url: str
+    final_url: str = ""
+    seen: int = 0
+    kept: int = 0
+    auth_page: str | None = None
+
+
 class CaptureStats(BaseModel):
     """What a capture saw and why it dropped it (issue #49)."""
 
@@ -90,6 +100,8 @@ class CaptureStats(BaseModel):
     dropped: list[DroppedRequest] = Field(default_factory=list)
     final_url: str = ""
     auth_page: str | None = None  # detector kind ("login", "sso", ...) or None
+    # One entry per page loaded, in order; final_url/auth_page above are the first page's.
+    pages: list[PageVisit] = Field(default_factory=list)
 
 
 # --- API Discovery models ---

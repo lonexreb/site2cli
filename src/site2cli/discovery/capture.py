@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Sequence
 from urllib.parse import urlparse
 
 from site2cli.config import extra_headers, get_config
@@ -14,6 +15,7 @@ from site2cli.models import (
     CapturedResponse,
     CaptureStats,
     DroppedRequest,
+    PageVisit,
 )
 
 # ponytail: keeps a few examples per drop reason, not every dropped request.
@@ -121,6 +123,7 @@ class TrafficCapture:
         *,
         profile: str | None = None,
         inject_cookies_for: str | None = None,
+        more_urls: Sequence[str] = (),
     ) -> list[CapturedExchange]:
         """Launch browser, navigate to URL, capture traffic.
 
@@ -130,6 +133,8 @@ class TrafficCapture:
             duration_seconds: How long to wait for traffic if no callback.
             profile: Browser profile name to use.
             inject_cookies_for: Domain to inject stored cookies for.
+            more_urls: Further pages to load, one after another, in the same
+                browser context (same cookies, login and extra headers).
 
         Returns:
             List of captured request/response exchanges.
@@ -233,50 +238,67 @@ class TrafficCapture:
                 lambda p: asyncio.ensure_future(on_response_received(p)),
             )
 
-            # Navigate (fall back to domcontentloaded if networkidle times out)
-            try:
-                await page.goto(
-                    url, wait_until="networkidle", timeout=config.browser.timeout_ms
-                )
-            except Exception:
-                await page.goto(
-                    url, wait_until="domcontentloaded", timeout=config.browser.timeout_ms
-                )
-                await page.wait_for_timeout(3000)
+            # Plain GET navigations only: nothing is clicked or submitted here.
+            for page_url in [url, *more_urls]:
+                seen_before, kept_before = self.stats.seen, self.stats.kept
 
-            # Dismiss cookie banners before interaction
-            try:
-                from site2cli.browser.cookie_banner import dismiss_cookie_banner
-
-                await dismiss_cookie_banner(page)
-            except Exception:
-                pass
-
-            self.stats.final_url = page.url
-
-            # Detect auth pages and log warning
-            try:
-                from site2cli.browser.detectors import detect_auth_page
-
-                auth_result = await detect_auth_page(page)
-                if auth_result.detected:
-                    self.stats.auth_page = auth_result.kind
-                    import logging
-
-                    logging.getLogger("site2cli").warning(
-                        "Auth page detected (%s). Some traffic may still be captured.",
-                        auth_result.kind,
+                # Navigate (fall back to domcontentloaded if networkidle times out)
+                try:
+                    await page.goto(
+                        page_url, wait_until="networkidle", timeout=config.browser.timeout_ms
                     )
-            except Exception:
-                pass
+                except Exception:
+                    await page.goto(
+                        page_url,
+                        wait_until="domcontentloaded",
+                        timeout=config.browser.timeout_ms,
+                    )
+                    await page.wait_for_timeout(3000)
 
-            if interaction_callback:
-                await interaction_callback(page)
-            else:
-                # Wait for dynamic content and API calls
-                await page.wait_for_timeout(
-                    min(duration_seconds * 1000, config.browser.timeout_ms)
-                )
+                # Dismiss cookie banners before interaction
+                try:
+                    from site2cli.browser.cookie_banner import dismiss_cookie_banner
+
+                    await dismiss_cookie_banner(page)
+                except Exception:
+                    pass
+
+                visit = PageVisit(url=page_url, final_url=page.url)
+
+                # Detect auth pages and log warning
+                try:
+                    from site2cli.browser.detectors import detect_auth_page
+
+                    auth_result = await detect_auth_page(page)
+                    if auth_result.detected:
+                        visit.auth_page = auth_result.kind
+                        import logging
+
+                        logging.getLogger("site2cli").warning(
+                            "Auth page detected (%s). Some traffic may still be captured.",
+                            auth_result.kind,
+                        )
+                except Exception:
+                    pass
+
+                if not self.stats.pages:
+                    self.stats.final_url = visit.final_url
+                    self.stats.auth_page = visit.auth_page
+
+                if interaction_callback:
+                    await interaction_callback(page)
+                else:
+                    # Wait for dynamic content and API calls
+                    await page.wait_for_timeout(
+                        min(duration_seconds * 1000, config.browser.timeout_ms)
+                    )
+
+                # ponytail: a response that arrives after the next navigation starts
+                # is counted for the next page. Tag requests by CDP frame/loader id
+                # if per-page numbers ever need to be exact.
+                visit.seen = self.stats.seen - seen_before
+                visit.kept = self.stats.kept - kept_before
+                self.stats.pages.append(visit)
 
             # Auto-probe: if no API exchanges captured, discover and fetch
             # API-like links from the page (handles static doc homepages)
