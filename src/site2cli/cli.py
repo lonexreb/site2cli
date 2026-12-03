@@ -543,10 +543,16 @@ def scrape(
             output_format=output_format,
             main_content_only=main_content,
             proxy=proxy,
+            use_stored_cookies=True,
         )
 
     content = result["content"]
     console.print(f"[dim]Source: {result['url']} ({result['status_code']})[/dim]\n")
+    if result.get("auth_required"):
+        console.print(
+            "[yellow]Warning: this page looks like a login page; "
+            "authentication may be required.[/yellow]"
+        )
 
     if output:
         Path(output).write_text(content)

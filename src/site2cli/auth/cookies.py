@@ -178,6 +178,7 @@ def to_httpx_cookies(cookies: list[dict[str, Any]] | dict[str, str] | None) -> h
         name, domain = c.get("name"), c.get("domain", "")
         if not name or not domain:
             continue
+        host_only_domain = domain if not domain.startswith(".") else None
         expires = c.get("expires", -1)
         # Playwright uses -1 for session cookies.
         session = expires is None or expires < 0
@@ -206,7 +207,7 @@ def to_httpx_cookies(cookies: list[dict[str, Any]] | dict[str, str] | None) -> h
                 discard=session,
                 comment=None,
                 comment_url=None,
-                rest={},
+                rest={"site2cli_host_only": host_only_domain} if host_only_domain else {},
             )
         )
     return jar

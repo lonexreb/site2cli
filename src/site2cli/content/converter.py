@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 
 def html_to_markdown(html: str) -> str:
@@ -184,6 +185,7 @@ def fetch_and_convert(
     cookies: dict[str, str] | None = None,
     proxy: str | None = None,
     timeout: int = 30,
+    use_stored_cookies: bool = False,
 ) -> dict[str, Any]:
     """Fetch a URL and convert its content.
 
@@ -195,6 +197,7 @@ def fetch_and_convert(
         cookies: Cookies to send.
         proxy: Proxy URL.
         timeout: Request timeout in seconds.
+        use_stored_cookies: Use stored cookies for the URL when none are supplied.
 
     Returns:
         Dict with content, url, status_code, and content_type.
@@ -210,6 +213,12 @@ def fetch_and_convert(
         client_kwargs["cookies"] = cookies
 
     with httpx.Client(**client_kwargs) as client:
+        if use_stored_cookies and cookies is None and not any(
+            name.lower() == "cookie" for name in (headers or {})
+        ):
+            from site2cli.auth.content_cookies import configure_stored_cookies
+
+            configure_stored_cookies(client, urlsplit(url).hostname or "")
         response = client.get(url)
 
     content_type = response.headers.get("content-type", "")
@@ -223,6 +232,10 @@ def fetch_and_convert(
             "format": "json",
         }
 
+    from site2cli.browser.detectors import detect_auth_html
+
+    is_html = "html" in content_type.lower() or not content_type
+    auth_required = is_html and detect_auth_html(str(response.url), response.text).detected
     converted = convert_page(response.text, output_format, main_content_only)
 
     return {
@@ -231,4 +244,5 @@ def fetch_and_convert(
         "status_code": response.status_code,
         "content_type": content_type.split(";")[0].strip(),
         "format": output_format,
+        "auth_required": auth_required,
     }

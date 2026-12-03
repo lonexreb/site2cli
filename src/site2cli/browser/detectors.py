@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -71,6 +72,40 @@ class AuthDetectionResult:
     requires_human: bool = False
 
 
+def _detect_auth_url(url: str) -> AuthDetectionResult | None:
+    for pattern, kind, provider in AUTH_URL_PATTERNS:
+        if re.search(pattern, url, re.IGNORECASE):
+            return AuthDetectionResult(
+                detected=True,
+                kind=kind,
+                provider=provider,
+                requires_human=kind in ("sso", "oauth"),
+            )
+    return None
+
+
+class _PasswordInputParser(HTMLParser):
+    has_password = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "input" and any(
+            name == "type" and (value or "").lower() == "password" for name, value in attrs
+        ):
+            self.has_password = True
+
+
+def detect_auth_html(url: str, html: str) -> AuthDetectionResult:
+    """Apply the browser detector's URL and password-field signals to raw HTML."""
+    url_result = _detect_auth_url(url)
+    if url_result:
+        return url_result
+    parser = _PasswordInputParser()
+    parser.feed(html)
+    if parser.has_password:
+        return AuthDetectionResult(detected=True, kind="login", requires_human=True)
+    return AuthDetectionResult()
+
+
 async def detect_auth_page(page: Page) -> AuthDetectionResult:
     """Detect if the current page is an authentication page.
 
@@ -80,17 +115,9 @@ async def detect_auth_page(page: Page) -> AuthDetectionResult:
     Returns:
         AuthDetectionResult with detection details.
     """
-    url = page.url.lower()
-
-    # Check URL patterns
-    for pattern, kind, provider in AUTH_URL_PATTERNS:
-        if re.search(pattern, url, re.IGNORECASE):
-            return AuthDetectionResult(
-                detected=True,
-                kind=kind,
-                provider=provider,
-                requires_human=kind in ("sso", "oauth"),
-            )
+    url_result = _detect_auth_url(page.url)
+    if url_result:
+        return url_result
 
     # Check page content
     try:

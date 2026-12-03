@@ -195,6 +195,7 @@ async def extract(
             headers=headers,
             cookies=cookies,
             proxy=proxy,
+            use_stored_cookies=True,
         )
     except Exception as e:
         return ExtractionResult(success=False, url=url, error=f"Fetch failed: {e}")
