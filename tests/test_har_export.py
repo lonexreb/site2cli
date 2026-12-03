@@ -1,0 +1,209 @@
+"""`run --har` writes the direct-API requests of an execution as HAR 1.2 (issue #51)."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Iterator
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from site2cli import cli
+from site2cli.auth.manager import AuthManager
+from site2cli.config import get_config, reset_config
+from site2cli.discovery.client_generator import generate_client_code
+from site2cli.har import REDACTED, HarRecorder
+from site2cli.models import EndpointInfo, ParameterInfo, SiteAction, SiteEntry, Tier
+from site2cli.registry import SiteRegistry
+from site2cli.tiers.direct_api import DirectAPIExecutor
+
+SECRETS = ("BEARER-SECRET", "APIKEY-SECRET", "COOKIE-SECRET", "SETCOOKIE-SECRET", "PW-SECRET")
+RESPONSE_BODY = '{"id": 7, "note": "RESPONSE-BODY-MARKER"}'
+
+
+class _Api(BaseHTTPRequestHandler):
+    hits = 0
+
+    def do_POST(self) -> None:  # noqa: N802
+        type(self).hits += 1
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Set-Cookie", "sid=SETCOOKIE-SECRET; Path=/")
+        self.send_header("Content-Length", str(len(RESPONSE_BODY)))
+        self.end_headers()
+        self.wfile.write(RESPONSE_BODY.encode())
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    reset_config()
+    monkeypatch.setattr(
+        AuthManager,
+        "get_auth_headers",
+        lambda self, domain, auth_type: {
+            "Authorization": "Bearer BEARER-SECRET",
+            "X-Shop-Auth-Key": "APIKEY-SECRET",
+        },
+    )
+    monkeypatch.setattr(
+        AuthManager, "get_httpx_cookies", lambda self, domain: httpx.Cookies({"s": "COOKIE-SECRET"})
+    )
+    _Api.hits = 0
+    yield
+    reset_config()
+
+
+@pytest.fixture
+def base_url() -> Iterator[str]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Api)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+def _endpoint() -> EndpointInfo:
+    return EndpointInfo(
+        method="POST",
+        path_pattern="/orders",
+        description="orders",
+        parameters=[
+            ParameterInfo(name="page", location="query"),
+            ParameterInfo(name="name", location="body"),
+            ParameterInfo(name="password", location="body"),
+        ],
+    )
+
+
+def _site(base_url: str, tmp_path: Path, use_client: bool) -> SiteEntry:
+    site = SiteEntry(domain="local.test", base_url=base_url)
+    if use_client:
+        props = {"name": {"type": "string"}, "password": {"type": "string"}}
+        operation = {
+            "operationId": "orders",
+            "parameters": [{"name": "page", "in": "query"}],
+            "requestBody": {
+                "content": {"application/json": {"schema": {"type": "object", "properties": props}}}
+            },
+        }
+        path = tmp_path / "client.py"
+        path.write_text(generate_client_code({"info": {"title": "L"}, "paths": {
+            "/orders": {"post": operation}}}))
+        site.client_module_path = str(path)
+    return site
+
+
+PARAMS = {"page": "2", "name": "desk", "password": "PW-SECRET"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_client", [False, True])
+async def test_direct_api_run_is_recorded_as_har_without_secrets(
+    base_url: str, tmp_path: Path, use_client: bool
+) -> None:
+    out = tmp_path / "trace" / "network.har"
+    recorder = HarRecorder(out)
+    result = await DirectAPIExecutor(har=recorder).execute(
+        _site(base_url, tmp_path, use_client), _endpoint(), dict(PARAMS)
+    )
+    recorder.save()
+
+    assert result["transport"] == ("generated_client" if use_client else "http")
+    assert result["outcome"] == "success"
+    text = out.read_text()
+    log = json.loads(text)["log"]
+    assert log["version"] == "1.2"
+    assert log["creator"]["name"] == "site2cli"
+    (entry,) = log["entries"]
+    request, response = entry["request"], entry["response"]
+    assert request["method"] == "POST"
+    assert request["url"] == f"{base_url}/orders?page=2"
+    assert request["queryString"] == [{"name": "page", "value": "2"}]
+    assert request["postData"]["mimeType"] == "application/json"
+    assert json.loads(request["postData"]["text"]) == {"name": "desk", "password": REDACTED}
+    assert response["status"] == 201
+    assert response["content"] == {"size": len(RESPONSE_BODY), "mimeType": "application/json"}
+    assert entry["startedDateTime"] and entry["time"] > 0
+
+    sent = {h["name"].lower(): h["value"] for h in request["headers"]}
+    got = {h["name"].lower(): h["value"] for h in response["headers"]}
+    assert sent["authorization"] == sent["cookie"] == sent["x-shop-auth-key"] == REDACTED
+    assert got["set-cookie"] == REDACTED
+    for secret in SECRETS:
+        assert secret not in text
+    assert "RESPONSE-BODY-MARKER" not in text  # bodies of responses are never written
+
+
+@pytest.mark.asyncio
+async def test_har_keeps_secrets_only_when_asked(base_url: str, tmp_path: Path) -> None:
+    recorder = HarRecorder(tmp_path / "n.har", redact=False)
+    await DirectAPIExecutor(har=recorder).execute(
+        _site(base_url, tmp_path, False), _endpoint(), dict(PARAMS)
+    )
+    text = recorder.save().read_text()
+    for secret in SECRETS:
+        assert secret in text
+
+
+@pytest.mark.asyncio
+async def test_request_without_a_response_is_still_recorded(tmp_path: Path) -> None:
+    recorder = HarRecorder(tmp_path / "n.har")
+    site = SiteEntry(domain="local.test", base_url="http://127.0.0.1:1")
+    result = await DirectAPIExecutor(har=recorder).execute(site, _endpoint(), dict(PARAMS))
+    assert result["outcome"] != "success"
+    (entry,) = json.loads(recorder.save().read_text())["log"]["entries"]
+    assert entry["request"]["method"] == "POST"
+    assert entry["response"]["status"] == 0
+
+
+def _register(base_url: str) -> None:
+    action = SiteAction(name="orders", tier=Tier.API, endpoint=_endpoint())
+    SiteRegistry(get_config().db_path).add_site(
+        SiteEntry(domain="local.test", base_url=base_url, actions=[action])
+    )
+
+
+def test_cli_run_har_appends_across_runs_and_reports_the_path(
+    base_url: str, tmp_path: Path
+) -> None:
+    _register(base_url)
+    out = tmp_path / "network.har"
+    args = ["run", "local.test", "orders", "page=2", "name=desk", "--json", "--har", str(out)]
+
+    first = CliRunner().invoke(cli.app, args)
+    second = CliRunner().invoke(cli.app, args)
+
+    assert first.exit_code == 0, first.output
+    assert second.exit_code == 0, second.output
+    reported = json.loads(second.stdout)
+    assert reported["har_path"] == str(out)
+    assert reported["har_entries"] == 1
+    entries = json.loads(out.read_text())["log"]["entries"]
+    assert [e["response"]["status"] for e in entries] == [201, 201]
+    assert "COOKIE-SECRET" not in out.read_text()
+
+
+def test_cli_run_har_refuses_bad_targets_before_sending(base_url: str, tmp_path: Path) -> None:
+    _register(base_url)
+    not_har = tmp_path / "notes.json"
+    not_har.write_text('{"mine": true}')
+    args = ["run", "local.test", "orders", "name=desk"]
+
+    clobber = CliRunner().invoke(cli.app, [*args, "--har", str(not_har)])
+    in_session = CliRunner().invoke(
+        cli.app, [*args, "--har", str(tmp_path / "n.har"), "--session", "s"]
+    )
+
+    assert clobber.exit_code == 2
+    assert in_session.exit_code == 2
+    assert not_har.read_text() == '{"mine": true}'
+    assert _Api.hits == 0

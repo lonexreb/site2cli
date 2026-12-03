@@ -15,6 +15,7 @@ from site2cli.auth.manager import AuthManager
 from site2cli.config import get_config
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
 from site2cli.discovery.spec_generator import make_operation_id
+from site2cli.har import HarRecorder
 from site2cli.models import EndpointInfo, SiteEntry
 from site2cli.outcome import (
     SAFE_METHODS,
@@ -28,9 +29,10 @@ from site2cli.outcome import (
 class DirectAPIExecutor:
     """Tier 3 executor: uses generated API clients or direct HTTP calls."""
 
-    def __init__(self) -> None:
+    def __init__(self, har: HarRecorder | None = None) -> None:
         self._config = get_config()
         self._auth = AuthManager()
+        self._har = har
 
     async def execute(
         self,
@@ -139,6 +141,15 @@ class DirectAPIExecutor:
             if method is None or hasattr(client, f"{name}_2"):
                 client.close()
                 return None
+            if self._har is not None:
+                http = getattr(client, "_client", None)
+                if not isinstance(http, httpx.Client):
+                    # Cannot observe this client's requests; raw HTTP records
+                    # them, which beats a trace that silently misses the call.
+                    client.close()
+                    return None
+                for event, hooks in self._har.event_hooks().items():
+                    http.event_hooks[event].extend(hooks)
             # Reject bad arguments now rather than after a request is built.
             inspect.signature(method).bind(**call_params)
             return client, method, call_params
@@ -200,6 +211,8 @@ class DirectAPIExecutor:
         proxy_url = self._config.proxy.get_httpx_proxy()
         if proxy_url:
             client_kwargs["proxy"] = proxy_url
+        if self._har is not None:
+            client_kwargs["event_hooks"] = self._har.async_event_hooks()
 
         async with httpx.AsyncClient(**client_kwargs) as client:
             try:
