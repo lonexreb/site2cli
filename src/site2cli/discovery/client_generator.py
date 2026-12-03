@@ -78,9 +78,9 @@ def generate_client_code(spec: dict, class_name: str | None = None) -> str:
                 else:
                     params.append(f"{p_name}: {p_type} | None = None")
                 if param["in"] == "path":
-                    path_params.append(p_name)
+                    path_params.append((param["name"], p_name))
                 elif param["in"] == "query":
-                    query_params.append(p_name)
+                    query_params.append((param["name"], p_name))
 
             # Body parameters
             body_param = None
@@ -116,12 +116,17 @@ def generate_client_code(spec: dict, class_name: str | None = None) -> str:
             param_str = ", ".join(["self"] + params)
 
             # Build URL
-            url_expr = f'f"{path}"' if path_params else f'"{path}"'
+            # The f-string must reference the Python argument, not the wire name.
+            py_path = path
+            for wire, p_name in path_params:
+                py_path = py_path.replace(f"{{{wire}}}", f"{{{p_name}}}")
+            url_expr = f'f"{py_path}"' if path_params else f'"{path}"'
 
             # Build query params dict
             query_dict_lines = ""
             if query_params:
-                items = ", ".join(f'"{p}": {p}' for p in query_params)
+                # Arguments are Python identifiers; the server gets the original names.
+                items = ", ".join(f"{wire!r}: {p}" for wire, p in query_params)
                 query_dict_lines = f"""
         params = {{{items}}}
         params = {{k: v for k, v in params.items() if v is not None}}"""
@@ -130,8 +135,9 @@ def generate_client_code(spec: dict, class_name: str | None = None) -> str:
             body_lines = ""
             if body_param == "body_props":
                 schema = list(content.values())[0].get("schema", {})
-                prop_names = [_sanitize_name(p) for p in schema.get("properties", {}).keys()]
-                items = ", ".join(f'"{p}": {p}' for p in prop_names)
+                items = ", ".join(
+                    f"{p!r}: {_sanitize_name(p)}" for p in schema.get("properties", {})
+                )
                 body_lines = f"""
         json_body = {{{items}}}
         json_body = {{k: v for k, v in json_body.items() if v is not None}}"""
@@ -163,6 +169,8 @@ def generate_client_code(spec: dict, class_name: str | None = None) -> str:
 from __future__ import annotations
 
 import httpx
+
+WIRE_NAMES = True  # arguments are sent under their original (unsanitised) names
 
 
 class {class_name}:
