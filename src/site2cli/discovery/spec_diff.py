@@ -24,6 +24,7 @@ class EndpointChange:
     method: str
     path: str
     detail: str
+    removed_keys: tuple[str, ...] = ()  # response keys the stored spec has, this run lacks
 
 
 def _key(ep: EndpointInfo) -> tuple[str, str]:
@@ -86,7 +87,11 @@ def diff_endpoints(
             if old_keys - new_keys:
                 parts.append("missing keys " + ", ".join(sorted(old_keys - new_keys)))
             detail = "response this run: " + "; ".join(parts)
-            changes.append(EndpointChange(RESPONSE_CHANGED, method, path, detail))
+            changes.append(
+                EndpointChange(
+                    RESPONSE_CHANGED, method, path, detail, tuple(sorted(old_keys - new_keys))
+                )
+            )
     changes += [
         EndpointChange(NOT_SEEN, *_key(ep), "known, not seen this run")
         for ep in known
@@ -111,5 +116,5 @@ def is_breaking(change: EndpointChange) -> bool:
     if change.kind == PARAM_CHANGED:
         return not change.detail.endswith("is now optional")
     if change.kind == RESPONSE_CHANGED:
-        return "missing keys" in change.detail
+        return bool(change.removed_keys)  # not the text: a key may be named anything
     return False

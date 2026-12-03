@@ -40,12 +40,16 @@ from site2cli.registry import SiteRegistry
         ("param_changed", 'param "q" is now optional', False),
         ("param_changed", 'param "page" looked like string this run (stored as integer)', True),
         ("response_changed", "response this run: new keys next", False),
-        ("response_changed", "response this run: new keys next; missing keys total", True),
         ("not_seen", "known, not seen this run", False),
     ],
 )
 def test_is_breaking_classifies_each_kind(kind: str, detail: str, breaking: bool) -> None:
     assert is_breaking(EndpointChange(kind, "GET", "/api/users", detail)) is breaking
+
+
+def test_a_removed_response_key_is_breaking() -> None:
+    change = EndpointChange("response_changed", "GET", "/r", "any wording", removed_keys=("total",))
+    assert is_breaking(change)
 
 
 def test_a_parameter_that_became_required_is_breaking() -> None:
@@ -263,3 +267,33 @@ def test_a_database_without_the_table_keeps_working(tmp_path: Path) -> None:
     assert (first["added"], first["breaking"]) == (2, ["GET /a: x"])
     assert second["spec_json"] == '{"a": 1}'
     reopened.close()
+
+
+def test_a_new_response_key_named_like_the_removal_message_is_not_breaking() -> None:
+    """The classifier reads removed keys as data, not words in the description."""
+    known = [EndpointInfo(method="GET", path_pattern="/r", response_schema=_obj("id"))]
+    seen = [
+        EndpointInfo(
+            method="GET", path_pattern="/r", response_schema=_obj("id", "missing keys")
+        )
+    ]
+    changes = diff_endpoints(known, known, seen)
+    assert [c.kind for c in changes] == ["response_changed"]
+    assert not any(is_breaking(c) for c in changes)
+
+    gone = [EndpointInfo(method="GET", path_pattern="/r", response_schema=_obj("other"))]
+    assert any(is_breaking(c) for c in diff_endpoints(known, known, gone))
+
+
+def test_two_connections_never_take_the_same_version(tmp_path: Path) -> None:
+    first, second = SiteRegistry(tmp_path / "r.db"), SiteRegistry(tmp_path / "r.db")
+    try:
+        assert [first.add_spec_version("s", "{}"), second.add_spec_version("s", "{}")] == [1, 2]
+        assert first.add_spec_version("other", "{}") == 1
+    finally:
+        first.close()
+        second.close()
+
+
+def _obj(*keys: str) -> dict:
+    return {"type": "object", "properties": {k: {"type": "string"} for k in keys}}

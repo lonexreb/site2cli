@@ -367,29 +367,29 @@ class SiteRegistry:
         # ponytail: history grows without bound, one full spec per changed
         # discovery. Upgrade: keep the last N versions per site (delete older
         # rows here), or store only a diff against the previous version.
-        row = self.conn.execute(
-            "SELECT COALESCE(MAX(version), 0) FROM spec_versions WHERE site_domain = ?",
-            (domain,),
-        ).fetchone()
-        version = row[0] + 1
-        self.conn.execute(
+        # One statement picks the number and inserts, so two discovers of one
+        # site cannot both take the same version.
+        cursor = self.conn.execute(
             """INSERT INTO spec_versions
                (site_domain, version, created_at, spec_json, added, changed,
                 not_seen, breaking_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?
+               FROM spec_versions WHERE site_domain = ?""",
             (
                 domain,
-                version,
                 datetime.utcnow().isoformat(),
                 spec_json,
                 added,
                 changed,
                 not_seen,
                 json.dumps(breaking or []),
+                domain,
             ),
         )
         self.conn.commit()
-        return version
+        return self.conn.execute(
+            "SELECT version FROM spec_versions WHERE rowid = ?", (cursor.lastrowid,)
+        ).fetchone()[0]
 
     def list_spec_versions(self, domain: str) -> list[dict]:
         """Spec snapshots of the exact site key ``domain``, oldest first."""
