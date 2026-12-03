@@ -71,6 +71,27 @@ class CapturedExchange(BaseModel):
     duration_ms: float = 0.0
 
 
+class DroppedRequest(BaseModel):
+    """An example of a request the capture filter threw away."""
+
+    url: str
+    reason: str  # "static" | "other_domain" | "non_api"
+    content_type: str | None = None
+
+
+class CaptureStats(BaseModel):
+    """What a capture saw and why it dropped it (issue #49)."""
+
+    seen: int = 0
+    static: int = 0
+    other_domain: int = 0
+    non_api: int = 0
+    kept: int = 0
+    dropped: list[DroppedRequest] = Field(default_factory=list)
+    final_url: str = ""
+    auth_page: str | None = None  # detector kind ("login", "sso", ...) or None
+
+
 # --- API Discovery models ---
 
 
