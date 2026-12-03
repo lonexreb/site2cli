@@ -233,7 +233,8 @@ def discover(
         None,
         "--table",
         help="Register the page's HTML table as an action instead of capturing traffic: "
-        "'auto' (largest table), a 1-based index, or a table id / class",
+        "'auto' (a table with named columns first, then the largest), a 1-based index, "
+        "or a table id / class",
     ),
 ) -> None:
     """Discover API endpoints for a website by capturing network traffic."""
@@ -320,6 +321,15 @@ def discover(
             soft_wrap=True,
         )
         console.print(f"  run: site2cli run {domain} {added.name}")
+        if data.get("candidates"):
+            console.print("  Not chosen (re-run with --table <index, id or class>):")
+        for other in data.get("candidates") or []:
+            label = " ".join([f"#{other['id']}"] * bool(other["id"]) + other["classes"])
+            console.print(
+                f"    {other['index']}: {escape(label) or '(no id or class)'},"
+                f" {other['rows']} rows; columns: {escape(', '.join(other['columns']))}",
+                soft_wrap=True,
+            )
         return
 
     console.print(f"[bold]Discovering APIs for[/bold] {domain}...")

@@ -70,6 +70,24 @@ LOGIN = (
 )
 
 
+ORDER_COLUMNS = ["Product", "Item Status", "Original Price", "Price", "Qty", "Subtotal"]
+# A Magento order with one line item (#72): the totals table has more cells
+# than the items table. The class holds Rich markup on purpose.
+ORDER = (
+    '<html><body><table class="edit-order-table" id="items"><thead><tr>'
+    + "".join(f"<th>{c}</th>" for c in ORDER_COLUMNS)
+    + "</tr></thead><tbody><tr><td>Hoodie</td><td>Shipped</td><td>$52.00</td><td>$52.00</td>"
+    "<td>1</td><td>$52.00</td></tr></tbody></table>"
+    '<table class="[bold]totals order-totals">'
+    + "".join(
+        f"<tr><td>{label}</td><td>$1.00</td></tr>"
+        for label in ("Subtotal", "Shipping", "Tax", "Grand Total", "Paid", "Due")
+    )
+    + "</table></body></html>"
+)
+ORDER_PAGE = "/admin/sales/order/view/"
+
+
 class _Admin(BaseHTTPRequestHandler):
     """Pages need the session cookie or the login header; otherwise a 200 login form."""
 
@@ -83,6 +101,8 @@ class _Admin(BaseHTTPRequestHandler):
             body, ctype = json.dumps({"items": [{"id": 1}]}), "application/json"
         elif not logged_in:
             body = LOGIN
+        elif url.path == ORDER_PAGE:
+            body = ORDER
         elif mode == "no_table":
             body = "<html><body><p>Report is being generated.</p></body></html>"
         elif mode == "other_columns":
@@ -216,7 +236,57 @@ def test_pick_table_by_index_id_or_class_and_keep_nested_text() -> None:
     assert select_table(tables, "9") is None and select_table(tables, "nope") is None
 
 
+def test_auto_prefers_named_columns_over_a_larger_label_value_table() -> None:
+    tables = parse_tables(ORDER)
+    assert tables[1].size > tables[0].size  # "largest" would pick the totals
+    table = select_table(tables)
+    assert table is tables[0] and table.columns == ORDER_COLUMNS
+    # An explicit choice is not second-guessed.
+    for pick in ("2", "order-totals", ".order-totals"):
+        assert select_table(tables, pick) is tables[1], pick
+    # Header-less tables alone are still data, largest first.
+    assert select_table(tables[1:]) is tables[1]
+
+
+def test_auto_ranks_a_wide_named_table_above_a_two_column_one() -> None:
+    html = (
+        "<table><tr><th>Label</th><th>Amount</th></tr>"
+        + "<tr><td>Tax</td><td>1</td></tr>" * 6
+        + "</table><table><tr><th>Product</th><th>Price</th><th>Qty</th></tr>"
+        "<tr><td>Hoodie</td><td>52</td><td>1</td></tr></table>"
+    )
+    tables = parse_tables(html)
+    assert select_table(tables) is tables[1]
+    assert select_table(tables[:1]) is tables[0]  # alone, it is still chosen
+
+
 # --- discover + run ---
+
+
+def test_discover_auto_lists_the_tables_it_did_not_pick(base_url: str) -> None:
+    args = ["discover", base_url + ORDER_PAGE, *LOGIN_HEADER, "--table"]
+    result = CliRunner().invoke(app, [*args, "auto"])
+    assert result.exit_code == 0, result.output
+    assert "(1 rows; columns: Product, Item Status" in result.output
+    # 1-based index, classes with their markup intact, row count and columns.
+    assert "2: [bold]totals order-totals, 6 rows; columns: column_1, column_2" in result.output
+    assert "1: #items" not in result.output  # the chosen table is not an alternative
+
+    site = _get_registry().get_site(site_key(base_url))
+    assert site is not None and site.actions[0].endpoint is not None
+    assert site.actions[0].endpoint.html_table == {"select": "", "columns": ORDER_COLUMNS}
+
+    run = CliRunner().invoke(
+        app, ["run", site_key(base_url), site.actions[0].name, "--json", *LOGIN_HEADER]
+    )
+    data = json.loads(run.output)["data"]
+    assert data["items"][0]["Product"] == "Hoodie" and "candidates" not in data
+
+    # An explicit choice is taken as given, with nothing to list.
+    result = CliRunner().invoke(app, [*args, "order-totals"])
+    assert result.exit_code == 0, result.output
+    assert "(6 rows; columns: column_1, column_2)" in result.output
+    assert "Not chosen" not in result.output
 
 
 def test_discover_table_registers_action_and_run_returns_rows(base_url: str) -> None:
