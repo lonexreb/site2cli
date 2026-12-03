@@ -319,7 +319,10 @@ def discover(
             f" ({len(data['items'])} rows; columns: {escape(', '.join(data['columns']))})",
             soft_wrap=True,
         )
-        console.print(f"  run: site2cli run {domain} {added.name}")
+        path_args = "".join(
+            f" {p.name}={p.example}" for p in added.endpoint.parameters if p.location == "path"
+        )
+        console.print(f"  run: site2cli run {domain} {added.name}{escape(path_args)}")
         return
 
     console.print(f"[bold]Discovering APIs for[/bold] {domain}...")
