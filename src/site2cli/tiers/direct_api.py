@@ -13,6 +13,7 @@ import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers, get_config
+from site2cli.content.tables import table_result
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
 from site2cli.discovery.spec_generator import make_operation_id
 from site2cli.har import HarRecorder
@@ -51,6 +52,14 @@ class DirectAPIExecutor:
             Dict with the API response.
         """
         expects_json = _expects_json(endpoint)
+
+        if endpoint.html_table is not None:
+            # The rows are in the page's HTML: the generated client would call
+            # response.json() on it, so this is always the raw HTTP path (#50).
+            result = await self._execute_http(site, endpoint, params)
+            if result.get("outcome") == Outcome.SUCCESS.value:
+                result = table_result(result, endpoint.html_table)
+            return result
 
         # Try to use generated client first
         call = self._load_client_call(site, endpoint, params)
