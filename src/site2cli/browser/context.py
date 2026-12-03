@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from site2cli.config import get_config
+from site2cli.config import extra_headers, get_config
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Page, Playwright
@@ -55,6 +55,7 @@ async def create_browser_context(
         browser = context = None
         try:
             browser, context, page = await _launch(pw, profile, proxy, headless, inject_cookies_for)
+            await _apply_extra_headers(page)
             yield browser, context, page  # type: ignore[misc]
         finally:
             try:
@@ -100,9 +101,22 @@ async def create_browser_context(
             # The session manager now owns the driver, browser and context.
             session_manager.register(session_name, browser, context, pw, profile)
     try:
+        await _apply_extra_headers(page)
         yield browser, context, page  # type: ignore[misc]
     finally:
         await _close_temp_page(context, page)
+
+
+async def _apply_extra_headers(page: Page) -> None:
+    """Send this command's --header values with every request the page makes.
+
+    Set on the page, not the context, so a long-lived session does not keep
+    them for later commands. Chromium sends them to every host the page
+    contacts, third-party ones included.
+    """
+    headers = extra_headers.get()
+    if headers:
+        await page.set_extra_http_headers(headers)
 
 
 async def _start_playwright() -> Playwright:

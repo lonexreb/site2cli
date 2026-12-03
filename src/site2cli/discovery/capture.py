@@ -6,7 +6,7 @@ import asyncio
 import time
 from urllib.parse import urlparse
 
-from site2cli.config import get_config
+from site2cli.config import extra_headers, get_config
 from site2cli.models import (
     CapturedExchange,
     CapturedHeader,
@@ -115,6 +115,9 @@ class TrafficCapture:
             await client.send("Network.enable")
 
             request_data: dict[str, dict] = {}
+            # --header values may be secrets: keep them out of the capture, and
+            # so out of the trace, spec and client built from it.
+            hidden = {name.lower() for name in extra_headers.get()}
 
             def on_request_will_be_sent(params: dict) -> None:
                 req = params.get("request", {})
@@ -125,6 +128,7 @@ class TrafficCapture:
                 headers = [
                     CapturedHeader(name=k, value=v)
                     for k, v in req.get("headers", {}).items()
+                    if k.lower() not in hidden
                 ]
                 body = params.get("request", {}).get("postData")
                 ct = req.get("headers", {}).get("Content-Type") or req.get(

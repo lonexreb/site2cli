@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextvars
 import json
+import re
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -14,7 +16,7 @@ from rich.console import Console
 from rich.table import Table
 
 from site2cli import __version__
-from site2cli.config import get_config
+from site2cli.config import extra_headers, get_config
 
 app = typer.Typer(
     name="site2cli",
@@ -76,6 +78,28 @@ def _browser_options(headless: bool, profile: str | None, proxy: str | None) -> 
     return options
 
 
+_HEADER_HELP = (
+    'Extra request header as "Name: value" (repeatable). Sent with every request, '
+    "including browser requests to other hosts; never saved."
+)
+
+
+def _parse_headers(values: list[str] | None) -> dict[str, str]:
+    """Validate --header values. The input may hold a secret, so errors never echo it."""
+    headers: dict[str, str] = {}
+    for raw in values or []:
+        name, sep, value = raw.partition(":")
+        name, value = name.strip(), value.strip()
+        is_token = re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+        if not sep or not is_token or not value.isprintable():
+            raise typer.BadParameter(
+                'expected "Name: value" (a header name, a colon, then the value)',
+                param_hint="--header",
+            )
+        headers[name] = value
+    return headers
+
+
 def _run_async(coro):
     """Run an async function from sync context."""
     # Only loop acquisition is guarded: an error raised by the coroutine itself
@@ -90,7 +114,8 @@ def _run_async(coro):
         import concurrent.futures
 
         with concurrent.futures.ThreadPoolExecutor() as pool:
-            return pool.submit(asyncio.run, coro).result()
+            # Carry context variables (e.g. --header values) into the worker thread.
+            return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result()
     return loop.run_until_complete(coro)
 
 
@@ -126,8 +151,11 @@ def discover(
     spec_format: str = typer.Option(
         "json", "--spec-format", help="Spec output format: json or yaml"
     ),
+    header: Optional[list[str]] = typer.Option(None, "--header", "-H", help=_HEADER_HELP),
 ) -> None:
     """Discover API endpoints for a website by capturing network traffic."""
+    headers = _parse_headers(header)
+    extra_headers.set(headers)
     from site2cli.config import get_config
     from site2cli.discovery.analyzer import TrafficAnalyzer
     from site2cli.discovery.capture import TrafficCapture
@@ -183,6 +211,7 @@ def discover(
                     "action": action,
                     "trace_path": replay,
                     "browser": _browser_options(headless, profile, proxy),
+                    "headers": headers,
                 },
             )
 
@@ -350,9 +379,13 @@ def run(
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile to use"),
     session: Optional[str] = typer.Option(None, "--session", help="Session name to reuse"),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL for requests"),
+    header: Optional[list[str]] = typer.Option(None, "--header", "-H", help=_HEADER_HELP),
 ) -> None:
     """Execute a discovered action on a site."""
     from site2cli.router import Router
+
+    headers = _parse_headers(header)
+    extra_headers.set(headers)
 
     config = get_config()
     if no_headless:
@@ -383,6 +416,7 @@ def run(
                     "action": action,
                     "params": param_dict,
                     "browser": _browser_options(not no_headless, profile, proxy),
+                    "headers": headers,
                 },
             )
         else:
@@ -527,6 +561,7 @@ def scrape(
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Save to file"),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL"),
     profile: Optional[str] = typer.Option(None, "--profile", help="Browser profile for auth"),
+    header: Optional[list[str]] = typer.Option(None, "--header", "-H", help=_HEADER_HELP),
 ) -> None:
     """Scrape a web page and convert to markdown, text, or HTML.
 
@@ -543,6 +578,7 @@ def scrape(
             output_format=output_format,
             main_content_only=main_content,
             proxy=proxy,
+            headers=_parse_headers(header),
         )
 
     content = result["content"]

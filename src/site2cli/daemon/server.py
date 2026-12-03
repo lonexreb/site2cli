@@ -87,6 +87,9 @@ class DaemonServer:
         leak into another request. Browser options only matter when the
         session does not exist yet; an existing session keeps its browser.
         """
+        from site2cli.config import extra_headers
+
+        extra_headers.set(params.get("headers") or {})
         name = params.get("session")
         if not name:
             return  # no session requested: an ordinary one-off browser
