@@ -228,6 +228,12 @@ def discover(
         "json", "--spec-format", help="Spec output format: json or yaml"
     ),
     header: Optional[list[str]] = typer.Option(None, "--header", "-H", help=_HEADER_HELP),
+    table: Optional[str] = typer.Option(
+        None,
+        "--table",
+        help="Register the page's HTML table as an action instead of capturing traffic: "
+        "'auto' (largest table), a 1-based index, or a table id / class",
+    ),
 ) -> None:
     """Discover API endpoints for a website by capturing network traffic."""
     headers = _parse_headers(header)
@@ -296,6 +302,24 @@ def discover(
         config.browser.profile = profile
     if proxy:
         config.proxy.url = proxy
+
+    if table is not None:
+        # A server-rendered page makes no API call to capture (#50): fetch it
+        # over plain HTTP and register its table. No browser, spec or client.
+        from site2cli.discovery.table_actions import TableDiscoveryError, discover_table_action
+
+        try:
+            added, data = _run_async(discover_table_action(registry, domain, base_url, url, table))
+        except TableDiscoveryError as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
+            raise typer.Exit(1)
+        console.print(
+            f"[bold green]Registered table action for {domain}:[/bold green] {added.name}"
+            f" ({len(data['items'])} rows; columns: {escape(', '.join(data['columns']))})",
+            soft_wrap=True,
+        )
+        console.print(f"  run: site2cli run {domain} {added.name}")
+        return
 
     console.print(f"[bold]Discovering APIs for[/bold] {domain}...")
 

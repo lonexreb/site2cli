@@ -132,6 +132,9 @@ class EndpointInfo(BaseModel):
     example_request: dict | None = None
     example_response: dict | list | None = None
     auth_required: bool = False
+    # Set for a page whose rows live in an HTML table (issue #50):
+    # {"select": "" | "<index>" | "<id or class>", "columns": [...seen at discovery]}.
+    html_table: dict | None = None
 
 
 class DiscoveredAPI(BaseModel):
