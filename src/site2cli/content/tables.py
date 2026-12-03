@@ -25,6 +25,7 @@ _PASSWORD_FIELD = re.compile(r"<input\b[^>]*\btype\s*=\s*[\"']?password", re.IGN
 class _Cell:
     is_header: bool
     span: int
+    rowspan: int = 1
     parts: list[str] = field(default_factory=list)
     hrefs: list[str] = field(default_factory=list)
 
@@ -74,12 +75,14 @@ class HtmlTable:
     def rows(self) -> tuple[list[dict[str, str]], list[str]]:
         """Data rows keyed by column, plus the text of full-width message rows."""
         # ponytail: colspan shifts the following cells to the right columns and a
-        # spanning cell's value is stored once, under its first column; rowspan is
-        # ignored, so cells under a row-spanning cell land one column early.
-        # Upgrade: carry a per-column "rows still covered" counter across rows.
+        # spanning cell's value is stored once, under its first column. A cell
+        # with rowspan is repeated in the rows it covers (a report's "2022"
+        # period applies to each of them); a cell with both spans only covers
+        # its first column below. Upgrade: cover every spanned column.
         columns = self.columns
         items: list[dict[str, str]] = []
         notes: list[str] = []
+        covered: dict[int, tuple[int, str]] = {}  # column -> (rows left, text)
         for cells in self._split()[1]:
             if len(cells) == 1 and len(columns) > 1 and cells[0].span >= len(columns):
                 # e.g. "We couldn't find any records." is a message, not a record
@@ -88,7 +91,19 @@ class HtmlTable:
                 continue
             item: dict[str, str] = {}
             position = 0
-            for cell in cells:
+            for cell in [*cells, None]:
+                # Columns still held by a cell from an earlier row come first.
+                while position in covered:
+                    left, text = covered.pop(position)
+                    if left > 1:
+                        covered[position] = (left - 1, text)
+                    if position < len(columns):
+                        item[columns[position]] = text
+                    position += 1
+                if cell is None:
+                    break
+                if cell.rowspan > 1:
+                    covered[position] = (cell.rowspan - 1, cell.text)
                 if position < len(columns):
                     item[columns[position]] = cell.text
                     if len(cell.hrefs) == 1:  # one link: unambiguous, worth keeping
@@ -136,7 +151,12 @@ class _TableParser(HTMLParser):
             if not self._open[-1].raw_rows:  # cell without a <tr>
                 self._open[-1].raw_rows.append((self._open[-1].in_thead, []))
             span = attr.get("colspan", "").strip()
-            cell = _Cell(is_header=tag == "th", span=max(int(span), 1) if span.isdigit() else 1)
+            rows = attr.get("rowspan", "").strip()
+            cell = _Cell(
+                is_header=tag == "th",
+                span=max(int(span), 1) if span.isdigit() else 1,
+                rowspan=max(int(rows), 1) if rows.isdigit() else 1,
+            )
             self._open[-1].raw_rows[-1][1].append(cell)
             self._cells[-1] = cell
         elif tag == "a" and attr.get("href") and self._cells[-1] is not None:

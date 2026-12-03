@@ -183,6 +183,23 @@ def test_colspan_keeps_later_cells_under_their_headers() -> None:
     assert notes == ["Totals follow"]
 
 
+def test_rowspan_cell_is_repeated_and_later_cells_stay_under_their_headers() -> None:
+    """A report groups rows under one period cell; found on Magento's best-seller report."""
+    html = (
+        "<table><thead><tr><th>Interval</th><th>Product</th><th>Qty</th></tr></thead><tbody>"
+        "<tr><td rowspan='2'>2022</td><td>Band</td><td>5</td></tr>"
+        "<tr><td>Watch</td><td>4</td></tr>"
+        "<tr><td>2023</td><td>Strap</td><td>3</td></tr>"
+        "</tbody></table>"
+    )
+    items, _notes = select_table(parse_tables(html)).rows()
+    assert items == [
+        {"Interval": "2022", "Product": "Band", "Qty": "5"},
+        {"Interval": "2022", "Product": "Watch", "Qty": "4"},
+        {"Interval": "2023", "Product": "Strap", "Qty": "3"},
+    ]
+
+
 def test_pick_table_by_index_id_or_class_and_keep_nested_text() -> None:
     html = (
         '<table class="info"><tr><th>Status</th><td>Open</td></tr></table>'
