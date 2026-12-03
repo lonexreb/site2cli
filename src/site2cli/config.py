@@ -96,6 +96,18 @@ class BrowserConfig(BaseModel):
     session: str | None = None
 
 
+class RateLimitConfig(BaseModel):
+    """How the direct-API tier reacts to HTTP 429.
+
+    Both budgets cover one ``run`` of one action. They are not shared between
+    concurrent calls or processes: N parallel runs may each use the full budget.
+    """
+
+    max_attempts: int = 3  # requests per call, the first one included
+    max_wait_seconds: float = 5.0  # total sleep per call; a longer wait is returned, not slept
+    backoff_seconds: float = 1.0  # first wait when the server names none; doubles each retry
+
+
 class CrawlConfig(BaseModel):
     """Crawl configuration defaults."""
 
@@ -122,6 +134,7 @@ class Config(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     browser: BrowserConfig = Field(default_factory=BrowserConfig)
     proxy: ProxyConfig = Field(default_factory=ProxyConfig)
+    rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     crawl: CrawlConfig = Field(default_factory=CrawlConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
     log_level: str = "INFO"
