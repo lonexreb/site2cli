@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from site2cli.auth.content_cookies import configure_stored_cookies
 from site2cli.crawl.links import extract_links, is_same_domain, normalize_url
 from site2cli.crawl.robots import RobotsChecker
 from site2cli.models import CrawlJob, CrawlPage, CrawlStatus
@@ -148,6 +149,7 @@ class SiteCrawler:
                 if self.proxy:
                     kwargs["proxy"] = self.proxy
                 async with httpx.AsyncClient(**kwargs) as client:
+                    configure_stored_cookies(client, self.domain, urlparse(url).hostname or "")
                     resp = await client.get(url)
                     ct = resp.headers.get("content-type", "")
                     if "text/html" in ct or "application/xhtml" in ct:
@@ -168,6 +170,7 @@ class SiteCrawler:
                 if self.proxy:
                     kwargs["proxy"] = self.proxy
                 async with httpx.AsyncClient(**kwargs) as client:
+                    configure_stored_cookies(client, self.domain, urlparse(url).hostname or "")
                     resp = await client.get(url)
 
             ct = resp.headers.get("content-type", "")

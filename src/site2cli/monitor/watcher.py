@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import uuid
 from datetime import datetime
+from urllib.parse import urlsplit
 
 import httpx
 
+from site2cli.auth.content_cookies import configure_stored_cookies
 from site2cli.models import MonitorDiff, MonitorSnapshot, MonitorWatch
 from site2cli.monitor.differ import compute_diff, normalize_for_diff
 from site2cli.registry import SiteRegistry
@@ -33,6 +35,7 @@ class ChangeWatcher:
         if proxy:
             kwargs["proxy"] = proxy
         async with httpx.AsyncClient(**kwargs) as client:
+            configure_stored_cookies(client, urlsplit(watch.url).hostname or "")
             resp = await client.get(watch.url)
 
         # Convert to text for diffing
