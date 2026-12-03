@@ -173,3 +173,106 @@ async def test_undiscovered_arguments_are_never_dropped() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+class _Record(BaseHTTPRequestHandler):
+    seen: list[tuple[str, str, str]] = []
+
+    def _serve(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        type(self).seen.append((self.command, self.path, self.rfile.read(length).decode()))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_GET = do_POST = _serve  # noqa: N815
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def recorder() -> Iterator[str]:
+    _Record.seen = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Record)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_generated_client_is_used_and_sends_original_names(
+    recorder: str, tmp_path: Path
+) -> None:
+    """Issue #42: no description meant no client; the client sent sanitised names."""
+    from site2cli.discovery.spec_generator import generate_openapi_spec
+    from site2cli.models import DiscoveredAPI
+
+    grid = EndpointInfo(  # as left by `discover --no-enhance`: no description
+        method="GET",
+        path_pattern="/mui/index/render",
+        parameters=[ParameterInfo(name="paging[pageSize]"), ParameterInfo(name="isAjax")],
+    )
+    save = EndpointInfo(
+        method="POST",
+        path_pattern="/orders/{orderId}/note",
+        parameters=[
+            ParameterInfo(name="orderId", location="path", required=True),
+            ParameterInfo(name="formKey", location="body"),
+        ],
+    )
+    spec = generate_openapi_spec(
+        DiscoveredAPI(site_url=recorder, base_url=recorder, endpoints=[grid, save])
+    )
+    client_path = tmp_path / "client.py"
+    client_path.write_text(generate_client_code(spec))
+    site = SiteEntry(domain="local.test", base_url=recorder, client_module_path=str(client_path))
+    executor = DirectAPIExecutor()
+
+    result = await executor.execute(site, grid, {"paging[pageSize]": 5, "isAjax": "true"})
+    assert result["transport"] == "generated_client" and result["outcome"] == "success"
+    result = await executor.execute(site, save, {"orderId": 7, "formKey": "k"})
+    assert result["transport"] == "generated_client" and result["outcome"] == "success"
+    # An argument discovery did not record still goes through raw HTTP (#41).
+    result = await executor.execute(site, grid, {"isAjax": "true", "filters[x]": "1"})
+    assert result["transport"] == "http"
+
+    assert _Record.seen == [
+        ("GET", "/mui/index/render?paging%5BpageSize%5D=5&isAjax=true", ""),
+        ("POST", "/orders/7/note", '{"formKey":"k"}'),
+        ("GET", "/mui/index/render?isAjax=true&filters%5Bx%5D=1", ""),
+    ]  # each call sent exactly one request, under the discovered names
+
+
+@pytest.mark.asyncio
+async def test_client_generated_before_wire_names_is_not_given_renamed_arguments(
+    recorder: str, tmp_path: Path
+) -> None:
+    """A client file already on disk would still send `isajax`; use raw HTTP instead."""
+    endpoint = EndpointInfo(
+        method="GET", path_pattern="/grid", parameters=[ParameterInfo(name="isAjax")]
+    )
+    old_client = (
+        "import httpx\n"
+        "class OldClient:\n"
+        "    def __init__(self, base_url, headers=None, cookies=None):\n"
+        "        self._base_url = base_url\n"
+        "        self._client = httpx.Client(headers=headers, cookies=cookies)\n"
+        "    def close(self):\n"
+        "        self._client.close()\n"
+        "    def get_grid(self, isajax=None):\n"
+        "        r = self._client.request('GET', self._base_url + '/grid',"
+        " params={'isajax': isajax})\n"
+        "        return r.json()\n"
+    )
+    client_path = tmp_path / "client.py"
+    client_path.write_text(old_client)
+    site = SiteEntry(domain="local.test", base_url=recorder, client_module_path=str(client_path))
+
+    result = await DirectAPIExecutor().execute(site, endpoint, {"isAjax": "true"})
+
+    assert result["transport"] == "http"
+    assert _Record.seen == [("GET", "/grid?isAjax=true", "")]
