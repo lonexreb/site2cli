@@ -24,6 +24,7 @@ class EndpointChange:
     method: str
     path: str
     detail: str
+    removed_keys: tuple[str, ...] = ()  # response keys the stored spec has, this run lacks
 
 
 def _key(ep: EndpointInfo) -> tuple[str, str]:
@@ -86,7 +87,11 @@ def diff_endpoints(
             if old_keys - new_keys:
                 parts.append("missing keys " + ", ".join(sorted(old_keys - new_keys)))
             detail = "response this run: " + "; ".join(parts)
-            changes.append(EndpointChange(RESPONSE_CHANGED, method, path, detail))
+            changes.append(
+                EndpointChange(
+                    RESPONSE_CHANGED, method, path, detail, tuple(sorted(old_keys - new_keys))
+                )
+            )
     changes += [
         EndpointChange(NOT_SEEN, *_key(ep), "known, not seen this run")
         for ep in known
@@ -94,3 +99,22 @@ def diff_endpoints(
         if _key(ep) not in this_run and not ep.html_table
     ]
     return changes
+
+
+def is_breaking(change: EndpointChange) -> bool:
+    """Would this change break a caller written against the stored spec?
+
+    Breaking: a parameter became (or arrived) required, a parameter's type
+    changed, a top-level response key disappeared. A new endpoint, a new
+    optional parameter, a parameter turning optional and new response keys are
+    not. Neither is ``not_seen``: the page may simply not have called it.
+    """
+    # ponytail: reads the detail text diff_endpoints writes above; give
+    # EndpointChange structured fields if a third consumer needs more than yes/no.
+    if change.kind == PARAM_ADDED:
+        return change.detail.endswith("(required)")
+    if change.kind == PARAM_CHANGED:
+        return not change.detail.endswith("is now optional")
+    if change.kind == RESPONSE_CHANGED:
+        return bool(change.removed_keys)  # not the text: a key may be named anything
+    return False

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -164,6 +165,18 @@ class SiteRegistry:
                 status_code INTEGER DEFAULT 0,
                 captured_at TEXT NOT NULL,
                 FOREIGN KEY (watch_id) REFERENCES monitor_watches(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS spec_versions (
+                site_domain TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                spec_json TEXT NOT NULL,
+                added INTEGER DEFAULT 0,
+                changed INTEGER DEFAULT 0,
+                not_seen INTEGER DEFAULT 0,
+                breaking_json TEXT DEFAULT '[]',
+                PRIMARY KEY (site_domain, version)
             );
 
             -- One row per executed tier attempt. Names and numbers only: no
@@ -334,9 +347,67 @@ class SiteRegistry:
 
     def remove_site(self, domain: str) -> bool:
         self.conn.execute("DELETE FROM actions WHERE site_domain = ?", (domain,))
+        self.conn.execute("DELETE FROM spec_versions WHERE site_domain = ?", (domain,))
         cursor = self.conn.execute("DELETE FROM sites WHERE domain = ?", (domain,))
         self.conn.commit()
         return cursor.rowcount > 0
+
+    # --- Spec history (issue #10) ---
+
+    def add_spec_version(
+        self,
+        domain: str,
+        spec_json: str,
+        added: int = 0,
+        changed: int = 0,
+        not_seen: int = 0,
+        breaking: list[str] | None = None,
+    ) -> int:
+        """Append a spec snapshot for the exact site key ``domain``; return its number."""
+        # ponytail: history grows without bound, one full spec per changed
+        # discovery. Upgrade: keep the last N versions per site (delete older
+        # rows here), or store only a diff against the previous version.
+        # One statement picks the number and inserts, so two discovers of one
+        # site cannot both take the same version.
+        cursor = self.conn.execute(
+            """INSERT INTO spec_versions
+               (site_domain, version, created_at, spec_json, added, changed,
+                not_seen, breaking_json)
+               SELECT ?, COALESCE(MAX(version), 0) + 1, ?, ?, ?, ?, ?, ?
+               FROM spec_versions WHERE site_domain = ?""",
+            (
+                domain,
+                datetime.utcnow().isoformat(),
+                spec_json,
+                added,
+                changed,
+                not_seen,
+                json.dumps(breaking or []),
+                domain,
+            ),
+        )
+        self.conn.commit()
+        return self.conn.execute(
+            "SELECT version FROM spec_versions WHERE rowid = ?", (cursor.lastrowid,)
+        ).fetchone()[0]
+
+    def list_spec_versions(self, domain: str) -> list[dict]:
+        """Spec snapshots of the exact site key ``domain``, oldest first."""
+        rows = self.conn.execute(
+            "SELECT * FROM spec_versions WHERE site_domain = ? ORDER BY version", (domain,)
+        ).fetchall()
+        return [
+            {
+                "version": row["version"],
+                "created_at": row["created_at"],
+                "added": row["added"],
+                "changed": row["changed"],
+                "not_seen": row["not_seen"],
+                "breaking": json.loads(row["breaking_json"]),
+                "spec_json": row["spec_json"],
+            }
+            for row in rows
+        ]
 
     def update_action_tier(self, domain: str, action_name: str, tier: Tier) -> None:
         self.conn.execute(
