@@ -15,6 +15,12 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   the site). Still not a benchmark score: 29 retrieval tasks and all 96 mutate/navigate tasks are
   unattempted, and which page and filter to use was planned by the calling agent. The HAR files
   were the ones `run --har` recorded, not hand-built as in the first run.
+- **Navigate tasks, attempted API-first.** A navigate task is scored on the last request in the
+  trace. Ten report tasks were each answered with one GET through a table action; the official
+  scorer passed 7. The first run scored 0 of 10 for one reason (see "ask for what you expect").
+  Two failures expect a `report_type` field those reports' own filter forms do not have; one is
+  the reading of "this year". Not attempted: orders-by-status, theme pages, and the customer list
+  (no table on the page, so no action could be registered).
 - **A benchmark finds bugs unit tests do not.** Every bug below was invisible to 620 passing tests
   because the fixtures were friendlier than a real server (lower-case headers, dotted hostnames,
   JSON regardless of `Accept`, honest status codes).
@@ -98,6 +104,20 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **Merging hides drift.** Because re-discovery keeps the first run's types and response shape,
   a diff of "known" against "merged" shows nothing. The re-discovery diff compares against the
   raw capture, and reports endpoints not seen this run as information, not as removals.
+- **Ask for what you expect — every time.** The JSON fix (#53) taught "send `Accept:
+  application/json` to a JSON endpoint". Table actions then shipped fetching HTML with
+  `Accept: */*`. A scorer that recognises a page navigation by its Accept header turned that into
+  0 of 10; fixing the tool (#82) made it 7 of 10 without touching an answer.
+- **A list that stops early must say so.** `--all-pages` reports pages, items, whether the walk
+  is complete and why it stopped. It stops on an empty page, a repeated page (a server ignoring
+  the page parameter), a reported total, or a bound — and a truncated walk is never `complete`.
+- **Count what the data supports.** `stats` reports attempts, not runs (a fallback counts twice)
+  and "successes without an LLM", not a dollar saving. It stores site, action, tier, outcome and
+  timing — no argument values or URLs. An unregistered site's "action" is the caller's free text,
+  so it is stored as `(unregistered)`.
+- **Classify from data, not from your own messages.** The breaking-change check searched the
+  diff's description for "missing keys"; a response key with that name was flagged as a removal.
+  The change record now carries the removed keys.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -131,6 +151,10 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   output and splits flag names with escape codes. Assert on the command's options instead.
 - Read-only code paths (shell completion) must check the registry file exists before opening it:
   opening `SiteRegistry` creates the database.
+- Tests that inspect a library's classes (`isinstance(param, click.Argument)`) break across
+  Typer versions between a laptop and CI; drive the behaviour (the completion protocol) instead.
+- A new registry table needs no migration step (`CREATE TABLE IF NOT EXISTS`); only new columns do.
+- A wait loop that polls "no check pending" can hang on a stale check; bound every polling loop.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -154,5 +178,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   the action name.
 - Shell completion: bash treats `:` as a word break, so nothing is offered after the colon of a
   `host:port` site (zsh and fish are fine). Not tried in a real interactive shell.
-- Rate-limit retry ignores `X-RateLimit-*` headers and has no CLI flag; pagination (#7's second
-  part) is not started.
+- Rate-limit retry ignores `X-RateLimit-*` headers and has no CLI flag. `--all-pages` covers
+  page-number, offset and `Link` styles on GET endpoints; cursor pagination, MCP and table actions
+  are not covered, and an endpoint discovered earlier needs re-discovery to get its hint.
+- Spec history has no retention limit and is not wired to self-healing.

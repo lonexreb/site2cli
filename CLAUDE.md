@@ -67,7 +67,8 @@ src/site2cli/
 ├── tiers/
 │   ├── browser_explorer.py  # Tier 1: LLM-driven browser
 │   ├── cached_workflow.py   # Tier 2: Recorded workflow replay
-│   └── direct_api.py        # Tier 3: Direct API calls
+│   ├── direct_api.py        # Tier 3: Direct API calls
+│   └── pagination.py        # Bounded page walk for `run --all-pages`
 ├── daemon/
 │   ├── server.py       # Background browser daemon (JSON-RPC over Unix socket)
 │   └── client.py       # Daemon client for CLI commands
@@ -108,12 +109,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 778 unit/integration tests (no network)
+pytest                    # 844 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 784 tests (778 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 850 tests (844 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -174,6 +175,9 @@ pytest -v                 # Verbose output
 - `test_rediscovery_diff.py` — What changed on a re-discovery (added endpoints, parameters, not seen this run)
 - `test_completion.py` — Shell completion of site and action names from the registry
 - `test_rate_limit_retry.py` — Bounded retry on HTTP 429: Retry-After parsing, budgets, no retry of writes
+- `test_all_pages.py` — `run --all-pages`: page, offset and Link styles; bounds and stop conditions
+- `test_usage_stats.py` — Per-attempt metrics and the `stats` command
+- `test_spec_history.py` — Spec versions across discoveries, breaking-change classification, `sites history`
 
 
 ## Live Validation (8 Experiments)
