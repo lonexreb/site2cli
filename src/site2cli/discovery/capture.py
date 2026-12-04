@@ -17,6 +17,7 @@ from site2cli.models import (
     CaptureStats,
     DroppedRequest,
     PageVisit,
+    WebMCPTool,
     WebSocketInfo,
 )
 from site2cli.streams import (
@@ -33,6 +34,47 @@ DROPPED_EXAMPLES_PER_REASON = 3
 # ponytail: fixed cap on waiting for one response body; make it configurable if
 # sites with slower streaming responses need their shape recorded.
 BODY_WAIT_SECONDS = 10
+
+# Chromium does not expose WebMCP unless asked to (issue #22). These Blink feature
+# names turned it on in every build tried (145, 147, 148, 156); the documented way
+# is chrome://flags/#enable-webmcp-testing, which has no stable switch name.
+WEBMCP_CHROMIUM_ARGS = ("--enable-blink-features=WebMCP,WebMCPTesting",)
+# ponytail: a page's tool list is page-controlled input; keep a bounded number.
+MAX_WEBMCP_TOOLS = 100
+# ponytail: fixed cap on one page's tool listing, which the page itself may
+# implement; make it configurable if real sites list slower than this.
+WEBMCP_LIST_SECONDS = 5
+# Reads what the page declared and defines nothing: on a browser without WebMCP
+# the page must keep seeing a browser without WebMCP. `document.modelContext`
+# `.getTools()` is the current draft API (same-origin documents only);
+# ponytail: `navigator.modelContextTesting.listTools()` is the removed testing API
+# of Chromium <= 148, which is what Playwright 1.58 bundles. Drop it once the
+# minimum Playwright ships a Chromium with getTools().
+_WEBMCP_TOOLS_JS = """async () => {
+  const forms = [...document.querySelectorAll('form[toolname][tooldescription]')].map(f => ({
+    name: f.getAttribute('toolname'), description: f.getAttribute('tooldescription'),
+    inputSchema: null, annotations: null, source: 'form-attribute'}));
+  const current = document.modelContext, legacy = navigator.modelContextTesting;
+  let api = null, listed = [];
+  if (current && typeof current.getTools === 'function') {
+    api = 'document.modelContext';
+    listed = await current.getTools();
+  } else if (legacy && typeof legacy.listTools === 'function') {
+    api = 'navigator.modelContextTesting';
+    listed = await legacy.listTools();
+  }
+  const asObject = v => {
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return null; } }
+    return v && typeof v === 'object' ? v : null;
+  };
+  // A Tool is an interface object: read each attribute, it does not serialise.
+  const tools = [...listed].map(t => ({
+    name: String(t.name), description: String(t.description || ''),
+    inputSchema: asObject(t.inputSchema), annotations: asObject(t.annotations), source: api}));
+  const names = new Set(tools.map(t => t.name));
+  const unlisted = forms.filter(f => f.name && !names.has(f.name));
+  return {url: location.href, api, tools: tools.concat(unlisted)};
+}"""
 
 
 class TrafficCapture:
@@ -171,6 +213,7 @@ class TrafficCapture:
         profile: str | None = None,
         inject_cookies_for: str | None = None,
         more_urls: Sequence[str] = (),
+        webmcp: bool = False,
     ) -> list[CapturedExchange]:
         """Launch browser, navigate to URL, capture traffic.
 
@@ -182,6 +225,10 @@ class TrafficCapture:
             inject_cookies_for: Domain to inject stored cookies for.
             more_urls: Further pages to load, one after another, in the same
                 browser context (same cookies, login and extra headers).
+            webmcp: Launch Chromium with its experimental WebMCP support on, so
+                pages that feature-detect it register their tools. This changes
+                what the page sees; without it tools are only read if the
+                browser exposes them anyway.
 
         Returns:
             List of captured request/response exchanges.
@@ -194,6 +241,7 @@ class TrafficCapture:
         async with create_browser_context(
             profile=profile or config.browser.profile,
             inject_cookies_for=cookie_domain,
+            chromium_args=WEBMCP_CHROMIUM_ARGS if webmcp else (),
         ) as (browser, context, page):
 
             # Set up CDP network interception
@@ -413,6 +461,8 @@ class TrafficCapture:
                         min(duration_seconds * 1000, config.browser.timeout_ms)
                     )
 
+                await self._note_webmcp_tools(page)
+
                 # ponytail: a response that arrives after the next navigation starts
                 # is counted for the next page. Tag requests by CDP frame/loader id
                 # if per-page numbers ever need to be exact.
@@ -430,6 +480,43 @@ class TrafficCapture:
                 await self._auto_probe_links(page)
 
         return self.exchanges
+
+    async def _note_webmcp_tools(self, page) -> None:
+        """Record the WebMCP tools the loaded page declares (issue #22).
+
+        Read-only: nothing is injected before the page loads and no tool is
+        called. Tools are recorded, never registered as actions.
+        """
+        try:
+            # The listing function may be the page's own: one that never settles
+            # or throws must not hold up or abort the capture.
+            found = await asyncio.wait_for(
+                page.evaluate(_WEBMCP_TOOLS_JS), timeout=WEBMCP_LIST_SECONDS
+            )
+        except Exception:
+            # Timed out, threw, or the page went away: its tools are unknown,
+            # which is not the same as "declares none".
+            self.stats.webmcp_unread += 1
+            return
+        self.stats.webmcp_api = self.stats.webmcp_api or found.get("api")
+        # The document that answered, which need not be the URL navigated to.
+        where = found["url"].split("?", 1)[0].split("#", 1)[0]
+        # A page loaded again replaces its own earlier snapshot.
+        self.stats.webmcp_tools = [t for t in self.stats.webmcp_tools if t.page != where]
+        if where not in self.stats.webmcp_pages:
+            self.stats.webmcp_pages.append(where)
+        room = MAX_WEBMCP_TOOLS - len(self.stats.webmcp_tools)
+        for tool in found.get("tools", [])[: max(room, 0)]:
+            self.stats.webmcp_tools.append(
+                WebMCPTool(
+                    name=tool["name"],
+                    description=tool["description"],
+                    input_schema=tool["inputSchema"],
+                    annotations=tool["annotations"],
+                    page=where,
+                    source=tool["source"],
+                )
+            )
 
     async def _auto_probe_links(self, page) -> None:
         """Discover API-like links on the page and fetch them to capture traffic.

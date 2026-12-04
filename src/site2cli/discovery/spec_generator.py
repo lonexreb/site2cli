@@ -184,6 +184,22 @@ def generate_openapi_spec(api: DiscoveredAPI) -> dict:
             for ws in api.websockets
         ]
 
+    if api.webmcp_tools:
+        # Declared by a page, not an endpoint: the callback lives in that page's
+        # document, so no action is registered for a WebMCP tool (issue #22).
+        spec["x-webmcp-tools"] = [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+                "annotations": tool.annotations,
+                "page": tool.page,
+                "source": tool.source,
+                "runnable": False,
+            }
+            for tool in api.webmcp_tools
+        ]
+
     # Add security schemes if any endpoint requires auth
     if any(ep.auth_required for ep in api.endpoints):
         spec["components"] = {
