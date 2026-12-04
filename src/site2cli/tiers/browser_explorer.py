@@ -30,16 +30,18 @@ class BrowserExplorer:
             goal: Natural language description of what to accomplish.
 
         Returns:
-            Dict with extracted data and captured traffic.
+            Dict with extracted data, captured traffic and the LLM tokens spent.
         """
         capture = TrafficCapture(target_domain=_extract_domain(url))
+        usage: dict = {}
 
         async def interaction(page: Page) -> None:
-            await self._llm_driven_interaction(page, goal)
+            usage.update((await self._llm_driven_interaction(page, goal)).get("llm_usage") or {})
 
         await capture.capture_page_traffic(url, interaction_callback=interaction)
 
         return {
+            "llm_usage": usage,
             "exchanges": capture.get_api_exchanges(),
             "summary": capture.summarize(),
             "stats": capture.stats,
