@@ -15,7 +15,9 @@ secret rules and the selectors are the ones a Tier 2 replay already relies on.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -31,7 +33,7 @@ from site2cli.browser.a11y import (
 )
 from site2cli.config import get_config
 from site2cli.har import _SECRET_NAME
-from site2cli.models import SiteAction, Tier
+from site2cli.models import CaptureStats, SiteAction, Tier
 from site2cli.registry import site_key
 from site2cli.tiers.cached_workflow import WorkflowRecorder, save_workflow
 from site2cli.tiers.step_cache import StepTrace, _click_may_write
@@ -71,8 +73,7 @@ class InteractiveSession:
     _reported: int = 0
 
     def _say(self, text: str) -> None:
-        for secret in self.typed_secrets:
-            text = text.replace(secret, MASK)
+        text = self._clean(text)
         self.console.print(text, soft_wrap=True, highlight=False)
 
     def read_answer(self, prompt: str, *, secret: bool = False, show: bool = True) -> str | None:
@@ -84,7 +85,29 @@ class InteractiveSession:
 
     async def _ask(self, prompt: str, *, secret: bool = False, show: bool = True) -> str | None:
         # In a thread: the capture's CDP handlers keep running while the user thinks.
-        return await asyncio.to_thread(self.read_answer, prompt, secret=secret, show=show)
+        # A daemon thread, not the loop's executor: Ctrl-C cannot unblock input(),
+        # and an executor thread would be joined at exit, waiting for Enter.
+        loop = asyncio.get_running_loop()
+        answered: asyncio.Future[str | None] = loop.create_future()
+
+        def settle(error: BaseException | None, answer: str | None) -> None:
+            if answered.done():
+                return
+            if error:
+                answered.set_exception(error)
+            else:
+                answered.set_result(answer)
+
+        def work() -> None:
+            try:
+                answer = self.read_answer(prompt, secret=secret, show=show)
+            except BaseException as exc:
+                loop.call_soon_threadsafe(settle, exc, None)
+            else:
+                loop.call_soon_threadsafe(settle, None, answer)
+
+        threading.Thread(target=work, daemon=True, name="site2cli-prompt").start()
+        return await answered
 
     async def _confirm(self, question: str) -> bool:
         answer = await self._ask(f"{question} [y/N] ")
@@ -111,8 +134,7 @@ class InteractiveSession:
                 raise QuitSession
             if verb == "done":
                 self.final_path = unquote(urlsplit(page.url).path)
-                self._scrub_capture()
-                return
+                return  # the caller scrubs once the capture has finished reading
             if verb == "more":
                 self._offset += PAGE_SIZE
                 self._show(self._items[self._offset : self._offset + PAGE_SIZE])
@@ -279,18 +301,31 @@ class InteractiveSession:
                 f"  {len(items)} of {total} shown: 'more' for the next, 'find TEXT' to filter"
             )
 
-    def _scrub_capture(self) -> None:
-        """Remove what was typed into a password field from everything that gets saved."""
-        # ponytail: finds the value as typed or URL-encoded; one the page hashed,
-        # base64-ed or JSON-escaped before sending is not recognised.
-        forms = {f for s in self.typed_secrets for f in (s, quote(s, safe=""), quote_plus(s))}
-
-        def clean(text: object) -> object:
-            if isinstance(text, str):
-                for form in forms:
+    def _clean(self, text: object) -> object:
+        # ponytail: finds the value as typed, URL-encoded or JSON-escaped; one the
+        # page hashed or base64-ed before sending is not recognised.
+        if isinstance(text, str):
+            for secret in sorted(self.typed_secrets, key=len, reverse=True):
+                for form in (
+                    secret,
+                    quote(secret, safe=""),
+                    quote_plus(secret),
+                    json.dumps(secret)[1:-1],
+                ):
                     text = text.replace(form, MASK)
-            return text
+        return text
 
+    def scrub_capture(self) -> None:
+        """Remove what was typed into a password field from everything that gets saved.
+
+        Call it after ``capture_page_traffic`` has returned: an exchange whose body
+        was still being read at `done` is only appended then. The statistics are
+        scrubbed too (dropped-request example URLs, page, WebSocket and WebMCP URLs).
+        """
+        clean = self._clean
+        self.capture.stats = CaptureStats.model_validate_json(
+            clean(self.capture.stats.model_dump_json())
+        )
         for ex in self.capture.exchanges:
             ex.request.url = clean(ex.request.url)
             ex.request.body = clean(ex.request.body)

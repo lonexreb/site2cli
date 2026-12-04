@@ -7,6 +7,7 @@ import json
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +31,9 @@ PAGE = """<html><head><title>Shop [bold]</title></head><body>
 <button id="login" onclick="fetch('/api/login', {method: 'POST',
   headers: {'Content-Type': 'application/json'},
   body: JSON.stringify({pin: document.getElementById('pin').value})})">Log in</button>
+<form action="/page" method="get"><input name="pw" type="password" aria-label="Code">
+<button type="submit">Enter</button></form>
+<button onclick="fetch('/api/slow', {method: 'POST', body: window.pin.value})">Slow</button>
 </body></html>"""
 
 
@@ -58,6 +62,16 @@ class _Site(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         type(self).posts.append(f"{self.path} {body}")
+        if self.path == "/api/slow":
+            # Headers now, body later than the session waits: read after `done`.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(3.6)
+            self.wfile.write(b'{"ok":true}')
+            return
         self._send(json.dumps({"ok": True}), "application/json")
 
     def log_message(self, *args: object) -> None:
@@ -100,12 +114,13 @@ def chromium() -> None:
         pytest.skip(f"Chromium not available: {type(exc).__name__}")
 
 
-def _session(url: str, data_dir: Path, *lines: str) -> tuple[int, str]:
+def _session(url: str, data_dir: Path, *lines: str, trace: bool = False) -> tuple[int, str]:
     script = data_dir / "commands.txt"
     script.write_text("\n".join(lines) + "\n")
-    result = CliRunner().invoke(
-        app, ["discover", url, "--interactive", "--commands", str(script), "--no-enhance"]
-    )
+    args = ["discover", url, "--interactive", "--commands", str(script), "--no-enhance"]
+    if trace:
+        args += ["--save-trace", str(data_dir / "trace.json")]
+    result = CliRunner().invoke(app, args)
     script.unlink()
     return result.exit_code, result.output
 
@@ -188,11 +203,73 @@ def test_password_value_is_never_shown_or_saved(
     assert "POST /api/login" in out and "fill 6 ********" in out
     assert SECRET not in out
     assert "Steps not saved as a workflow: a value was typed into a password" in out
-    leaked = [
-        p for p in data_dir.rglob("*") if p.is_file() and SECRET.encode() in p.read_bytes()
-    ]
-    assert leaked == [] and _workflows() == []
+    assert _leaks(data_dir) == [] and _workflows() == []
     assert _registry().get_site(site_key(base_url)).actions  # the endpoint itself is kept
+
+
+def _leaks(data_dir: Path) -> list[Path]:
+    return [p for p in data_dir.rglob("*") if p.is_file() and SECRET.encode() in p.read_bytes()]
+
+
+def test_secret_in_a_response_read_after_done_is_scrubbed(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(base_url, data_dir, f"fill 6 {SECRET}", "10", "y", "done", trace=True)
+    assert code == 0, out
+    assert _Site.posts == [f"/api/slow {SECRET}"]
+    # The exchange was not complete at `done` (not reported) but was captured.
+    assert "/api/slow" not in out.split("site2cli> done")[0]
+    assert "/api/slow" in (data_dir / "trace.json").read_text()
+    assert list(get_config().specs_dir.glob("*")) and list(get_config().clients_dir.glob("*"))
+    assert SECRET not in out and _leaks(data_dir) == []
+
+
+def test_secret_in_a_dropped_request_url_is_scrubbed(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # A GET form sends the password in the URL of a page load, a dropped (non-API) request.
+    code, out = _session(base_url, data_dir, f"fill 8 {SECRET}", "9", "done", trace=True)
+    assert code == 1 and "No API traffic captured" in out, out
+    assert "/page?pw=********" in (data_dir / "trace.json").read_text()
+    assert "/page?pw=********" in out.replace("\n", "")
+    assert SECRET not in out and _leaks(data_dir) == []
+
+
+def test_interrupt_saves_nothing(
+    base_url: str, data_dir: Path, chromium: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from site2cli.discovery.interactive import InteractiveSession
+
+    async def interrupted(self: InteractiveSession, page: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(InteractiveSession, "run", interrupted)
+    code, out = _session(base_url, data_dir, "done")
+    assert code == 130 and "Interrupted: left without saving anything." in out
+    assert _registry().get_site(site_key(base_url)) is None
+    assert not list(get_config().specs_dir.glob("*"))
+
+
+def test_prompt_is_read_on_a_daemon_thread() -> None:
+    from rich.console import Console
+
+    from site2cli.discovery.interactive import InteractiveSession
+
+    seen: list[bool] = []
+
+    def read(prompt: str) -> str:
+        seen.append(threading.current_thread().daemon)
+        return "ok"
+
+    session = InteractiveSession(None, "http://x/", read, Console())  # type: ignore[arg-type]
+    assert asyncio.run(session._ask("? ")) == "ok" and seen == [True]
+
+
+def test_missing_commands_file_is_a_usage_error(data_dir: Path) -> None:
+    args = ["discover", "http://127.0.0.1:1/", "--interactive", "--commands", "/nonexistent/c"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2 and "Traceback" not in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
 
 
 def test_non_tty_without_commands_fails_fast(base_url: str) -> None:

@@ -493,6 +493,9 @@ def discover(
     commands: Optional[Path] = typer.Option(
         None,
         "--commands",
+        exists=True,
+        dir_okay=False,
+        readable=True,
         help="With --interactive: read the commands (and the answers to its questions) from"
         " this file, one per line, instead of the terminal",
     ),
@@ -704,7 +707,13 @@ def discover(
         except QuitSession:
             console.print("Left without saving anything.")
             raise typer.Exit(0)
-        stats = capture.stats
+        except KeyboardInterrupt:
+            console.print("\nInterrupted: left without saving anything.")
+            raise typer.Exit(130)
+        # Every response has been read by now: nothing typed into a password
+        # field may reach the trace, spec, clients, report or console.
+        guided.scrub_capture()
+        exchanges, stats = capture.exchanges, capture.stats
     else:
         async def do_capture():
             goal = action or "explore the main features"
