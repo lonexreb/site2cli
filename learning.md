@@ -45,6 +45,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 | A table cell belongs to one row | The best-seller report's period cell uses `rowspan`; every later row came back shifted one column | #70 |
 | A response's body is there when its headers are | A 233 KB grid response was sometimes not readable yet; the body was dropped and the endpoint stored with no shape | #92 |
 | An API is a set of URLs | GraphQL is one `POST /graphql` with many operations; they collapsed into one unusable action | #90 |
+| Only numbers and UUIDs are path parameters | `/repos/psf/requests` and `/breed/hound/images` are data too; each became its own literal action | #95 |
+| Every response ends | An event stream never finishes loading; a call to one would hang | #97 |
 | One page shows what a site can do | Each admin grid is its own page; one run now loads several in one browser session | #64 |
 
 ## Design rules that came out of it
@@ -132,6 +134,20 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **Generated tests must be safe to run blind.** The generated file sends nothing unless opted
   in, never calls a write, carries no credential, and skips a call it has no example argument for
   rather than inventing one.
+- **Similar shape is not evidence of sameness.** The first path-parameter rule merged paths
+  whose responses looked alike, and collapsed `/api/users`, `/api/teams`, `/api/roles` into one
+  action behind a uniform envelope (or three empty lists). The rule that works asks for positive
+  evidence that a segment is data: the response repeats the path value (`"name": "requests"`,
+  an image URL containing `hound`). No body or an empty list is no evidence, so no merge.
+  Under-merging is the status quo; over-merging silently loses actions.
+- **Probe a heuristic with the case that should NOT fire.** The over-merge was found by feeding
+  it three sibling resources, not by its own tests, which only checked different shapes.
+- **An endless response needs bounds and an honest end.** A stream read stops at an event or
+  time limit and says `complete: false` unless the server closed it; it is never buffered for a
+  trace, and never retried once it has delivered events.
+- **Pagination must not trust the server's next pointer.** A next URL on another origin is
+  never requested (stored credentials would follow it); a next-URL query key cannot overwrite a
+  path argument; a page identical to any earlier page stops the walk before it is appended.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -179,6 +195,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   other branch's new thing do to mine?" before merging.
 - Forced worktree removal is blocked in this setup; work from a detached checkout and push with
   `git push origin HEAD:<branch>`.
+- A feature that reads response headers must be checked on the generated-client path, which is
+  the default and returned the body only: the rate-limit block was invisible on a real API until
+  the headers were captured there as well (third time the two paths drifted).
+- Send work back when it is wrong rather than patching around it: the path-parameter and cursor
+  PRs were reworked by the agents that wrote them, with the failing cases stated exactly.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -202,9 +223,10 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   the action name.
 - Shell completion: bash treats `:` as a word break, so nothing is offered after the colon of a
   `host:port` site (zsh and fish are fine). Not tried in a real interactive shell.
-- Rate-limit retry ignores `X-RateLimit-*` headers and has no CLI flag. `--all-pages` covers
-  page-number, offset and `Link` styles on GET endpoints; cursor pagination, MCP and table actions
-  are not covered, and an endpoint discovered earlier needs re-discovery to get its hint.
+- Rate limits: `X-RateLimit-*` headers are read and reported, and a walk stops at `remaining: 0`,
+  but nothing throttles before a request. `--all-pages` covers page-number, offset, `Link` and
+  cursor styles on GET; Stripe-style `starting_after`, relative next URLs, MCP and table actions
+  are not covered, and a legitimately repeated page now stops the walk as incomplete.
 - Spec history has no retention limit and is not wired to self-healing.
 - GraphQL: checked against a public demo API through a replayed trace, not through a browser
   capture of a real GraphQL site. No introspection, subscriptions, GET queries, persisted queries,
@@ -212,3 +234,9 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - Generated tests: most parameterised reads skip, because discovery records no example for
   `{id}` path parameters.
 - Response bodies: the wait for a body is capped at 10 s; a longer stream is recorded without one.
+- Path parameters: a JSON:API body (`{"type": "users"}`) echoes its own route name and would
+  still merge; two-letter values stay literal; a later single-value capture adds a literal action
+  beside a known pattern. Experiment 13's two-repo GitHub capture is too small to parameterise.
+- Streams: `fetch()`-based event streams are discovered without event names; WebSockets are
+  listed but not runnable, and a WebSocket-only page still reports no API traffic. An open event
+  stream makes the page load twice during capture.

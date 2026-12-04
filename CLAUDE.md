@@ -18,6 +18,7 @@ src/site2cli/
 ├── outcome.py          # Execution outcomes shared by all tiers (success, rejected, unknown...)
 ├── har.py              # HAR 1.2 export of the requests a run makes (`run --har`), secrets redacted
 ├── graphql.py          # GraphQL detection, operation parsing, request body and error classification
+├── streams.py          # SSE line parser, WebSocket frame-shape summary, stream bounds
 ├── discovery/
 │   ├── capture.py      # CDP-based network traffic capture
 │   ├── analyzer.py     # LLM-assisted pattern analysis
@@ -111,12 +112,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 905 unit/integration tests (no network)
+pytest                    # 1039 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 911 tests (905 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1045 tests (1039 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -183,6 +184,8 @@ pytest -v                 # Verbose output
 - `test_test_gen.py` — `generate tests`: the generated pytest file is run in a subprocess (no request by default, writes never called)
 - `test_graphql_operations.py` — One action per GraphQL operation; queries retryable, mutations never
 - `test_response_shape.py` — Response shape recorded for large and body-less captures (real Chromium, skips if absent)
+- `test_string_path_params.py` — String path parameters inferred from one capture; sibling resources stay separate
+- `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 
 ## Live Validation (8 Experiments)
