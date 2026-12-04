@@ -136,6 +136,9 @@ site2cli mcp generate kayak.com
 site2cli mcp serve kayak.com
 ```
 
+Run `site2cli --install-completion` once to tab-complete commands, site names and action
+names. (bash cannot complete past the `:` in a `host:port` site; zsh and fish can.)
+
 ---
 
 ## Extract & Scrape — Open-Source Firecrawl Alternative
