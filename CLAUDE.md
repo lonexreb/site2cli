@@ -16,7 +16,8 @@ src/site2cli/
 ├── registry.py         # SQLite site registry
 ├── router.py           # Tier router (picks best execution method)
 ├── outcome.py          # Execution outcomes shared by all tiers (success, rejected, unknown...)
-├── har.py              # HAR 1.2 export of direct-API requests (`run --har`), secrets redacted
+├── har.py              # HAR 1.2 export of the requests a run makes (`run --har`), secrets redacted
+├── graphql.py          # GraphQL detection, operation parsing, request body and error classification
 ├── discovery/
 │   ├── capture.py      # CDP-based network traffic capture
 │   ├── analyzer.py     # LLM-assisted pattern analysis
@@ -39,6 +40,7 @@ src/site2cli/
 ├── generators/
 │   ├── cli_gen.py      # Dynamic CLI command generation
 │   ├── mcp_gen.py      # MCP server generation
+│   ├── test_gen.py     # pytest file for a discovered site's client (`generate tests`)
 │   └── agent_config.py # Agent config generation (Claude MCP, generic)
 ├── content/
 │   ├── converter.py    # HTML to markdown/text conversion, main content extraction
@@ -109,12 +111,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 844 unit/integration tests (no network)
+pytest                    # 905 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 850 tests (844 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 911 tests (905 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -177,7 +179,10 @@ pytest -v                 # Verbose output
 - `test_rate_limit_retry.py` — Bounded retry on HTTP 429: Retry-After parsing, budgets, no retry of writes
 - `test_all_pages.py` — `run --all-pages`: page, offset and Link styles; bounds and stop conditions
 - `test_usage_stats.py` — Per-attempt metrics and the `stats` command
-- `test_spec_history.py` — Spec versions across discoveries, breaking-change classification, `sites history`
+- `test_spec_history.py` — Spec versions across discoveries, breaking-change classification, retention, `sites history`
+- `test_test_gen.py` — `generate tests`: the generated pytest file is run in a subprocess (no request by default, writes never called)
+- `test_graphql_operations.py` — One action per GraphQL operation; queries retryable, mutations never
+- `test_response_shape.py` — Response shape recorded for large and body-less captures (real Chromium, skips if absent)
 
 
 ## Live Validation (8 Experiments)

@@ -43,6 +43,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 | Re-discovering a site refreshes it | It replaced parameters, spec and client with one page's view and reset the stats | #61 |
 | Every page's data arrives as JSON | Reviews, search terms, reports and order lines are server-rendered tables with no data request at all | #65 |
 | A table cell belongs to one row | The best-seller report's period cell uses `rowspan`; every later row came back shifted one column | #70 |
+| A response's body is there when its headers are | A 233 KB grid response was sometimes not readable yet; the body was dropped and the endpoint stored with no shape | #92 |
+| An API is a set of URLs | GraphQL is one `POST /graphql` with many operations; they collapsed into one unusable action | #90 |
 | One page shows what a site can do | Each admin grid is its own page; one run now loads several in one browser session | #64 |
 
 ## Design rules that came out of it
@@ -118,6 +120,18 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **Classify from data, not from your own messages.** The breaking-change check searched the
   diff's description for "missing keys"; a response key with that name was flagged as a removal.
   The change record now carries the removed keys.
+- **A check with no evidence passes everything.** The logged-out check (#55) compares a response
+  with the shape discovery recorded. When discovery recorded none, the check silently had nothing
+  to compare, and both `run` and a generated test accepted a logged-out stub. Found only because
+  a generated test passed *without* credentials — always run the negative case on the real site.
+- **Safety is a property of the operation, not of the HTTP verb.** A GraphQL query is a read
+  sent with POST and a mutation is a write on the same URL. Retry, tier fallback and argument
+  forwarding now ask one helper (`is_replay_safe`) instead of looking at the method.
+- **A mutation's error does not prove nothing happened.** An errors-only GraphQL response can
+  follow a partly executed mutation, so it is marked for review and never retried on another tier.
+- **Generated tests must be safe to run blind.** The generated file sends nothing unless opted
+  in, never calls a write, carries no credential, and skips a call it has no example argument for
+  rather than inventing one.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -155,6 +169,16 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   Typer versions between a laptop and CI; drive the behaviour (the completion protocol) instead.
 - A new registry table needs no migration step (`CREATE TABLE IF NOT EXISTS`); only new columns do.
 - A wait loop that polls "no check pending" can hang on a stale check; bound every polling loop.
+- The same lesson needed a third fix: the generated tests' client also had to send
+  `Accept: application/json`. A fixture that answers JSON regardless of `Accept` hid it again;
+  the test server now serves a page unless JSON is asked for.
+- A negative test ("writes no row", "does not fail") passes without the feature. Prove it by
+  breaking the guard, not by reverting the feature.
+- New code in parallel branches meets at merge: generated tests assumed every action has a client
+  method, and GraphQL operations have none. Each seam so far was found by asking "what does the
+  other branch's new thing do to mine?" before merging.
+- Forced worktree removal is blocked in this setup; work from a detached checkout and push with
+  `git push origin HEAD:<branch>`.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -182,3 +206,9 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   page-number, offset and `Link` styles on GET endpoints; cursor pagination, MCP and table actions
   are not covered, and an endpoint discovered earlier needs re-discovery to get its hint.
 - Spec history has no retention limit and is not wired to self-healing.
+- GraphQL: checked against a public demo API through a replayed trace, not through a browser
+  capture of a real GraphQL site. No introspection, subscriptions, GET queries, persisted queries,
+  `--all-pages` or generated-client methods.
+- Generated tests: most parameterised reads skip, because discovery records no example for
+  `{id}` path parameters.
+- Response bodies: the wait for a body is capped at 10 s; a longer stream is recorded without one.
