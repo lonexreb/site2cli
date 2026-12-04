@@ -21,6 +21,10 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   Two failures expect a `report_type` field those reports' own filter forms do not have; one is
   the reading of "this year". Not attempted: orders-by-status, theme pages, and the customer list
   (no table on the page, so no action could be registered).
+- **Measure before migrating.** Issue #14 asked whether to drop Playwright for raw CDP. Measured:
+  a `discover` took 16.05 s, of which 15.00 s was a fixed wait and 0.31 s browser overhead; raw
+  CDP would save about 0.15 s. The answer was "keep Playwright, remove the fixed wait" (#104).
+  The claim in the issue ("capture is ~80% of the time") was true and pointed at the wrong cause.
 - **A benchmark finds bugs unit tests do not.** Every bug below was invisible to 620 passing tests
   because the fixtures were friendlier than a real server (lower-case headers, dotted hostnames,
   JSON regardless of `Accept`, honest status codes).
@@ -148,6 +152,16 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **Pagination must not trust the server's next pointer.** A next URL on another origin is
   never requested (stored credentials would follow it); a next-URL query key cannot overwrite a
   path argument; a page identical to any earlier page stops the walk before it is appended.
+- **A mock of a third-party attribute hides its removal.** `page.accessibility` no longer exists
+  in Playwright 1.58; the call raised, every caller swallowed it, and the tests mocked the call,
+  so the accessibility tree had been dead for every user on a current install. Mock one layer
+  lower and keep one real-browser test per integration (#103).
+- **Research an emerging standard before building on it.** The WebMCP issue named an API
+  (`navigator.modelContext`) that has since been removed, and proposed treating a page tool as a
+  direct-API action, which the spec rules out: a tool is a callback of one live document. Only
+  listing was built, marked not runnable (#99).
+- **Role and name are not an identity.** Two "Save" buttons share both; an indexed action now
+  resolves the exact node it was read from.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -200,6 +214,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   the headers were captured there as well (third time the two paths drifted).
 - Send work back when it is wrong rather than patching around it: the path-parameter and cursor
   PRs were reworked by the agents that wrote them, with the failing cases stated exactly.
+- A faster default must be checked where it could lose data: after the quiet wait, three real
+  admin pages still yielded the grid endpoint with all 8 parameters and its shape. The gain on
+  that site was small (10–16 s), because the page itself keeps loading; simple pages gain most.
+- Quote the agent's numbers only after re-checking the two that matter (the fixed wait in the
+  code, the dead API in a real browser) — both were confirmed before anything was posted.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -240,3 +259,9 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - Streams: `fetch()`-based event streams are discovered without event names; WebSockets are
   listed but not runnable, and a WebSocket-only page still reports no API traffic. An open event
   stream makes the page load twice during capture.
+- Quiet wait: a call fired later than the minimum wait plus the quiet window after the last
+  activity is missed (use `--wait`); on a page holding an open event stream or long-poll the
+  navigation's own network-idle condition still costs about 30 s before the wait begins.
+- WebMCP: listing only, behind `--webmcp`, using a testing API the bundled Chromium 145 has and
+  later versions removed; execution waits for Playwright to bundle Chromium 150+.
+- Accessibility tree: Chromium main frame only, no iframes.
