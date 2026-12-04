@@ -28,7 +28,8 @@ src/site2cli/
 │   ├── coverage_report.py  # Dark-theme HTML coverage report with gap detection
 │   ├── trace.py        # Portable Trace JSON (save_trace / load_trace) for offline replay
 │   ├── table_actions.py # Register a server-rendered HTML table as a runnable action (`discover --table`)
-│   └── spec_diff.py    # What a re-discovery changed, as plain records
+│   ├── spec_diff.py    # What a re-discovery changed, as plain records
+│   └── interactive.py  # `discover --interactive`: pick elements, see which API calls each step causes
 ├── browser/
 │   ├── retry.py        # Async retry with delay for browser actions
 │   ├── wait.py         # Rich wait conditions (network-idle, selector, stable)
@@ -113,12 +114,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1080 unit/integration tests (no network)
+pytest                    # 1095 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1086 tests (1080 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1101 tests (1095 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -190,6 +191,7 @@ pytest -v                 # Verbose output
 - `test_a11y_real_browser.py` — Accessibility tree and indexed actions against a real page
 - `test_webmcp_discovery.py` — Listing tools a page declares via WebMCP (`discover --webmcp`)
 - `test_step_cache.py` — Saving and replaying LLM-driven browser steps; writes and secrets never saved by default
+- `test_interactive_discover.py` — `discover --interactive` with scripted commands; confirmation before writes, typed secrets scrubbed
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 
