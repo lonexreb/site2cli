@@ -194,6 +194,7 @@ class DaemonServer:
                     url,
                     duration_seconds=params.get("duration", 15),
                     more_urls=params.get("more_urls") or [],
+                    fixed_wait=params.get("wait"),
                 )
                 stats = capture.stats
             result = {"domain": domain, "exchanges": len(exchanges)}

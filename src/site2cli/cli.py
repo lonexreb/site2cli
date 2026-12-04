@@ -473,6 +473,15 @@ def discover(
         "'auto' (a table with named columns first, then the largest), a 1-based index, "
         "or a table id / class",
     ),
+    wait: Optional[float] = typer.Option(
+        None,
+        "--wait",
+        min=0,
+        help="Stay on each page exactly this many seconds after it loads. By default the wait"
+        " ends when the network has been quiet (3 s minimum, 15 s maximum), so a call the"
+        " page makes more than about 3 s after its last request is not captured: use this"
+        " for pages that load lazily or on a slow timer.",
+    ),
     webmcp: bool = typer.Option(
         False,
         "--webmcp",
@@ -610,6 +619,7 @@ def discover(
                     "trace_path": replay,
                     "browser": _browser_options(headless, profile, proxy),
                     "headers": headers,
+                    "wait": wait,
                 },
             )
 
@@ -634,7 +644,7 @@ def discover(
                 return result.get("exchanges", []), result.get("stats")
             else:
                 kept = await capture.capture_page_traffic(
-                    url, duration_seconds=15, more_urls=more_urls, webmcp=webmcp
+                    url, duration_seconds=15, more_urls=more_urls, fixed_wait=wait, webmcp=webmcp
                 )
                 return kept, capture.stats
 
@@ -718,10 +728,17 @@ def discover(
             note = "" if visit.kept else " [yellow](kept nothing)[/yellow]"
             if visit.auth_page:
                 note += f" [yellow]({visit.auth_page} page: {escape(visit.final_url)})[/yellow]"
+            if visit.wait_stopped:
+                note += f" [dim](waited {visit.waited_seconds:.1f}s, {visit.wait_stopped})[/dim]"
             console.print(
                 f"  {escape(visit.url)}: {visit.kept} API-like of {visit.seen} requests{note}",
                 soft_wrap=True,
             )
+    elif stats and stats.pages and stats.pages[0].wait_stopped == "max":
+        console.print(
+            f"  [yellow]Waited the maximum {stats.pages[0].waited_seconds:.0f}s: the page was"
+            " still making requests. A longer --wait may capture more.[/yellow]"
+        )
 
     if not api_exchanges:
         if stats and stats.seen:

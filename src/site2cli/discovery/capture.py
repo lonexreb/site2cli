@@ -34,6 +34,10 @@ DROPPED_EXAMPLES_PER_REASON = 3
 # ponytail: fixed cap on waiting for one response body; make it configurable if
 # sites with slower streaming responses need their shape recorded.
 BODY_WAIT_SECONDS = 10
+# ponytail: the wait for a quiet network polls counters at this interval instead
+# of waking on CDP events, so it can overshoot by up to this much. Use an
+# asyncio.Event set by the handlers if that ever matters.
+QUIET_POLL_MS = 150
 
 # Chromium does not expose WebMCP unless asked to (issue #22). These Blink feature
 # names turned it on in every build tried (145, 147, 148, 156); the documented way
@@ -213,6 +217,7 @@ class TrafficCapture:
         profile: str | None = None,
         inject_cookies_for: str | None = None,
         more_urls: Sequence[str] = (),
+        fixed_wait: float | None = None,
         webmcp: bool = False,
     ) -> list[CapturedExchange]:
         """Launch browser, navigate to URL, capture traffic.
@@ -220,7 +225,9 @@ class TrafficCapture:
         Args:
             url: The URL to navigate to.
             interaction_callback: Optional async function(page) to interact with the page.
-            duration_seconds: How long to wait for traffic if no callback.
+            duration_seconds: Longest wait for traffic if no callback; the wait ends
+                earlier once the network has gone quiet (``config.capture_wait``).
+            fixed_wait: Wait exactly this many seconds per page instead.
             profile: Browser profile name to use.
             inject_cookies_for: Domain to inject stored cookies for.
             more_urls: Further pages to load, one after another, in the same
@@ -261,9 +268,17 @@ class TrafficCapture:
                 for site, names in AuthManager().header_index().items()
             }
 
+            # Every request the page makes, kept or not, for the quiet wait
+            # (issue #100): request id -> when it started. WebSockets never
+            # appear here; event streams are removed once recognised.
+            in_flight: dict[str, float] = {}
+            last_start = [time.monotonic()]
+
             def on_request_will_be_sent(params: dict) -> None:
                 req = params.get("request", {})
                 url = req.get("url", "")
+                if not url.startswith("data:"):
+                    in_flight[params.get("requestId", "")] = last_start[0] = time.monotonic()
                 if not self._note_request(url):
                     return
                 request_id = params.get("requestId", "")
@@ -291,12 +306,15 @@ class TrafficCapture:
                 }
 
             def on_loading_done(params: dict) -> None:
+                in_flight.pop(params.get("requestId", ""), None)
                 info = request_data.get(params.get("requestId", ""))
                 if info:
                     info["loaded"].set()
 
             async def on_response_received(params: dict) -> None:
                 request_id = params.get("requestId", "")
+                if is_event_stream(params.get("response", {}).get("mimeType", "")):
+                    in_flight.pop(request_id, None)  # never ends: not "still loading"
                 if request_id not in request_data:
                     return
                 response = params.get("response", {})
@@ -456,10 +474,35 @@ class TrafficCapture:
                 if interaction_callback:
                     await interaction_callback(page)
                 else:
-                    # Wait for dynamic content and API calls
-                    await page.wait_for_timeout(
-                        min(duration_seconds * 1000, config.browser.timeout_ms)
-                    )
+                    # Wait for dynamic content and API calls: until the network
+                    # has gone quiet, within a minimum and a maximum (issue #100).
+                    wait = config.capture_wait
+                    longest = min(duration_seconds, config.browser.timeout_ms / 1000)
+                    shortest = min(wait.min_seconds, longest)
+                    if fixed_wait is not None:
+                        shortest = longest = fixed_wait
+                    started = time.monotonic()
+                    while True:
+                        now = time.monotonic()
+                        if (
+                            now - started >= shortest
+                            and now - last_start[0] >= wait.quiet_seconds
+                            and all(
+                                now - began >= wait.long_request_seconds
+                                for began in in_flight.values()
+                            )
+                        ):
+                            visit.wait_stopped = "quiet"
+                            break
+                        if now - started >= longest:
+                            visit.wait_stopped = "max"
+                            break
+                        await page.wait_for_timeout(
+                            min(QUIET_POLL_MS, max(1.0, (longest - (now - started)) * 1000))
+                        )
+                    if fixed_wait is not None:
+                        visit.wait_stopped = "fixed"
+                    visit.waited_seconds = round(time.monotonic() - started, 2)
 
                 await self._note_webmcp_tools(page)
 
