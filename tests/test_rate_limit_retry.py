@@ -400,12 +400,14 @@ async def test_retry_after_wins_and_a_reset_with_requests_left_is_not_used(env):
 
 
 @pytest.mark.asyncio
-async def test_success_reports_the_limit_so_the_caller_can_pace_itself(env):
+@pytest.mark.parametrize("client", [False, True])
+async def test_success_reports_the_limit_so_the_caller_can_pace_itself(env, client):
     make, server, sleeps = env
     server.extra = lambda hits, limited: {
         "X-RateLimit-Limit": "60", "X-RateLimit-Remaining": "59", "X-RateLimit-Reset": "30",
     }
-    result = await _run(make())
+    result = await _run(make(client=client))
+    assert result["transport"] == ("generated_client" if client else "http")
     assert result["outcome"] == "success"
     assert result["rate_limit"] == {"limit": 60, "remaining": 59, "reset_seconds": 30.0}
     assert server.hits == 1 and sleeps == []  # reported only: nothing is throttled

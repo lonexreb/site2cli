@@ -89,17 +89,33 @@ class DirectAPIExecutor:
             # From here the request may reach the server: never fall through
             # to raw HTTP, whatever happens. A rate-limit retry stays on this
             # client, so the budget is never restarted by a change of path.
+            # The generated method returns the body only; note the response
+            # headers as they pass, so rate-limit headers are seen on this path too.
+            seen: dict[str, str] = {}
+            http = getattr(client, "_client", None)
+            if isinstance(http, httpx.Client):
+                http.event_hooks["response"].append(
+                    lambda response: seen.update(
+                        {k: v for k, v in response.headers.items() if k.lower() != "set-cookie"}
+                    )
+                )
+
             async def send_with_client() -> dict:
+                seen.clear()
                 try:
                     data = method(**call_params)
                 except Exception as exc:
                     return {**classify_exception(exc), **self._transport("generated_client")}
+                extra = {"headers": dict(seen)} if seen else {}
                 mismatch = shape_failure(data, _expected_keys(endpoint))
                 if mismatch:
-                    return {"data": data, **mismatch, **self._transport("generated_client")}
+                    return {
+                        "data": data, **extra, **mismatch, **self._transport("generated_client")
+                    }
                 return {
                     "outcome": Outcome.SUCCESS.value,
                     "data": data,
+                    **extra,
                     **self._transport("generated_client"),
                 }
 
@@ -153,8 +169,7 @@ class DirectAPIExecutor:
         A success whose headers state the limit carries it as ``rate_limit``
         (``limit``, ``remaining``, ``reset_seconds``) for the caller to pace
         itself. Nothing here sleeps before a request: there is no proactive
-        throttling. The generated client returns the body only, so a success
-        through it carries no such block.
+        throttling.
         """
         limits = self._config.rate_limit
         attempts = 0
