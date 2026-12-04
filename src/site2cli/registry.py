@@ -24,6 +24,9 @@ from site2cli.models import (
     Transport,
 )
 
+# ``metrics.tier`` of a discover run's row; never a tier an action runs on.
+DISCOVERY_TIER = "discovery"
+
 
 def site_key(url: str) -> str:
     """Registry key for a site URL: the host, plus the port when it is not the default.
@@ -465,7 +468,8 @@ class SiteRegistry:
         input_tokens: int = 0,
         output_tokens: int = 0,
     ) -> None:
-        """Store one executed attempt.
+        """Store one executed attempt, or one discover run that used an LLM
+        (tier ``DISCOVERY_TIER``, action ``(discover)``).
 
         ponytail: the table grows without bound (one small row per attempt).
         Upgrade: prune by age here, e.g. DELETE FROM metrics WHERE ts < cutoff.
@@ -505,6 +509,10 @@ class SiteRegistry:
         by_tier: dict[str, int] = {}
         by_outcome: dict[str, int] = {}
         latencies: dict[str, list[int]] = {}
+        # A discover run that used an LLM is one row too, but it is not an
+        # attempt at an action: it is reported apart and left out of the rest.
+        discovery = [row for row in rows if row["tier"] == DISCOVERY_TIER]
+        rows = [row for row in rows if row["tier"] != DISCOVERY_TIER]
         for row in rows:
             by_tier[row["tier"]] = by_tier.get(row["tier"], 0) + 1
             by_outcome[row["outcome"]] = by_outcome.get(row["outcome"], 0) + 1
@@ -522,6 +530,9 @@ class SiteRegistry:
             "successes_without_llm": sum(
                 1 for row in succeeded if row["input_tokens"] + row["output_tokens"] == 0
             ),
+            "discovery_llm_runs": len(discovery),
+            "discovery_llm_input_tokens": sum(row["input_tokens"] for row in discovery),
+            "discovery_llm_output_tokens": sum(row["output_tokens"] for row in discovery),
         }
 
     # --- Workflow CRUD ---
