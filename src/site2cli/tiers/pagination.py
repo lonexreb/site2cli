@@ -5,11 +5,15 @@ The loop is bounded (``PaginationConfig``) and every result carries
 by a bound, a failed page or a server that ignores the page parameter says
 ``complete: false`` and why.
 
-Cursor-in-body pagination is not supported.
+Styles: page number, offset, ``Link rel="next"`` and a cursor token in the
+response body. A cursor made from the last item (``starting_after=<id>``) or
+nested deeper than one level (``paging.cursors.after``) is not supported.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Awaitable, Callable
 from urllib.parse import parse_qsl, urljoin, urlparse
@@ -20,6 +24,7 @@ from site2cli.outcome import Outcome, failure
 
 _TOTAL_KEYS = ("totalRecords", "total", "count", "total_count", "totalCount")
 _LINK = re.compile(r"<([^>]*)>([^<]*)")
+_HAS_MORE = ("hasNextPage", "has_next_page", "has_more", "hasMore")
 _REL_NEXT = re.compile(r"""rel\s*=\s*(?:"[^"]*\bnext\b[^"]*"|next\b)""", re.IGNORECASE)
 
 
@@ -68,6 +73,20 @@ def _reported_total(data: object, first_count: int) -> int | None:
     return None
 
 
+def _next_cursor(data: object, field: str) -> tuple[bool, object, bool]:
+    """``(field is present, its value, the server says there is no next page)``.
+
+    ``field`` is the dotted path recorded at discovery (``next_cursor``,
+    ``pageInfo.endCursor``); the has-more flag is read next to it.
+    """
+    *parents, name = field.split(".")
+    for parent in parents:
+        data = data.get(parent) if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return False, None, False
+    return name in data, data.get(name), any(data.get(flag) is False for flag in _HAS_MORE)
+
+
 def _next_query(link: str, page_url: str) -> dict[str, str] | None:
     """Query of a next link, or None when it points at another endpoint."""
     # ponytail: a repeated query key (a=1&a=2) keeps its last value only.
@@ -100,15 +119,17 @@ async def fetch_all_pages(
     style, param = hint.get("style"), hint.get("param")
     if endpoint.method.upper() != "GET":
         return _rejected(f"--all-pages only repeats GET requests, not {endpoint.method.upper()}")
-    if style not in ("page", "offset", "link") or (style != "link" and not param):
+    field = hint.get("field") if style == "cursor" else None
+    if not (style in ("page", "offset") and param or style == "link" or field):
         return _rejected(
             "No pagination was detected for this action at discovery (page number,"
-            " offset/limit or a Link rel=\"next\" header); --all-pages cannot guess."
+            " offset/limit, a Link rel=\"next\" header or a cursor in the response);"
+            " --all-pages cannot guess."
             " Pass the page parameter yourself, or re-run discover on a paginated page."
         )
 
     position = 0
-    if style != "link":
+    if style in ("page", "offset"):
         recorded = next((p.example for p in endpoint.parameters if p.name == param), None)
         start = params.get(param, 0 if style == "offset" or recorded == "0" else 1)
         try:
@@ -121,9 +142,31 @@ async def fetch_all_pages(
     rate: dict = {}  # what the latest page's headers say, if anything
     key: str | None = None
     collected: list = []
-    previous: list | None = None
+    seen: dict[bytes, int] = {}  # digest of each appended page -> its number
     total: int | None = None
     pages = 0
+    # Tokens already sent, the caller's own included: one coming back is a loop.
+    sent = {str(params[param])} if field and param in params else set()
+    unconfirmed = (
+        " (the cursor hint was not confirmed at discovery and may be wrong)"
+        if field and not hint.get("confirmed") else ""
+    )
+    path_names = {p.name for p in endpoint.parameters if p.location == "path"}
+    path_args = {name: params[name] for name in path_names if name in params}
+
+    def follow(query: dict[str, str], what: str) -> dict | str:
+        """Arguments of the next request, or why the next URL is not followed.
+
+        Path arguments are fixed for the walk: a query key with a path
+        parameter's name would send the next request to another resource.
+        """
+        clash = sorted(path_names & query.keys())
+        if clash:
+            return (
+                f"{what} sets {', '.join(clash)}, the name of a path argument;"
+                " not followed, it could switch to another resource"
+            )
+        return {**query, **path_args}
 
     def report(complete: bool, stopped: str) -> dict:
         return {"pages": pages, "items": len(collected), "complete": complete, "stopped": stopped}
@@ -135,7 +178,7 @@ async def fetch_all_pages(
 
     while True:
         number = pages + 1
-        if style != "link":
+        if style in ("page", "offset"):
             current = {**current, param: position}
         result = await fetch(current)
         if result.get("outcome") != Outcome.SUCCESS.value:
@@ -171,14 +214,25 @@ async def fetch_all_pages(
 
         if not items:
             return done(True, "empty page")
-        if items == previous:
+        # A digest per page, not a copy: an earlier page coming back (A, B, A)
+        # must not be appended twice, whatever the style.
+        digest = hashlib.sha256(
+            json.dumps(items, sort_keys=True, default=str).encode()
+        ).digest()
+        repeated = seen.get(digest)
+        if repeated == number - 1:
             return done(
                 False,
                 f"page {number} repeats page {number - 1}:"
-                f" the server appears to ignore {param or 'the next link'}",
+                f" the server appears to ignore {param or 'the next link'}{unconfirmed}",
             )
+        if repeated is not None:
+            return done(
+                False,
+                f"page {number} repeats page {repeated}: the server is cycling{unconfirmed}",
+            )
+        seen[digest] = number
         collected.extend(items)
-        previous = items
         if len(collected) > limits.max_items:
             del collected[limits.max_items:]
             return done(False, f"max_items ({limits.max_items}) reached")
@@ -193,12 +247,48 @@ async def fetch_all_pages(
             query = _next_query(link, page_url)
             if query is None:
                 return done(False, f"next link points to another endpoint: {link[:200]}")
-            path_args = {
-                p.name: params[p.name]
-                for p in endpoint.parameters
-                if p.location == "path" and p.name in params
-            }
-            current = {**path_args, **query}
+            followed = follow(query, "next link")
+            if isinstance(followed, str):
+                return done(False, followed)
+            current = followed
+
+        if field:
+            present, token, last = _next_cursor(data, field)
+            if last:
+                return done(True, "the response says there is no next page")
+            if not present and pages == 1 and unconfirmed:
+                # No evidence either way: a single page, or the wrong field.
+                return done(False, f"page 1 has no '{field}' field{unconfirmed}")
+            if token is None or token == "":
+                return done(True, "no next cursor")
+            if isinstance(token, bool) or not isinstance(token, (str, int)):
+                return done(False, f"'{field}' on page {number} is not a token{unconfirmed}")
+            token = str(token)
+            if token in sent:
+                return done(
+                    False,
+                    f"page {number} names a cursor that was already used:"
+                    f" the server appears to ignore {param or 'it'}{unconfirmed}",
+                )
+            sent.add(token)
+            if token.startswith(("http://", "https://")):
+                # Stored credentials go with every page: never to another host.
+                there, here = urlparse(token), urlparse(page_url)
+                if (there.scheme, there.netloc) != (here.scheme, here.netloc):
+                    return done(
+                        False, f"next URL is on another origin; not followed: {token[:200]}"
+                    )
+                query = _next_query(token, page_url)
+                if query is None:
+                    return done(False, f"next URL points to another endpoint: {token[:200]}")
+                followed = follow(query, "next URL")
+                if isinstance(followed, str):
+                    return done(False, followed)
+                current = followed
+            elif not param:
+                return done(False, f"no query parameter is known for the cursor in '{field}'")
+            else:
+                current = {**current, param: token}
 
         if len(collected) >= limits.max_items:
             return done(False, f"max_items ({limits.max_items}) reached")
@@ -214,4 +304,5 @@ async def fetch_all_pages(
             return done(False, f"max_pages ({limits.max_pages}) reached")
         # By what the server returned, not what was asked for: a server that
         # caps the page size must not make the loop skip items.
-        position += len(items) if style == "offset" else 1
+        if style in ("page", "offset"):
+            position += len(items) if style == "offset" else 1
