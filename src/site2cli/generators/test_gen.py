@@ -69,7 +69,10 @@ def client_class() -> type:
 
 @pytest.fixture
 def client(client_class: type):
-    headers = json.loads(os.environ.get("{headers_env}") or "{{}}")
+    # Live tests are generated for JSON endpoints only; ask for JSON, since some
+    # servers answer the same URL with a page otherwise.
+    headers = {{"Accept": "application/json"}}
+    headers.update(json.loads(os.environ.get("{headers_env}") or "{{}}"))
     with client_class(headers=headers) as instance:
         yield instance
 

@@ -46,7 +46,8 @@ class _Api(BaseHTTPRequestHandler):
 
     def _reply(self) -> None:
         type(self).seen.append((self.command, self.path, self.headers.get("X-Login")))
-        if self.path.startswith("/page"):
+        if self.path.startswith("/page") or "json" not in self.headers.get("Accept", ""):
+            # Like a real grid endpoint: the same URL serves a page unless JSON is asked for.
             body, ctype = "<table><tr><th>a</th></tr></table>", "text/html"
         elif self.drifted:
             body, ctype = '{"ajaxExpired": 1}', "application/json"
