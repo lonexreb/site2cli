@@ -30,6 +30,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   a navigation. Running totals on shop-admin, no LLM: retrieval 59 of 62 attempted (86 on the
   site), navigate 7 of 18, change-data 0 of 78 attempted. The run named two missing
   capabilities, both since built: page actions (#112) and read-only form actions (#113).
+- **Re-score with page and form actions: 21 of 28.** Navigate 3 of 8 (customer list and theme
+  pages pass as page actions; the five orders-by-status tasks still fail because this site keeps
+  the filter in a bookmark saved by POST, so no page URL expresses it). Retrieve 18 of 20 (review
+  ratings read from the edit form). Running totals on shop-admin, no LLM: retrieval 77 of 82
+  attempted (86 on the site), navigate 10 of 18, change-data 0 of 78 attempted.
 - **A benchmark finds bugs unit tests do not.** Every bug below was invisible to 620 passing tests
   because the fixtures were friendlier than a real server (lower-case headers, dotted hostnames,
   JSON regardless of `Accept`, honest status codes).
@@ -305,7 +310,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   agents were driving browsers on the same machine; five consecutive full runs on the idle
   machine afterwards all passed (1094 each). Most likely a timing assertion in a real-browser
   test under load, but the test was never named, so it stays open.
-- Page and form actions: not yet scored on the benchmark (8 navigate and about 20 rating tasks
-  should now be attemptable). A form action reads only controls inside a `<form>`; forms built
+- Page and form actions: one path cannot hold both kinds, and `--har` redacts a non-secret
+  `Referer` given with `-H` (#115); no action reads JSON embedded in page scripts (product
+  material). A form action reads only controls inside a `<form>`; forms built
   by JavaScript (the product edit page) yield nothing. A page can hold only one kind of HTML
   action. The direct-API tier does not follow redirects, so a page action's URL is the one asked.
