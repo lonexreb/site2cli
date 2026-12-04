@@ -285,4 +285,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - Interactive discovery (#107): checked with a scripted session on a real site, never on a real
   terminal; a real Ctrl-C at the prompt and the hidden-input path are untested. Calls arriving
   more than about 3 s after a step are reported with the next step.
-- An intermittent test failure under load is unidentified (see process notes).
+- An intermittent test failure is unidentified: one failure in one full run while several
+  agents were driving browsers on the same machine; five consecutive full runs on the idle
+  machine afterwards all passed (1094 each). Most likely a timing assertion in a real-browser
+  test under load, but the test was never named, so it stays open.
