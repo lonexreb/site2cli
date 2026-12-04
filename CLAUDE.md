@@ -48,6 +48,8 @@ src/site2cli/
 │   ├── converter.py    # HTML to markdown/text conversion, main content extraction
 │   ├── chunker.py      # RAG chunking (fixed / sentence / heading strategies)
 │   ├── tables.py       # HTML table parsing and selection (stdlib html.parser)
+│   ├── pages.py        # Page action result: title, text, links
+│   ├── forms.py        # Form parsing for read-only form actions
 │   └── pdf.py          # PDF parsing via pdfplumber (text / markdown / page count)
 ├── search/
 │   └── engine.py       # DuckDuckGo search + chained scrape / extract
@@ -114,12 +116,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1095 unit/integration tests (no network)
+pytest                    # 1122 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1101 tests (1095 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1128 tests (1122 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -192,6 +194,8 @@ pytest -v                 # Verbose output
 - `test_webmcp_discovery.py` — Listing tools a page declares via WebMCP (`discover --webmcp`)
 - `test_step_cache.py` — Saving and replaying LLM-driven browser steps; writes and secrets never saved by default
 - `test_interactive_discover.py` — `discover --interactive` with scripted commands; confirmation before writes, typed secrets scrubbed
+- `test_page_actions.py` — `discover --page`: a table-less page as an action (HTML navigation, login page is not success)
+- `test_html_form_actions.py` — `discover --form`: read a form's field values, never submit; secrets redacted
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 
