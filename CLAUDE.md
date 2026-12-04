@@ -71,7 +71,8 @@ src/site2cli/
 │   ├── browser_explorer.py  # Tier 1: LLM-driven browser
 │   ├── cached_workflow.py   # Tier 2: Recorded workflow replay
 │   ├── direct_api.py        # Tier 3: Direct API calls
-│   └── pagination.py        # Bounded page walk for `run --all-pages`
+│   ├── pagination.py        # Bounded page walk for `run --all-pages`
+│   └── step_cache.py        # Save a successful Tier 1 run as a workflow and replay it
 ├── daemon/
 │   ├── server.py       # Background browser daemon (JSON-RPC over Unix socket)
 │   └── client.py       # Daemon client for CLI commands
@@ -112,12 +113,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1063 unit/integration tests (no network)
+pytest                    # 1080 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1069 tests (1063 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1086 tests (1080 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -188,6 +189,7 @@ pytest -v                 # Verbose output
 - `test_quiet_wait.py` — Capture stops when the network is quiet (real Chromium, skips if absent)
 - `test_a11y_real_browser.py` — Accessibility tree and indexed actions against a real page
 - `test_webmcp_discovery.py` — Listing tools a page declares via WebMCP (`discover --webmcp`)
+- `test_step_cache.py` — Saving and replaying LLM-driven browser steps; writes and secrets never saved by default
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 
