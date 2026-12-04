@@ -19,7 +19,7 @@ def _make_page(
     vendor_visible: str | None = None,
     page_text: str = "",
     button_texts: list[str] | None = None,
-    a11y_snapshot: dict | None = None,
+    a11y_nodes: list[dict] | None = None,  # CDP Accessibility.getFullAXTree nodes
 ):
     """Create a mock page with configurable banner state."""
     page = AsyncMock()
@@ -55,10 +55,12 @@ def _make_page(
     page.query_selector_all = query_selector_all
 
     # accessibility for a11y strategy
-    page.accessibility = MagicMock()
-    page.accessibility.snapshot = AsyncMock(return_value=a11y_snapshot)
+    session = AsyncMock()
+    session.send = AsyncMock(return_value={"nodes": a11y_nodes or []})
+    page.context = MagicMock()
+    page.context.new_cdp_session = AsyncMock(return_value=session)
     page.get_by_role = MagicMock()
-    if a11y_snapshot:
+    if a11y_nodes:
         role_locator = AsyncMock()
         role_locator.click = AsyncMock()
         page.get_by_role.return_value = role_locator

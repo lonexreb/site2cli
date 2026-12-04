@@ -15,8 +15,14 @@ def _make_page():
     page.url = "https://example.com/page"
     page.wait_for_load_state = AsyncMock()
     page.wait_for_selector = AsyncMock()
-    page.accessibility = MagicMock()
-    page.accessibility.snapshot = AsyncMock(return_value={"role": "WebArea", "name": "Test"})
+    session = AsyncMock()
+    session.send = AsyncMock(
+        return_value={
+            "nodes": [{"nodeId": "1", "role": {"value": "RootWebArea"}, "name": {"value": "Test"}}]
+        }
+    )
+    page.context = MagicMock()
+    page.context.new_cdp_session = AsyncMock(return_value=session)
     return page
 
 
