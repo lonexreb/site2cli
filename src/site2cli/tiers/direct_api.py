@@ -28,6 +28,7 @@ from site2cli.outcome import (
     classify_response,
     failure,
     is_replay_safe,
+    parse_rate_limit_headers,
     parse_retry_after,
     shape_failure,
 )
@@ -95,17 +96,33 @@ class DirectAPIExecutor:
             # From here the request may reach the server: never fall through
             # to raw HTTP, whatever happens. A rate-limit retry stays on this
             # client, so the budget is never restarted by a change of path.
+            # The generated method returns the body only; note the response
+            # headers as they pass, so rate-limit headers are seen on this path too.
+            seen: dict[str, str] = {}
+            http = getattr(client, "_client", None)
+            if isinstance(http, httpx.Client):
+                http.event_hooks["response"].append(
+                    lambda response: seen.update(
+                        {k: v for k, v in response.headers.items() if k.lower() != "set-cookie"}
+                    )
+                )
+
             async def send_with_client() -> dict:
+                seen.clear()
                 try:
                     data = method(**call_params)
                 except Exception as exc:
                     return {**classify_exception(exc), **self._transport("generated_client")}
+                extra = {"headers": dict(seen)} if seen else {}
                 mismatch = shape_failure(data, _expected_keys(endpoint))
                 if mismatch:
-                    return {"data": data, **mismatch, **self._transport("generated_client")}
+                    return {
+                        "data": data, **extra, **mismatch, **self._transport("generated_client")
+                    }
                 return {
                     "outcome": Outcome.SUCCESS.value,
                     "data": data,
+                    **extra,
                     **self._transport("generated_client"),
                 }
 
@@ -154,14 +171,20 @@ class DirectAPIExecutor:
         """Send, and re-send a rate-limited (HTTP 429) safe request within a budget.
 
         Only replay-safe requests (``is_replay_safe``) are re-sent. The server's ``Retry-After`` is
-        honoured exactly; without a usable one the wait doubles from
-        ``backoff_seconds``. A wait that does not fit in what is left of
+        honoured exactly; without a usable one the wait is the reset time of
+        the ``X-RateLimit-*`` headers when they say nothing is left, and
+        otherwise doubles from ``backoff_seconds``. A wait that does not fit in what is left of
         ``max_wait_seconds`` is not slept: the rate-limited result is returned
         with the parsed wait so the caller can decide.
 
         The budget belongs to this one call. It is not shared with concurrent
         calls or other processes, and the router never moves a rate-limited
         action to another tier, so nothing restarts it.
+
+        A success whose headers state the limit carries it as ``rate_limit``
+        (``limit``, ``remaining``, ``reset_seconds``) for the caller to pace
+        itself. Nothing here sleeps before a request: there is no proactive
+        throttling.
         """
         limits = self._config.rate_limit
         attempts = 0
@@ -169,13 +192,24 @@ class DirectAPIExecutor:
         while True:
             attempts += 1
             result = await send()
+            info, _ = parse_rate_limit_headers(result.get("headers") or {}, self._clock())
             if result.get("outcome") != Outcome.RATE_LIMITED.value:
+                block: dict = {}
+                if info and result.get("outcome") == Outcome.SUCCESS.value:
+                    block = {k: info[k] for k in ("limit", "remaining", "reset_seconds")}
                 if attempts > 1:
-                    result["rate_limit"] = {"attempts": attempts, "waited_seconds": waited}
+                    block.update({"attempts": attempts, "waited_seconds": waited})
+                if block:
+                    result["rate_limit"] = block
                 return result
 
             seconds, reason = parse_retry_after(result.get("retry_after"), self._clock())
-            delay = seconds
+            reset = None
+            # With requests left the 429 is some other limit (a burst or abuse
+            # rule): the window's reset says nothing about it.
+            if seconds is None and info and info["remaining"] in (0, None):
+                reset = info["reset_seconds"]
+            delay = seconds if seconds is not None else reset
             if delay is None:
                 delay = limits.backoff_seconds * 2 ** (attempts - 1)
             if not is_replay_safe(endpoint):
@@ -200,6 +234,13 @@ class DirectAPIExecutor:
                 "retry_after_seconds": seconds,
                 "stopped": stopped,
                 **({"retry_after_reason": reason} if reason else {}),
+                **(
+                    {
+                        "reset_seconds": reset,
+                        "wait_from": f"{info['family']}-reset ({info['reset_as']})",
+                    }
+                    if reset is not None and info else {}
+                ),
             }
             return result
 

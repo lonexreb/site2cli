@@ -8,6 +8,7 @@ success, promote the action, or try another tier.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -219,6 +220,65 @@ def parse_retry_after(value: str | None, now: float) -> tuple[float | None, str 
     if not math.isfinite(seconds) or seconds < 0:
         return None, f"invalid Retry-After: {text[:80]!r}"
     return seconds, None
+
+
+_RATE_LIMIT_FAMILIES = ("x-ratelimit", "ratelimit", "x-rate-limit")
+# 2001-09-09 as epoch seconds; read as a delta it would be 31 years.
+_EPOCH_FROM = 1_000_000_000
+
+
+def parse_rate_limit_headers(
+    headers: Mapping[str, str], now: float
+) -> tuple[dict | None, str | None]:
+    """What ``X-RateLimit-*`` style response headers say, or why they say nothing.
+
+    Families, first one present wins: ``X-RateLimit-Limit/Remaining/Reset``,
+    ``RateLimit-*`` (IETF draft) and the ``X-Rate-Limit-*`` spelling. Returns
+    ``{"family", "limit", "remaining", "reset_seconds", "reset_as"}``; a part
+    that is absent, negative or not a number is None.
+
+    Servers send the reset as seconds from now or as a point in time, and the
+    header name does not say which, so it is decided by magnitude in every
+    family: from ``_EPOCH_FROM`` up it is epoch seconds (epoch milliseconds
+    from a thousand times that), below it a delta. ``reset_as`` says which was
+    assumed. A reset already in the past (``now`` is epoch seconds) is None,
+    like a past ``Retry-After`` date: it must not become a retry at once.
+    """
+    lower = {str(name).lower(): value for name, value in headers.items()}
+    for family in _RATE_LIMIT_FAMILIES:
+        raw = [lower.get(f"{family}-{part}") for part in ("limit", "remaining", "reset")]
+        if any(value is not None for value in raw):
+            break
+    else:
+        return None, "no rate-limit headers"
+
+    def number(text: str | None) -> float | None:
+        if text is None:
+            return None
+        try:
+            # "100, 100;w=60" (IETF draft): the first number is the value.
+            value = float(str(text).split(",")[0].split(";")[0].strip())
+        except ValueError:
+            return None
+        return value if math.isfinite(value) and value >= 0 else None
+
+    limit, remaining, reset = (number(value) for value in raw)
+    reset_as = None
+    if reset is not None:
+        reset_as = "delta"
+        if reset >= _EPOCH_FROM:
+            reset_as = "epoch"
+            value = reset / 1000 if reset >= _EPOCH_FROM * 1000 else reset
+            reset = value - now if value >= now else None
+    if limit is None and remaining is None and reset is None:
+        return None, f"no usable value in the {family}-* headers"
+    return {
+        "family": family,
+        "limit": None if limit is None else int(limit),
+        "remaining": None if remaining is None else int(remaining),
+        "reset_seconds": reset,
+        "reset_as": reset_as,
+    }, None
 
 
 def classify_exception(exc: Exception) -> dict:
