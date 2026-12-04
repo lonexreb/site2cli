@@ -23,6 +23,7 @@ from site2cli import __version__
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers
 from site2cli.registry import site_key
+from site2cli.streams import is_event_stream
 
 REDACTED = "[redacted]"
 _SECRET_NAME = re.compile(
@@ -73,10 +74,22 @@ class HarRecorder:
             self._on_request(request)
 
         async def on_response(response: httpx.Response) -> None:
+            if is_event_stream(response.headers.get("content-type")):
+                # An event stream may never end: it is not buffered to be
+                # logged. Whoever reads it reports the size (stream_read).
+                self._on_response(response, size=0)
+                return
             await response.aread()
             self._on_response(response)
 
         return {"request": [on_request], "response": [on_response]}
+
+    def stream_read(self, response: httpx.Response, size: int) -> None:
+        """Record how many body bytes were read of a response that was streamed."""
+        pending = response.request.extensions.get(_EXT_KEY)
+        if pending is not None:
+            pending[0]["response"]["bodySize"] = size
+            pending[0]["response"]["content"]["size"] = size
 
     def save(self) -> Path:
         har = {
@@ -260,7 +273,7 @@ class HarRecorder:
         self._entries.append(entry)
         return entry
 
-    def _on_response(self, response: httpx.Response) -> None:
+    def _on_response(self, response: httpx.Response, size: int | None = None) -> None:
         pending = response.request.extensions.get(_EXT_KEY)
         if pending is None:
             return
@@ -268,7 +281,8 @@ class HarRecorder:
         elapsed = round((time.perf_counter() - started) * 1000, 3)
         entry["time"] = elapsed
         entry["timings"] = {"send": 0, "wait": elapsed, "receive": 0}
-        size = len(response.content)
+        if size is None:
+            size = len(response.content)
         entry["response"] = {
             "status": response.status_code,
             "statusText": response.reason_phrase,

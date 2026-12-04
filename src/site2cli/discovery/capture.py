@@ -17,6 +17,14 @@ from site2cli.models import (
     CaptureStats,
     DroppedRequest,
     PageVisit,
+    WebSocketInfo,
+)
+from site2cli.streams import (
+    EVENT_STREAM,
+    MAX_CAPTURED_EVENTS,
+    MAX_FRAME_SHAPES,
+    frame_shape,
+    is_event_stream,
 )
 
 # ponytail: keeps a few examples per drop reason, not every dropped request.
@@ -98,6 +106,7 @@ class TrafficCapture:
                 "application/ld+json",
                 "application/hal+json",
                 "application/vnd.",
+                EVENT_STREAM,
             ]
         ):
             return True
@@ -108,6 +117,40 @@ class TrafficCapture:
             "/graphql", "/rest/", "/ajax/", "/data/", "/feed/",
         ]
         return any(ind in path for ind in api_indicators)
+
+    def _note_websocket(self, sockets: dict[str, WebSocketInfo], params: dict) -> None:
+        """Record that the page opened a WebSocket (CDP ``Network.webSocketCreated``).
+
+        Only the URL without its query string is kept: no handshake headers.
+        A socket opened again (a reconnect, a reloaded page) adds to the same entry.
+        """
+        url = params.get("url", "")
+        if self._drop_reason(url):
+            return
+        url = url.split("?", 1)[0].split("#", 1)[0]
+        info = next((ws for ws in self.stats.websockets if ws.url == url), None)
+        if info is None:
+            info = WebSocketInfo(url=url)
+            self.stats.websockets.append(info)
+        sockets[params.get("requestId", "")] = info
+
+    @staticmethod
+    def _note_frame(sockets: dict[str, WebSocketInfo], params: dict, direction: str) -> None:
+        """Count one WebSocket frame and keep its shape, never its payload."""
+        info = sockets.get(params.get("requestId", ""))
+        if info is None:
+            return
+        if direction == "sent":
+            info.frames_sent += 1
+        else:
+            info.frames_received += 1
+        frame = params.get("response", {})
+        shape = {
+            "direction": direction,
+            **frame_shape(frame.get("payloadData", ""), frame.get("opcode", 1)),
+        }
+        if shape not in info.message_shapes and len(info.message_shapes) < MAX_FRAME_SHAPES:
+            info.message_shapes.append(shape)
 
     def _ensure_playwright(self):
         try:
@@ -222,6 +265,32 @@ class TrafficCapture:
                 if not self._note_response(req_info["request"].url, resp_ct):
                     return
 
+                if is_event_stream(resp_ct):
+                    # An event stream never finishes loading (issue #11): do not
+                    # wait for a body. Its events are added as they arrive.
+                    # ponytail: only an EventSource reports events to CDP; a
+                    # stream read with fetch() is recorded with no events.
+                    # Network.streamResourceContent would cover that.
+                    self.stats.streams += 1
+                    stream = CapturedResponse(
+                        status=response.get("status", 0),
+                        headers=[
+                            CapturedHeader(name=k, value=v)
+                            for k, v in response.get("headers", {}).items()
+                        ],
+                        content_type=resp_ct,
+                        sse_events=[],
+                    )
+                    streams[request_id] = stream
+                    self.exchanges.append(
+                        CapturedExchange(
+                            request=req_info["request"],
+                            response=stream,
+                            duration_ms=(time.time() - req_info["start_time"]) * 1000,
+                        )
+                    )
+                    return
+
                 # responseReceived fires when the headers arrive. A large body
                 # is not there yet, so wait for the load to finish before asking
                 # for it (issue #91); a body that never finishes is given up on.
@@ -257,6 +326,29 @@ class TrafficCapture:
                     )
                 )
 
+            streams: dict[str, CapturedResponse] = {}
+
+            def on_sse_message(params: dict) -> None:
+                stream = streams.get(params.get("requestId", ""))
+                if stream is not None and len(stream.sse_events or []) < MAX_CAPTURED_EVENTS:
+                    stream.sse_events.append(
+                        {
+                            "event": params.get("eventName") or "message",
+                            "data": params.get("data", ""),
+                            "id": params.get("eventId", ""),
+                        }
+                    )
+
+            sockets: dict[str, WebSocketInfo] = {}
+            client.on("Network.eventSourceMessageReceived", on_sse_message)
+            client.on("Network.webSocketCreated", lambda p: self._note_websocket(sockets, p))
+            client.on(
+                "Network.webSocketFrameReceived",
+                lambda p: self._note_frame(sockets, p, "received"),
+            )
+            client.on(
+                "Network.webSocketFrameSent", lambda p: self._note_frame(sockets, p, "sent")
+            )
             client.on("Network.requestWillBeSent", on_request_will_be_sent)
             reading: list[asyncio.Future[None]] = []
             client.on(

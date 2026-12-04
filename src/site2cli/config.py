@@ -115,6 +115,16 @@ class PaginationConfig(BaseModel):
     max_items: int = 1000  # items returned per run; the list is cut here
 
 
+class StreamConfig(BaseModel):
+    """Bounds of one ``run`` of a Server-Sent Events action, whichever is hit first.
+
+    A stream cut by either is reported as incomplete, never silently.
+    """
+
+    max_events: int = 20  # events returned per run
+    max_seconds: float = 10.0  # time spent reading after the response headers arrived
+
+
 class SpecHistoryConfig(BaseModel):
     """How many spec snapshots ``sites history`` keeps per site."""
 
@@ -150,6 +160,7 @@ class Config(BaseModel):
     proxy: ProxyConfig = Field(default_factory=ProxyConfig)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     pagination: PaginationConfig = Field(default_factory=PaginationConfig)
+    stream: StreamConfig = Field(default_factory=StreamConfig)
     spec_history: SpecHistoryConfig = Field(default_factory=SpecHistoryConfig)
     crawl: CrawlConfig = Field(default_factory=CrawlConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)

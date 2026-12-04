@@ -117,6 +117,8 @@ def generate_js_client(spec: dict) -> str:
         for method, op in methods.items():
             if method.lower() not in {"get", "post", "put", "patch", "delete", "head"}:
                 continue
+            if "x-stream" in op:
+                continue  # an event stream: res.json() would never return (issue #11)
             op_id, code = _operation_function(method, path, op)
             funcs.append(code)
             op_ids.append(op_id)

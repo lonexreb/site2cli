@@ -61,6 +61,10 @@ def generate_client_code(spec: dict, class_name: str | None = None) -> str:
         for http_method, operation in path_item.items():
             if http_method in ("parameters", "summary", "description"):
                 continue
+            if "x-stream" in operation:
+                # An event stream never ends: response.json() would wait forever
+                # (issue #11). `site2cli run` reads it with bounds instead.
+                continue
             op_id = operation.get("operationId", f"{http_method}_{path}")
             method_name = _operation_id_to_method(op_id)
             summary = operation.get("summary", "")
