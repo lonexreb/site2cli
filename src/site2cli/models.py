@@ -184,6 +184,9 @@ class EndpointInfo(BaseModel):
     # Set for a page whose rows live in an HTML table (issue #50):
     # {"select": "" | "<index>" | "<id or class>", "columns": [...seen at discovery]}.
     html_table: dict | None = None
+    # Set for a page registered as it is, without a table (issue #110):
+    # {"title": "<the page's <title> at discovery>"}.
+    html_page: dict | None = None
     # How `run --all-pages` walks this collection, detected at discovery (issue #7):
     # {"style": "page" | "offset", "param": "<query parameter>", "size_param": "<if seen>"}
     # or {"style": "link"} for an RFC 8288 `Link: <...>; rel="next"` response header.
@@ -520,3 +523,12 @@ class ScreenshotResult(BaseModel):
     full_page: bool = True
     selector: str | None = None
     captured_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+def is_html_action(endpoint: EndpointInfo) -> bool:
+    """True for an action whose answer is the page's HTML (table or page action).
+
+    Such an action is always fetched over raw HTTP with ``Accept: text/html``,
+    never through a generated client, and is never seen in captured traffic.
+    """
+    return endpoint.html_table is not None or endpoint.html_page is not None

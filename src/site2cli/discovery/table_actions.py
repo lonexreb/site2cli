@@ -55,9 +55,12 @@ def _parameterise(path: str, taken: set[str]) -> tuple[str, dict[str, str], str]
 
 
 async def discover_table_action(
-    registry: SiteRegistry, domain: str, base_url: str, url: str, select: str
+    registry: SiteRegistry, domain: str, base_url: str, url: str, select: str, page: bool = False
 ) -> tuple[SiteAction, dict]:
     """Fetch ``url`` the way ``run`` will, and register its table as an action.
+
+    With ``page`` the page itself is the action (#110): ``select`` is not read,
+    and the result is its title, text and links instead of rows.
 
     The fetch goes through the API tier itself (stored cookies, ``--header``,
     proxy, outcome classification), so a page that registers is a page that runs.
@@ -82,8 +85,12 @@ async def discover_table_action(
         description=f"GET {named_after}" if named_after != path else "",
         response_content_type="text/html",
         # "candidates" asks this one fetch for the tables not chosen; it is not stored.
-        html_table={"select": "" if select == "auto" else select, "columns": [], "candidates": 1},
+        html_table=None
+        if page
+        else {"select": "" if select == "auto" else select, "columns": [], "candidates": 1},
+        html_page={} if page else None,  # no title yet: the first fetch has nothing to compare
     )
+    kind = "page" if page else "table"
 
     site = registry.get_site(domain)
     if site is None or site.domain != domain:  # a bare host may resolve to another port's site
@@ -94,10 +101,13 @@ async def discover_table_action(
     result = await DirectAPIExecutor().execute(site, endpoint, {**query, **path_values})
     if result.get("outcome") != Outcome.SUCCESS.value:
         raise TableDiscoveryError(
-            f"No table registered ({result.get('outcome')}): {result.get('error')}"
+            f"No {kind} registered ({result.get('outcome')}): {result.get('error')}"
         )
     data = result["data"]
-    endpoint.html_table = {"select": endpoint.html_table["select"], "columns": data["columns"]}
+    if page:
+        endpoint.html_page = {"title": data["title"]}
+    else:
+        endpoint.html_table = {"select": endpoint.html_table["select"], "columns": data["columns"]}
 
     def same_page(action: SiteAction) -> bool:
         ep = action.endpoint
@@ -107,9 +117,13 @@ async def discover_table_action(
         )
 
     existing = next((a for a in site.actions if same_page(a)), None)
-    if existing is not None and existing.endpoint.html_table is None:
+    same_kind = existing is not None and (
+        existing.endpoint.html_page if page else existing.endpoint.html_table
+    ) is not None
+    if existing is not None and not same_kind:
         # Same key as _merge_endpoints uses; a second action here would be
-        # folded into the first on the next discover.
+        # folded into the first on the next discover. A page's table action and
+        # its page action share that key too: one path is one or the other.
         raise TableDiscoveryError(
             f"GET {endpoint.path_pattern} is already registered as action '{existing.name}'"
         )
@@ -126,7 +140,11 @@ async def discover_table_action(
             raise TableDiscoveryError(f"Action name '{name}' is already taken on {domain}")
         action = SiteAction(
             name=name,
-            description=f"Rows of the HTML table at {endpoint.path_pattern}",
+            description=(
+                f"Title, text and links of the page at {endpoint.path_pattern}"
+                if page
+                else f"Rows of the HTML table at {endpoint.path_pattern}"
+            ),
             tier=Tier.API,
             endpoint=endpoint,
         )

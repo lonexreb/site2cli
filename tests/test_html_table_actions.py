@@ -359,7 +359,7 @@ def test_logged_out_page_is_auth_required_not_an_empty_table(base_url: str) -> N
 
 @pytest.mark.parametrize(
     ("mode", "message"),
-    [("no_table", "Page has no a table"), ("other_columns", "none of the columns")],
+    [("no_table", "Page has no table (0 table"), ("other_columns", "none of the columns")],
 )
 def test_page_without_the_discovered_table_is_unexpected_response(
     server: ThreadingHTTPServer, base_url: str, mode: str, message: str
