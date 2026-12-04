@@ -92,6 +92,50 @@ class WorkflowPlayer:
         Returns:
             Dict with results from the workflow execution.
         """
+        results: list[dict] = []  # filled as steps run, also when the replay raises
+        try:
+            return await self._replay(
+                workflow,
+                params,
+                start_url,
+                results,
+                profile=profile,
+                inject_cookies_for=inject_cookies_for,
+            )
+        except Exception as exc:
+            from site2cli.browser.session import SessionError
+
+            if not workflow.auto_cached or isinstance(exc, (ImportError, SessionError)):
+                raise  # as before: the router has its own answer to these
+            # Raised outside a step (browser launch, start navigation, the
+            # final check). Reported like a failed step so that the router
+            # counts it and, when no step ran, may hand the action to the LLM.
+            from site2cli.outcome import Outcome, failure
+
+            ran = len(results)
+            tags: dict = {"cached_steps": True, "may_write": workflow.may_write}
+            if not any(step.may_write for step in workflow.steps[:ran]):
+                tags["dispatched"] = False
+            return {
+                **failure(
+                    Outcome.FAILED,
+                    f"Cached steps could not be replayed: {type(exc).__name__}: {exc}"[:300],
+                ),
+                "steps_executed": ran,
+                "steps_total": len(workflow.steps),
+                **tags,
+            }
+
+    async def _replay(
+        self,
+        workflow: RecordedWorkflow,
+        params: dict[str, str],
+        start_url: str | None,
+        results: list[dict],
+        *,
+        profile: str | None,
+        inject_cookies_for: str | None,
+    ) -> dict:
         from site2cli.browser.context import create_browser_context
 
         config = self._config
@@ -124,7 +168,6 @@ class WorkflowPlayer:
                 except Exception:
                     pass
 
-            results = []
             for i, step in enumerate(workflow.steps):
                 try:
                     result = await self._execute_step(page, step, params, lenient=cached)
@@ -179,15 +222,8 @@ class WorkflowPlayer:
         tags: dict = {"cached_steps": True, "may_write": workflow.may_write}
         if not any(step.may_write for step in ran):
             tags["dispatched"] = False
-        if results and results[-1]["success"] is False:
-            return {
-                **failure(
-                    Outcome.FAILED,
-                    f"Cached step {len(results) - 1} ({results[-1]['action']}) failed:"
-                    f" {str(results[-1]['error'])[:200]}",
-                ),
-                **tags,
-            }
+        # A login page comes first: it explains a failed step (the start URL
+        # redirected there) and says nothing against the steps themselves.
         try:
             from site2cli.browser.detectors import detect_auth_page
 
@@ -198,6 +234,15 @@ class WorkflowPlayer:
                 }
         except Exception:
             pass
+        if results and results[-1]["success"] is False:
+            return {
+                **failure(
+                    Outcome.FAILED,
+                    f"Cached step {len(results) - 1} ({results[-1]['action']}) failed:"
+                    f" {str(results[-1]['error'])[:200]}",
+                ),
+                **tags,
+            }
         expected = workflow.expect_path or ""
         for name, value in params.items():
             expected = expected.replace(f"{{{name}}}", str(value))
@@ -279,8 +324,9 @@ class WorkflowPlayer:
                 # A condition as the LLM-driven tier names them ("exists:#rows").
                 from site2cli.browser.wait import wait_for_condition
 
-                met = await wait_for_condition(page, value, 5000)
-                if not met and ":" in value:
+                # Only a wait whose condition was met is remembered, so an
+                # unmet one means the page no longer behaves as recorded.
+                if not await wait_for_condition(page, value, 5000):
                     raise TimeoutError(f"wait condition not met: {value}")
                 return {}
             await page.wait_for_timeout(int(value or "2000"))

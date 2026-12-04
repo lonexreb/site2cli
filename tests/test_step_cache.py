@@ -15,16 +15,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterator
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from site2cli.config import extra_headers, get_config, reset_config
-from site2cli.models import SiteAction, SiteEntry, Tier
+from site2cli.models import (
+    EndpointInfo,
+    RecordedWorkflow,
+    SiteAction,
+    SiteEntry,
+    Tier,
+    WorkflowStep,
+)
 from site2cli.registry import SiteRegistry, site_key
 from site2cli.router import Router
-from site2cli.tiers.cached_workflow import load_workflow
+from site2cli.tiers.cached_workflow import WorkflowPlayer, load_workflow
+from site2cli.tiers.step_cache import CacheRequest, StepTrace, remember
 
 SEARCH_FORM = (
     "<form action='/search' method='get'>"
@@ -46,6 +54,7 @@ PAGES = {
 class _Site(BaseHTTPRequestHandler):
     input_id = "q"  # the search box's id; a test renames it to break a selector
     logged_out = False
+    gated = False  # the start page itself redirects to the login page
     posts: list[str] = []
     queries: list[str] = []
 
@@ -65,7 +74,9 @@ class _Site(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         url = urlsplit(self.path)
-        if url.path == "/":
+        if url.path == "/" and type(self).gated:
+            self._redirect("/login")
+        elif url.path == "/":
             self._html(SEARCH_FORM % (type(self).input_id, ""))
         elif url.path == "/search":
             if type(self).logged_out:
@@ -88,6 +99,7 @@ class _Site(BaseHTTPRequestHandler):
 @pytest.fixture
 def base_url() -> Iterator[str]:
     _Site.input_id, _Site.logged_out, _Site.posts, _Site.queries = "q", False, [], []
+    _Site.gated = False
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Site)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -331,17 +343,7 @@ async def test_replay_ending_on_login_page_is_not_success(
 async def test_index_steps_are_resolved_to_selectors(
     base_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from site2cli.browser.a11y import A11yNode
-
-    nodes = [
-        A11yNode(role="textbox", name="Search term", index=0),
-        A11yNode(role="button", name="Search", index=1),
-    ]
-
-    async def tree(page: object, max_depth: int = 5) -> list[A11yNode]:
-        return nodes
-
-    monkeypatch.setattr("site2cli.browser.a11y.extract_a11y_tree", tree)
+    # The real accessibility tree: [@0] textbox "Search term", [@1] button "Search".
     router, registry, site = _router(base_url)
     _llm(
         monkeypatch,
@@ -352,6 +354,8 @@ async def test_index_steps_are_resolved_to_selectors(
     first = await router.execute(site, "act", {"q": "widget"})
     assert first["cache"]["status"] == "saved", first["cache"]
 
+    # The per-page-load tag that located the exact node is never the selector.
+    assert "data-site2cli-node" not in _files()[0].read_text()
     steps = load_workflow(_files()[0]).steps
     # id first; the button has neither id nor name, so role and accessible name.
     assert [(s.action, s.selector) for s in steps] == [
@@ -368,12 +372,7 @@ async def test_index_steps_are_resolved_to_selectors(
 async def test_index_step_without_stable_selector_is_not_remembered(
     base_url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from site2cli.browser.a11y import A11yNode
-
-    async def tree(page: object, max_depth: int = 5) -> list[A11yNode]:
-        return [A11yNode(role="link", name="More", index=0)]
-
-    monkeypatch.setattr("site2cli.browser.a11y.extract_a11y_tree", tree)
+    # Two links named "More", six levels deep, no id: the tree's [@0] is one of them.
     router, registry, site = _router(base_url, "/deep")
     _llm(monkeypatch, {"action": "click_index", "index": 0}, {"action": "done", "result": {}})
 
@@ -398,3 +397,157 @@ async def test_argument_that_was_not_typed_is_not_remembered(
 
     assert result["cache"]["status"] == "not_saved"
     assert "argument 'q' was not typed" in result["cache"]["reason"] and _files() == []
+
+
+@pytest.mark.asyncio
+async def test_step_that_did_not_happen_is_not_recorded(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router, registry, site = _router(base_url)
+    script = _search()
+    _llm(
+        monkeypatch,
+        script[0],
+        {"action": "press", "value": "NotAKey"},  # every attempt raises: never sent
+        {"action": "wait", "value": "exists:#never", "timeout": "300"},  # times out
+        *script[1:],
+    )
+
+    result = await router.execute(site, "act", {"q": "widget"})
+
+    assert result["cache"]["status"] == "saved", result["cache"]
+    assert [s.action for s in load_workflow(_files()[0]).steps] == ["fill", "click"]
+
+
+@pytest.mark.asyncio
+async def test_login_redirect_before_first_step_does_not_count_against_steps(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router, registry, site = _router(base_url)
+    _llm(monkeypatch, *_search())
+    await router.execute(site, "act", {"q": "widget"})
+
+    _Site.gated = True  # the session expired: "/" now redirects to the login page
+    _llm(monkeypatch)
+    result = await Router(registry).execute(site, "act", {"q": "widget"})
+
+    assert result["outcome"] == "auth_required" and result["tier"] == "workflow"
+    assert load_workflow(_files()[0]).consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_replay_that_raises_is_counted_and_handed_to_the_llm_tier(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router, registry, site = _router(base_url)
+    _llm(monkeypatch, *_search())
+    await router.execute(site, "act", {"q": "widget"})
+
+    def broken(**kwargs: object) -> None:
+        raise RuntimeError("browser did not start")
+
+    monkeypatch.setattr("site2cli.browser.context.create_browser_context", broken)
+    workflow = load_workflow(_files()[0])
+    direct = await WorkflowPlayer().replay(workflow, {"q": "widget"}, start_url=base_url)
+    assert direct["outcome"] == "failed" and direct["cached_steps"] is True
+    assert direct["dispatched"] is False and "browser did not start" in direct["error"]
+    # A workflow the user recorded keeps raising, as before.
+    with pytest.raises(RuntimeError):
+        await WorkflowPlayer().replay(
+            workflow.model_copy(update={"auto_cached": False}), {}, start_url=base_url
+        )
+
+    again = Router(registry)
+    again._browser.execute_action = AsyncMock(return_value={"outcome": "success"})
+    result = await again.execute(site, "act", {"q": "widget"})
+    assert result["outcome"] == "success" and again._browser.execute_action.await_count == 1
+    assert load_workflow(_files()[0]).consecutive_failures == 1
+
+
+@pytest.mark.asyncio
+async def test_post_submit_is_a_write_even_for_an_action_with_a_get_endpoint(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = SiteRegistry(get_config().db_path)
+    site = site_key(base_url)
+    action = SiteAction(
+        name="act",
+        tier=Tier.BROWSER,
+        endpoint=EndpointInfo(method="GET", path_pattern="/api/notes", description="notes"),
+    )
+    registry.add_site(SiteEntry(domain=site, base_url=base_url + "/post", actions=[action]))
+    _llm(
+        monkeypatch,
+        {"action": "fill", "selector": "#note", "value": "hello"},
+        {"action": "click", "selector": "#send"},
+        {"action": "done", "result": {"status": "saved"}},
+    )
+
+    result = await Router(registry).execute(site, "act", {"note": "hello"})
+
+    assert result["outcome"] == "success" and result["cache"]["status"] == "not_saved"
+    assert "--cache-steps" in result["cache"]["reason"] and _files() == []
+
+
+def _trace() -> StepTrace:
+    trace = StepTrace()
+    trace.expect_path = "/done"
+    trace.extract = {"status": "#status"}
+    return trace
+
+
+def test_bookkeeping_failures_do_not_change_the_result_or_leave_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = SiteRegistry(get_config().db_path)
+    site = SiteEntry(domain="local.test", base_url="http://local.test/")
+    request = CacheRequest(site=site, action=SiteAction(name="act", workflow_id="old-one"))
+    registry.add_site(site)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "delete_workflow", MagicMock(side_effect=OSError("locked")))
+        assert remember(_trace(), request, registry)["status"] == "refreshed"
+
+    for path in _files():
+        path.unlink()
+        registry.delete_workflow(path.stem)
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "set_action_workflow", MagicMock(side_effect=OSError("locked")))
+        assert remember(_trace(), request, registry)["status"] == "not_saved"
+    assert _files() == [] and registry.list_workflows() == []
+
+
+@pytest.mark.asyncio
+async def test_unmet_wait_fails_the_step_and_empty_result_is_not_remembered() -> None:
+    page = AsyncMock(url="http://local.test/done")
+    page.wait_for_load_state.side_effect = TimeoutError("still loading")
+    with pytest.raises(TimeoutError, match="wait condition not met: load"):
+        await WorkflowPlayer()._execute_step(page, WorkflowStep(action="wait", value="load"), {})
+
+    page.evaluate.return_value = {}  # no login signals on the page
+    trace = StepTrace()
+    await trace.finish(page, {})
+    workflow, reason = trace.build(
+        CacheRequest(site=SiteEntry(domain="d", base_url="http://d/"), action=SiteAction(name="a"))
+    )
+    assert workflow is None and "result is not an object of named values" in reason
+    assert isinstance(_trace().build(
+        CacheRequest(site=SiteEntry(domain="d", base_url="http://d/"), action=SiteAction(name="a"))
+    )[0], RecordedWorkflow)
+
+
+@pytest.mark.asyncio
+async def test_navigation_that_raised_makes_the_run_uncacheable(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router, registry, site = _router(base_url)
+    _llm(
+        monkeypatch,
+        {"action": "navigate", "value": "http://127.0.0.1:1/"},  # refused: where is the page now?
+        {"action": "done", "result": {"heading": "x"}},
+    )
+
+    result = await router.execute(site, "act", {"q": "widget"})
+
+    assert result["cache"]["status"] == "not_saved"
+    assert "navigation did not finish" in result["cache"]["reason"] and _files() == []

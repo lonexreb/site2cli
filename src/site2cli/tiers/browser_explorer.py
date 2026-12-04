@@ -158,6 +158,7 @@ class BrowserExplorer:
         # Only an explicit "done" from the agent counts as completion; an LLM
         # error, an unparseable reply or running out of steps does not.
         outcome = "failed"
+        a11y_error = ""  # why the [@N] element listing was not offered, if it was not
 
         # Step 0: Page preparation — cookie banners and auth detection
         try:
@@ -208,8 +209,11 @@ class BrowserExplorer:
                 if a11y_nodes:
                     page_elements_str = format_a11y_for_llm(a11y_nodes)
                     use_a11y = True
-            except Exception:
-                pass
+            except Exception as exc:
+                from site2cli.browser.a11y import warn_a11y_unavailable
+
+                warn_a11y_unavailable("browser exploration", exc)
+                a11y_error = f"{type(exc).__name__}: {exc}"[:300]
 
             if not use_a11y:
                 visible_text = await page.evaluate("""() => {
@@ -382,19 +386,24 @@ Respond with ONLY the JSON object."""
                         if trace:
                             trace.add("navigate", value=url)
                     except Exception as e:
+                        if trace:
+                            trace.problems.append("a navigation did not finish loading")
                         history.append({"step": step, "error": str(e)})
             elif action == "press":
                 key = instruction.get("value", "Enter")
                 try:
                     from site2cli.browser.retry import with_retry
 
-                    if trace:  # classified by what has focus before the key is sent
-                        await trace.add_press(page, str(key))
+                    # Classified by what has focus before the key is sent,
+                    # recorded only once it was sent.
+                    pressed = await trace.describe_press(page, str(key)) if trace else None
                     await with_retry(
                         lambda: page.keyboard.press(key),
                         retries=config.browser.action_retries,
                         delay_ms=config.browser.retry_delay_ms,
                     )
+                    if trace and pressed:
+                        trace.add_press(*pressed)
                     await page.wait_for_load_state("networkidle", timeout=5000)
                 except Exception as e:
                     history.append({"step": step, "error": str(e)})
@@ -430,20 +439,21 @@ Respond with ONLY the JSON object."""
                 idx = instruction.get("index")
                 if idx is not None and a11y_nodes:
                     try:
-                        from site2cli.browser.a11y import get_node_by_index
+                        from site2cli.browser.a11y import get_node_by_index, locator_for_node
                         from site2cli.browser.retry import with_retry
 
                         target = get_node_by_index(a11y_nodes, int(idx))
                         if target:
-                            locator = page.get_by_role(target.role, name=target.name).first
-                            # Resolved to a selector now: the index means nothing later.
+                            element = await locator_for_node(page, target)
+                            # Resolved to a selector now, from the exact element
+                            # the tree named: the index means nothing later.
                             info = (
-                                await trace.inspect(locator, (target.role, target.name))
+                                await trace.inspect(element, (target.role, target.name))
                                 if trace
                                 else None
                             )
                             await with_retry(
-                                lambda: locator.click(timeout=5000),
+                                lambda: element.click(timeout=5000),
                                 retries=config.browser.action_retries,
                                 delay_ms=config.browser.retry_delay_ms,
                             )
@@ -464,19 +474,21 @@ Respond with ONLY the JSON object."""
                 value = instruction.get("value", "")
                 if idx is not None and a11y_nodes:
                     try:
-                        from site2cli.browser.a11y import get_node_by_index
+                        from site2cli.browser.a11y import get_node_by_index, locator_for_node
                         from site2cli.browser.retry import with_retry
 
                         target = get_node_by_index(a11y_nodes, int(idx))
                         if target:
-                            locator = page.get_by_role(target.role, name=target.name).first
+                            element = await locator_for_node(page, target)
+                            # Resolved to a selector now, from the exact element
+                            # the tree named: the index means nothing later.
                             info = (
-                                await trace.inspect(locator, (target.role, target.name))
+                                await trace.inspect(element, (target.role, target.name))
                                 if trace
                                 else None
                             )
                             await with_retry(
-                                lambda: locator.fill(value),
+                                lambda: element.fill(value),
                                 retries=config.browser.action_retries,
                                 delay_ms=config.browser.retry_delay_ms,
                             )
@@ -503,8 +515,8 @@ Respond with ONLY the JSON object."""
                 try:
                     from site2cli.browser.wait import wait_for_condition
 
-                    await wait_for_condition(page, condition, timeout)
-                    if trace:
+                    met = await wait_for_condition(page, condition, timeout)
+                    if trace and met:
                         trace.add("wait", value=condition)
                 except ValueError:
                     await page.wait_for_timeout(2000)
@@ -516,6 +528,8 @@ Respond with ONLY the JSON object."""
             "outcome": outcome,
             "llm_usage": usage,  # the router stores this in the metrics table
         }
+        if a11y_error:
+            result["a11y_unavailable"] = a11y_error
         if outcome != "success":
             result["error"] = result_data.get("error") or "Browser agent did not reach the goal"
         return result

@@ -17,6 +17,7 @@ from site2cli.models import (
     CaptureStats,
     DroppedRequest,
     PageVisit,
+    WebMCPTool,
     WebSocketInfo,
 )
 from site2cli.streams import (
@@ -33,6 +34,51 @@ DROPPED_EXAMPLES_PER_REASON = 3
 # ponytail: fixed cap on waiting for one response body; make it configurable if
 # sites with slower streaming responses need their shape recorded.
 BODY_WAIT_SECONDS = 10
+# ponytail: the wait for a quiet network polls counters at this interval instead
+# of waking on CDP events, so it can overshoot by up to this much. Use an
+# asyncio.Event set by the handlers if that ever matters.
+QUIET_POLL_MS = 150
+
+# Chromium does not expose WebMCP unless asked to (issue #22). These Blink feature
+# names turned it on in every build tried (145, 147, 148, 156); the documented way
+# is chrome://flags/#enable-webmcp-testing, which has no stable switch name.
+WEBMCP_CHROMIUM_ARGS = ("--enable-blink-features=WebMCP,WebMCPTesting",)
+# ponytail: a page's tool list is page-controlled input; keep a bounded number.
+MAX_WEBMCP_TOOLS = 100
+# ponytail: fixed cap on one page's tool listing, which the page itself may
+# implement; make it configurable if real sites list slower than this.
+WEBMCP_LIST_SECONDS = 5
+# Reads what the page declared and defines nothing: on a browser without WebMCP
+# the page must keep seeing a browser without WebMCP. `document.modelContext`
+# `.getTools()` is the current draft API (same-origin documents only);
+# ponytail: `navigator.modelContextTesting.listTools()` is the removed testing API
+# of Chromium <= 148, which is what Playwright 1.58 bundles. Drop it once the
+# minimum Playwright ships a Chromium with getTools().
+_WEBMCP_TOOLS_JS = """async () => {
+  const forms = [...document.querySelectorAll('form[toolname][tooldescription]')].map(f => ({
+    name: f.getAttribute('toolname'), description: f.getAttribute('tooldescription'),
+    inputSchema: null, annotations: null, source: 'form-attribute'}));
+  const current = document.modelContext, legacy = navigator.modelContextTesting;
+  let api = null, listed = [];
+  if (current && typeof current.getTools === 'function') {
+    api = 'document.modelContext';
+    listed = await current.getTools();
+  } else if (legacy && typeof legacy.listTools === 'function') {
+    api = 'navigator.modelContextTesting';
+    listed = await legacy.listTools();
+  }
+  const asObject = v => {
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return null; } }
+    return v && typeof v === 'object' ? v : null;
+  };
+  // A Tool is an interface object: read each attribute, it does not serialise.
+  const tools = [...listed].map(t => ({
+    name: String(t.name), description: String(t.description || ''),
+    inputSchema: asObject(t.inputSchema), annotations: asObject(t.annotations), source: api}));
+  const names = new Set(tools.map(t => t.name));
+  const unlisted = forms.filter(f => f.name && !names.has(f.name));
+  return {url: location.href, api, tools: tools.concat(unlisted)};
+}"""
 
 
 class TrafficCapture:
@@ -171,17 +217,25 @@ class TrafficCapture:
         profile: str | None = None,
         inject_cookies_for: str | None = None,
         more_urls: Sequence[str] = (),
+        fixed_wait: float | None = None,
+        webmcp: bool = False,
     ) -> list[CapturedExchange]:
         """Launch browser, navigate to URL, capture traffic.
 
         Args:
             url: The URL to navigate to.
             interaction_callback: Optional async function(page) to interact with the page.
-            duration_seconds: How long to wait for traffic if no callback.
+            duration_seconds: Longest wait for traffic if no callback; the wait ends
+                earlier once the network has gone quiet (``config.capture_wait``).
+            fixed_wait: Wait exactly this many seconds per page instead.
             profile: Browser profile name to use.
             inject_cookies_for: Domain to inject stored cookies for.
             more_urls: Further pages to load, one after another, in the same
                 browser context (same cookies, login and extra headers).
+            webmcp: Launch Chromium with its experimental WebMCP support on, so
+                pages that feature-detect it register their tools. This changes
+                what the page sees; without it tools are only read if the
+                browser exposes them anyway.
 
         Returns:
             List of captured request/response exchanges.
@@ -194,6 +248,7 @@ class TrafficCapture:
         async with create_browser_context(
             profile=profile or config.browser.profile,
             inject_cookies_for=cookie_domain,
+            chromium_args=WEBMCP_CHROMIUM_ARGS if webmcp else (),
         ) as (browser, context, page):
 
             # Set up CDP network interception
@@ -213,9 +268,17 @@ class TrafficCapture:
                 for site, names in AuthManager().header_index().items()
             }
 
+            # Every request the page makes, kept or not, for the quiet wait
+            # (issue #100): request id -> when it started. WebSockets never
+            # appear here; event streams are removed once recognised.
+            in_flight: dict[str, float] = {}
+            last_start = [time.monotonic()]
+
             def on_request_will_be_sent(params: dict) -> None:
                 req = params.get("request", {})
                 url = req.get("url", "")
+                if not url.startswith("data:"):
+                    in_flight[params.get("requestId", "")] = last_start[0] = time.monotonic()
                 if not self._note_request(url):
                     return
                 request_id = params.get("requestId", "")
@@ -243,12 +306,15 @@ class TrafficCapture:
                 }
 
             def on_loading_done(params: dict) -> None:
+                in_flight.pop(params.get("requestId", ""), None)
                 info = request_data.get(params.get("requestId", ""))
                 if info:
                     info["loaded"].set()
 
             async def on_response_received(params: dict) -> None:
                 request_id = params.get("requestId", "")
+                if is_event_stream(params.get("response", {}).get("mimeType", "")):
+                    in_flight.pop(request_id, None)  # never ends: not "still loading"
                 if request_id not in request_data:
                     return
                 response = params.get("response", {})
@@ -408,10 +474,37 @@ class TrafficCapture:
                 if interaction_callback:
                     await interaction_callback(page)
                 else:
-                    # Wait for dynamic content and API calls
-                    await page.wait_for_timeout(
-                        min(duration_seconds * 1000, config.browser.timeout_ms)
-                    )
+                    # Wait for dynamic content and API calls: until the network
+                    # has gone quiet, within a minimum and a maximum (issue #100).
+                    wait = config.capture_wait
+                    longest = min(duration_seconds, config.browser.timeout_ms / 1000)
+                    shortest = min(wait.min_seconds, longest)
+                    if fixed_wait is not None:
+                        shortest = longest = fixed_wait
+                    started = time.monotonic()
+                    while True:
+                        now = time.monotonic()
+                        if (
+                            now - started >= shortest
+                            and now - last_start[0] >= wait.quiet_seconds
+                            and all(
+                                now - began >= wait.long_request_seconds
+                                for began in in_flight.values()
+                            )
+                        ):
+                            visit.wait_stopped = "quiet"
+                            break
+                        if now - started >= longest:
+                            visit.wait_stopped = "max"
+                            break
+                        await page.wait_for_timeout(
+                            min(QUIET_POLL_MS, max(1.0, (longest - (now - started)) * 1000))
+                        )
+                    if fixed_wait is not None:
+                        visit.wait_stopped = "fixed"
+                    visit.waited_seconds = round(time.monotonic() - started, 2)
+
+                await self._note_webmcp_tools(page)
 
                 # ponytail: a response that arrives after the next navigation starts
                 # is counted for the next page. Tag requests by CDP frame/loader id
@@ -430,6 +523,43 @@ class TrafficCapture:
                 await self._auto_probe_links(page)
 
         return self.exchanges
+
+    async def _note_webmcp_tools(self, page) -> None:
+        """Record the WebMCP tools the loaded page declares (issue #22).
+
+        Read-only: nothing is injected before the page loads and no tool is
+        called. Tools are recorded, never registered as actions.
+        """
+        try:
+            # The listing function may be the page's own: one that never settles
+            # or throws must not hold up or abort the capture.
+            found = await asyncio.wait_for(
+                page.evaluate(_WEBMCP_TOOLS_JS), timeout=WEBMCP_LIST_SECONDS
+            )
+        except Exception:
+            # Timed out, threw, or the page went away: its tools are unknown,
+            # which is not the same as "declares none".
+            self.stats.webmcp_unread += 1
+            return
+        self.stats.webmcp_api = self.stats.webmcp_api or found.get("api")
+        # The document that answered, which need not be the URL navigated to.
+        where = found["url"].split("?", 1)[0].split("#", 1)[0]
+        # A page loaded again replaces its own earlier snapshot.
+        self.stats.webmcp_tools = [t for t in self.stats.webmcp_tools if t.page != where]
+        if where not in self.stats.webmcp_pages:
+            self.stats.webmcp_pages.append(where)
+        room = MAX_WEBMCP_TOOLS - len(self.stats.webmcp_tools)
+        for tool in found.get("tools", [])[: max(room, 0)]:
+            self.stats.webmcp_tools.append(
+                WebMCPTool(
+                    name=tool["name"],
+                    description=tool["description"],
+                    input_schema=tool["inputSchema"],
+                    annotations=tool["annotations"],
+                    page=where,
+                    source=tool["source"],
+                )
+            )
 
     async def _auto_probe_links(self, page) -> None:
         """Discover API-like links on the page and fetch them to capture traffic.

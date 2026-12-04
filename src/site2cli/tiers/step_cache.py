@@ -20,6 +20,7 @@ record of the requests the step caused would be the upgrade.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -175,6 +176,8 @@ class StepTrace:
     problems: list[str] = field(default_factory=list)  # each one forbids caching
     expect_path: str | None = None
     extract: dict[str, str] = field(default_factory=dict)
+    # Steps that submit a non-GET form: a write whatever the action's endpoint says.
+    certain_writes: list[WorkflowStep] = field(default_factory=list)
 
     async def inspect(self, target: Any, role: tuple[str, str] | None = None) -> dict | None:
         """Describe a locator's element before it is acted on; None if it cannot be."""
@@ -227,6 +230,10 @@ class StepTrace:
                     )
                     return
                 selector = info["candidates"][0]["selector"]
+            if "data-site2cli-node" in (selector or ""):
+                # The tag locator_for_node puts on an element lasts one page load.
+                self.problems.append("a step's selector only exists for one page load")
+                return
             if action == "click":
                 may_write = _click_may_write(info)
             elif info["type"] == "password" or _SECRET_NAME.search(info["names"]):
@@ -240,30 +247,41 @@ class StepTrace:
         ):
             self.problems.append("a navigation URL carries a credential-like query parameter")
             return
-        self.steps.append(
-            WorkflowStep(
-                action=action,
-                selector=selector,
-                value=text,
-                description=description,
-                may_write=may_write,
-            )
+        step = WorkflowStep(
+            action=action,
+            selector=selector,
+            value=text,
+            description=description,
+            may_write=may_write,
         )
+        self.steps.append(step)
+        if action == "click" and info and info["submit"] and may_write:
+            self.certain_writes.append(step)
 
-    async def add_press(self, page: Page, key: str, description: str = "") -> None:
-        """Record a key press, classified by the element that has focus."""
+    async def describe_press(self, page: Page, key: str) -> tuple[str, bool, bool]:
+        """Classify a key press by the element that has focus, before it is sent.
+
+        Returns ``(key, may_write, certain_write)`` for ``add_press``.
+        """
         may_write = key not in _SAFE_KEYS
+        certain = False
         if may_write:
             try:
                 info = await page.evaluate(
                     "() => {" + _DESCRIBE_JS + "return describe(document.activeElement); }"
                 )
                 may_write = not (info["in_form"] and info["form_method"] == "get")
+                certain = info["in_form"] and may_write
             except Exception:
                 pass  # unknown focus: stays a possible write
-        self.steps.append(
-            WorkflowStep(action="press", value=key, description=description, may_write=may_write)
-        )
+        return key, may_write, certain
+
+    def add_press(self, key: str, may_write: bool, certain: bool) -> None:
+        """Record a key press that was sent."""
+        step = WorkflowStep(action="press", value=key, may_write=may_write)
+        self.steps.append(step)
+        if certain:
+            self.certain_writes.append(step)
 
     def unsupported(self, action: str) -> None:
         self.problems.append(f"a '{action}' step cannot be replayed")
@@ -283,7 +301,9 @@ class StepTrace:
             # ponytail: only a flat object of text values that appear verbatim
             # on the page can be re-read without the LLM; lists, numbers and
             # nested data make the run uncacheable instead of approximated.
-            if not isinstance(result, dict):
+            # An empty result leaves only the URL path as evidence: an error
+            # page on the same path would replay as a success.
+            if not isinstance(result, dict) or not result:
                 self.problems.append("the result is not an object of named values")
                 return
             for key, value in result.items():
@@ -326,8 +346,10 @@ class StepTrace:
         workflow.expect_path = self.expect_path
         workflow.extract = self.extract
         if request.known_read:
+            # A replay-safe endpoint settles the steps that only might write
+            # (a script-driven button). A submitted non-GET form stays a write.
             for step in workflow.steps:
-                step.may_write = False
+                step.may_write = any(step is certain for certain in self.certain_writes)
         workflow.may_write = any(step.may_write for step in workflow.steps)
         if workflow.may_write and not request.allow_writes:
             return None, (
@@ -369,10 +391,14 @@ def remember(trace: StepTrace, request: CacheRequest, registry: SiteRegistry) ->
         tier = Tier.WORKFLOW if action.tier is Tier.BROWSER else action.tier
         registry.set_action_workflow(domain, action.name, workflow.id, tier)
     except Exception as exc:
+        with contextlib.suppress(Exception):
+            forget(registry, workflow.id)  # no unreferenced file or row is left behind
         return {"status": "not_saved", "reason": f"could not be stored: {type(exc).__name__}"}
     note: dict = {"status": "saved", "workflow_id": workflow.id, "may_write": workflow.may_write}
     if old:
-        forget(registry, old)
+        # Bookkeeping after a run that succeeded: it must not change the result.
+        with contextlib.suppress(Exception):
+            forget(registry, old)
     if old or request.refresh_reason:
         note["status"] = "refreshed"
         note["reason"] = request.refresh_reason or "the action ran through the LLM again"

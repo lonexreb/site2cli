@@ -44,10 +44,40 @@ MOCK_SNAPSHOT = {
 }
 
 
-def _make_page(snapshot=None):
+def _ax_nodes(node: dict, out: list[dict] | None = None) -> list[dict]:
+    """Flatten a nested snapshot into the node list Chromium's getFullAXTree returns."""
+    out = [] if out is None else out
+    node_id = str(len(out) + 1)
+    ax: dict = {
+        "nodeId": node_id,
+        "ignored": False,
+        "role": {"type": "role", "value": node["role"]},
+        "name": {"type": "computedString", "value": node.get("name", "")},
+        "backendDOMNodeId": int(node_id),
+        "properties": [],
+        "childIds": [],
+    }
+    if "value" in node:
+        ax["value"] = {"type": "string", "value": node["value"]}
+    if "checked" in node:
+        checked = "true" if node["checked"] else "false"
+        ax["properties"].append({"name": "checked", "value": {"value": checked}})
+    out.append(ax)
+    for child in node.get("children", []):
+        ax["childIds"].append(str(len(out) + 1))
+        _ax_nodes(child, out)
+    return out
+
+
+def _make_page(snapshot=None, nodes=None):
+    """A page whose CDP session answers Accessibility.getFullAXTree."""
     page = AsyncMock()
-    page.accessibility = MagicMock()
-    page.accessibility.snapshot = AsyncMock(return_value=snapshot or MOCK_SNAPSHOT)
+    session = AsyncMock()
+    if nodes is None:
+        nodes = _ax_nodes(snapshot or MOCK_SNAPSHOT)
+    session.send = AsyncMock(return_value={"nodes": nodes})
+    page.context = MagicMock()
+    page.context.new_cdp_session = AsyncMock(return_value=session)
     return page
 
 
@@ -74,6 +104,7 @@ async def test_a11y_node_fields():
 
     textbox = [n for n in nodes if n.role == "textbox"][0]
     assert textbox.value == "test@example.com"
+    assert textbox.backend_node_id is not None and textbox.index == 1
 
 
 @pytest.mark.asyncio
@@ -119,8 +150,7 @@ async def test_hash_changes_on_content_change():
 @pytest.mark.asyncio
 async def test_empty_snapshot():
     """Empty snapshot returns empty list."""
-    page = _make_page(snapshot=None)
-    page.accessibility.snapshot = AsyncMock(return_value=None)
+    page = _make_page(nodes=[])
     nodes = await extract_a11y_tree(page)
     assert nodes == []
 
@@ -129,6 +159,6 @@ async def test_empty_snapshot():
 async def test_graceful_fallback_on_error():
     """get_a11y_hash returns empty string on error."""
     page = _make_page()
-    page.accessibility.snapshot = AsyncMock(side_effect=Exception("fail"))
+    page.context.new_cdp_session = AsyncMock(side_effect=Exception("fail"))
     result = await get_a11y_hash(page)
     assert result == ""

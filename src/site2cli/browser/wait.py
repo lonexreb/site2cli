@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import time
 from typing import TYPE_CHECKING, Callable
+
+from site2cli.browser import a11y
 
 if TYPE_CHECKING:
     from playwright.async_api import Page
@@ -95,13 +95,7 @@ async def _wait_for_stable(page: Page, timeout_ms: int, interval_ms: int = 500) 
     deadline = time.monotonic() + timeout_ms / 1000.0
 
     while time.monotonic() < deadline:
-        try:
-            snapshot = await page.accessibility.snapshot()
-            current_hash = hashlib.sha256(
-                json.dumps(snapshot, sort_keys=True, default=str).encode()
-            ).hexdigest()
-        except Exception:
-            current_hash = ""
+        current_hash = await a11y.get_a11y_hash(page)  # "" (and one warning) if unreadable
 
         if current_hash == prev_hash and current_hash:
             stable_count += 1

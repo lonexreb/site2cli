@@ -204,8 +204,14 @@ async def _try_text_matching(page: Page) -> CookieBannerResult:
 
 async def _try_a11y_matching(page: Page) -> CookieBannerResult:
     """Try matching via accessibility tree button names."""
+    from site2cli.browser import a11y
+
     try:
-        snapshot = await page.accessibility.snapshot()
+        snapshot = await a11y.a11y_snapshot(page)
+    except a11y.A11yUnavailableError as exc:
+        a11y.warn_a11y_unavailable("cookie banner dismissal", exc)
+        return CookieBannerResult()
+    try:
         if not snapshot:
             return CookieBannerResult()
 

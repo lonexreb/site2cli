@@ -4,11 +4,84 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page
+    from playwright.async_api import Locator, Page
+
+_log = logging.getLogger("site2cli")
+_warned: set[str] = set()
+_NODE_ATTR = "data-site2cli-node"
+# Structural wrappers the tree is read through: their children move up a level.
+_TRANSPARENT_ROLES = frozenset({"none", "generic", "InlineTextBox", "LabelText", "MenuListPopup"})
+
+
+class A11yUnavailableError(RuntimeError):
+    """The accessibility tree could not be read from this page."""
+
+
+def warn_a11y_unavailable(caller: str, exc: Exception) -> None:
+    """Log that `caller` is running without the accessibility tree, once per process."""
+    if caller not in _warned:
+        _warned.add(caller)
+        _log.warning("Accessibility tree unavailable for %s: %s", caller, exc)
+
+
+async def a11y_snapshot(page: Page) -> dict | None:
+    """Read the page's accessibility tree as nested role/name/value/checked/children dicts.
+
+    `page.accessibility` was removed from Playwright, so this asks Chromium directly
+    (CDP `Accessibility.getFullAXTree`). Each node keeps its `backend_node_id` so an
+    indexed element can be resolved to the exact DOM node later.
+
+    Raises:
+        A11yUnavailableError: the tree could not be read (e.g. not a Chromium page).
+    """
+    # ponytail: main frame of a Chromium page only; other engines would need
+    # locator.aria_snapshot(), which has no element handle for [@N] actions.
+    try:
+        session = await page.context.new_cdp_session(page)
+        try:
+            ax_nodes = (await session.send("Accessibility.getFullAXTree"))["nodes"]
+        finally:
+            await session.detach()
+        by_id = {n["nodeId"]: n for n in ax_nodes}
+        roots = _convert_ax_node(ax_nodes[0], by_id, "") if ax_nodes else []
+    except Exception as exc:
+        raise A11yUnavailableError(f"{type(exc).__name__}: {exc}"[:300]) from exc
+    return roots[0] if roots else None
+
+
+def _convert_ax_node(ax: dict, by_id: dict[str, dict], parent_label: str) -> list[dict]:
+    """Convert one CDP AX node; an ignored or structural node yields its children instead."""
+    role = (ax.get("role") or {}).get("value", "")
+    name = str((ax.get("name") or {}).get("value", "") or "").strip()
+    role = {"RootWebArea": "WebArea", "StaticText": "text"}.get(role, role)
+    value = (ax.get("value") or {}).get("value")
+    transparent = ax.get("ignored") or role in _TRANSPARENT_ROLES
+    if role == "text" and (not name or name in parent_label):
+        return []  # whitespace, or text its parent's name or value already carries
+    label = parent_label if transparent else f"{name}\n{value or ''}"
+    children: list[dict] = []
+    for child_id in ax.get("childIds", []):
+        if child_id in by_id:
+            children.extend(_convert_ax_node(by_id[child_id], by_id, label))
+    if transparent:
+        return children
+    node: dict = {"role": role, "name": name, "children": children}
+    if ax.get("backendDOMNodeId") is not None:
+        node["backend_node_id"] = ax["backendDOMNodeId"]
+    if value not in (None, ""):
+        node["value"] = str(value)
+    for prop in ax.get("properties") or []:
+        prop_value = (prop.get("value") or {}).get("value")
+        if prop["name"] == "checked":
+            node["checked"] = prop_value in (True, "true")
+        elif prop["name"] == "disabled" and prop_value in (True, "true"):
+            node["disabled"] = True
+    return [node]
 
 
 _INTERACTIVE_ROLES = frozenset({
@@ -30,10 +103,11 @@ class A11yNode:
     disabled: bool = False
     value: str = ""
     index: int | None = None  # Sequential index for interactive elements
+    backend_node_id: int | None = None  # Chromium DOM node behind this entry
 
 
 async def extract_a11y_tree(page: Page, max_depth: int = 5) -> list[A11yNode]:
-    """Extract accessibility tree using Playwright's accessibility API.
+    """Extract the accessibility tree (see `a11y_snapshot`).
 
     Args:
         page: Playwright page instance.
@@ -41,8 +115,11 @@ async def extract_a11y_tree(page: Page, max_depth: int = 5) -> list[A11yNode]:
 
     Returns:
         Flattened list of A11yNode objects with indexed interactive elements.
+
+    Raises:
+        A11yUnavailableError: the tree could not be read.
     """
-    snapshot = await page.accessibility.snapshot()
+    snapshot = await a11y_snapshot(page)
     if not snapshot:
         return []
 
@@ -83,6 +160,7 @@ def _walk_tree(
                 disabled=node.get("disabled", False),
                 value=node.get("value", ""),
                 index=index,
+                backend_node_id=node.get("backend_node_id"),
             )
         )
 
@@ -145,8 +223,33 @@ def build_locator_from_node(node: A11yNode) -> str:
 async def get_a11y_hash(page: Page) -> str:
     """Get SHA256 hash of accessibility snapshot for change detection."""
     try:
-        snapshot = await page.accessibility.snapshot()
-        content = json.dumps(snapshot, sort_keys=True, default=str)
-        return hashlib.sha256(content.encode()).hexdigest()
-    except Exception:
+        snapshot = await a11y_snapshot(page)
+    except A11yUnavailableError as exc:
+        warn_a11y_unavailable("change detection", exc)
         return ""
+    content = json.dumps(snapshot, sort_keys=True, default=str)
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
+async def locator_for_node(page: Page, node: A11yNode) -> Locator:
+    """Locator for exactly the element an indexed node was read from.
+
+    Role and name are not unique (two "Save" buttons), so the DOM node the tree
+    reported is tagged with an attribute and located by it.
+    """
+    if node.backend_node_id is None:
+        return page.get_by_role(node.role, name=node.name).first
+    session = await page.context.new_cdp_session(page)
+    try:
+        resolved = await session.send("DOM.resolveNode", {"backendNodeId": node.backend_node_id})
+        await session.send(
+            "Runtime.callFunctionOn",
+            {
+                "objectId": resolved["object"]["objectId"],
+                "functionDeclaration": f"function(v) {{ this.setAttribute('{_NODE_ATTR}', v); }}",
+                "arguments": [{"value": str(node.backend_node_id)}],
+            },
+        )
+    finally:
+        await session.detach()
+    return page.locator(f'[{_NODE_ATTR}="{node.backend_node_id}"]')
