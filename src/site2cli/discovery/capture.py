@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Sequence
 from urllib.parse import urlparse
@@ -21,6 +22,9 @@ from site2cli.models import (
 # ponytail: keeps a few examples per drop reason, not every dropped request.
 # Raise this (or add a --verbose listing) if three per reason is not enough.
 DROPPED_EXAMPLES_PER_REASON = 3
+# ponytail: fixed cap on waiting for one response body; make it configurable if
+# sites with slower streaming responses need their shape recorded.
+BODY_WAIT_SECONDS = 10
 
 
 class TrafficCapture:
@@ -192,7 +196,13 @@ class TrafficCapture:
                         timestamp=params.get("timestamp", time.time()),
                     ),
                     "start_time": time.time(),
+                    "loaded": asyncio.Event(),  # set when the body has arrived
                 }
+
+            def on_loading_done(params: dict) -> None:
+                info = request_data.get(params.get("requestId", ""))
+                if info:
+                    info["loaded"].set()
 
             async def on_response_received(params: dict) -> None:
                 request_id = params.get("requestId", "")
@@ -212,7 +222,11 @@ class TrafficCapture:
                 if not self._note_response(req_info["request"].url, resp_ct):
                     return
 
-                # Try to get response body
+                # responseReceived fires when the headers arrive. A large body
+                # is not there yet, so wait for the load to finish before asking
+                # for it (issue #91); a body that never finishes is given up on.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(req_info["loaded"].wait(), timeout=BODY_WAIT_SECONDS)
                 body = None
                 try:
                     result = await client.send(
@@ -221,6 +235,8 @@ class TrafficCapture:
                     body = result.get("body")
                 except Exception:
                     pass
+                if not body:
+                    self.stats.no_body += 1
 
                 resp_headers = [
                     CapturedHeader(name=k, value=v)
@@ -242,10 +258,13 @@ class TrafficCapture:
                 )
 
             client.on("Network.requestWillBeSent", on_request_will_be_sent)
+            reading: list[asyncio.Future[None]] = []
             client.on(
                 "Network.responseReceived",
-                lambda p: asyncio.ensure_future(on_response_received(p)),
+                lambda p: reading.append(asyncio.ensure_future(on_response_received(p))),
             )
+            client.on("Network.loadingFinished", on_loading_done)
+            client.on("Network.loadingFailed", on_loading_done)
 
             # Plain GET navigations only: nothing is clicked or submitted here.
             for page_url in [url, *more_urls]:
@@ -308,6 +327,10 @@ class TrafficCapture:
                 visit.seen = self.stats.seen - seen_before
                 visit.kept = self.stats.kept - kept_before
                 self.stats.pages.append(visit)
+
+            # Responses still being read when the wait ended would be lost.
+            if reading:
+                await asyncio.wait(reading, timeout=BODY_WAIT_SECONDS)
 
             # Auto-probe: if no API exchanges captured, discover and fetch
             # API-like links from the page (handles static doc homepages)

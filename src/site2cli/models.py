@@ -97,6 +97,7 @@ class CaptureStats(BaseModel):
     other_domain: int = 0
     non_api: int = 0
     kept: int = 0
+    no_body: int = 0  # kept responses whose body could not be read
     dropped: list[DroppedRequest] = Field(default_factory=list)
     final_url: str = ""
     auth_page: str | None = None  # detector kind ("login", "sso", ...) or None

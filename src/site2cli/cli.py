@@ -550,6 +550,12 @@ def discover(
             soft_wrap=True,
         )
 
+    if stats and stats.no_body:
+        console.print(
+            f"[yellow]{stats.no_body} kept response(s) had no readable body;[/yellow]"
+            " their endpoints may lack a recorded response shape."
+        )
+
     if stats and len(stats.pages) > 1:
         for visit in stats.pages:
             note = "" if visit.kept else " [yellow](kept nothing)[/yellow]"

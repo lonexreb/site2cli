@@ -221,16 +221,20 @@ class TrafficAnalyzer:
             # Extract response schema
             response_schema = None
             example_response = None
-            if ex.response.body:
+            # The first exchange whose body parses: one body-less capture must
+            # not leave the endpoint without a shape (issue #91).
+            for with_body in exchanges:
+                if not with_body.response.body:
+                    continue
                 try:
-                    resp_data = json.loads(ex.response.body)
-                    response_schema = _infer_json_schema(resp_data)
-                    # Truncate example if too large
-                    resp_str = json.dumps(resp_data)
-                    if len(resp_str) < 5000:
-                        example_response = resp_data
+                    resp_data = json.loads(with_body.response.body)
                 except (json.JSONDecodeError, TypeError):
-                    pass
+                    continue
+                response_schema = _infer_json_schema(resp_data)
+                # Truncate example if too large
+                if len(json.dumps(resp_data)) < 5000:
+                    example_response = resp_data
+                break
 
             # Detect auth
             auth_required = any(
