@@ -676,6 +676,12 @@ def discover(
             f" {p.name}={p.example}" for p in added.endpoint.parameters if p.location == "path"
         )
         console.print(f"  run: site2cli run {domain} {added.name}{escape(path_args)}")
+        if data.get("same_page_as"):
+            console.print(
+                f"  Same page as {escape(', '.join(data['same_page_as']))}: one action per"
+                f" kind, so this one is named with a _{kind} suffix.",
+                soft_wrap=True,
+            )
         if data.get("candidates"):
             console.print(f"  Not chosen (re-run with --{kind} <index, id or class>):")
         for other in data.get("candidates") or []:

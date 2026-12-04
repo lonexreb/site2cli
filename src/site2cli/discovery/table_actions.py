@@ -135,23 +135,29 @@ async def discover_table_action(
             endpoint.path_pattern,
         )
 
-    existing = next((a for a in site.actions if same_page(a)), None)
-    was = html_kind(existing.endpoint) if existing is not None else None
-    if existing is not None and was != kind:
-        # Same key as _merge_endpoints uses; a second action here would be
-        # folded into the first on the next discover. A page's table, page and
-        # form actions share that key too: one path holds one kind.
-        # ponytail: upgrade by keying HTML actions by (method, path, kind).
-        is_now = f"{was} action" if was else "action"
+    # One action per kind on a path (#115); endpoint_key tells the kinds apart.
+    here = [a for a in site.actions if same_page(a)]
+    plain = next((a for a in here if html_kind(a.endpoint) is None), None)
+    if plain is not None:
+        # ponytail: a path already captured as an API endpoint is still refused;
+        # upgrade by giving the HTML action its kind suffix here too.
         raise TableDiscoveryError(
-            f"GET {endpoint.path_pattern} is already registered as {is_now} '{existing.name}'"
+            f"GET {endpoint.path_pattern} is already registered as action '{plain.name}'"
         )
+    existing = next((a for a in here if html_kind(a.endpoint) == kind), None)
     if existing is not None:
         # Merge, not replace: counters, transport evidence and known parameters stay.
         names = {p.name for p in endpoint.parameters}
         endpoint.parameters += [p for p in existing.endpoint.parameters if p.name not in names]
+        # The description names the action on a full discover: keep it, suffix and all.
+        endpoint.description = existing.endpoint.description
         action = existing.model_copy(update={"endpoint": endpoint})
     else:
+        if here:
+            # The first kind on this path keeps the plain name; a later one says
+            # what it is. In the description, so a full discover (which rebuilds
+            # every ID from it) gives the same name whatever the order.
+            endpoint.description = f"GET {named_after} {kind}"
         # The ID a full discover would give it, after the endpoints already known.
         known = [a.endpoint for a in site.actions if a.endpoint]
         name = make_unique_operation_ids([*known, endpoint])[-1]
@@ -171,4 +177,6 @@ async def discover_table_action(
         )
     others = [a for a in site.actions if a is not existing]
     registry.add_site(site.model_copy(update={"actions": [*others, action]}))
+    if existing is None and here:
+        data = {**data, "same_page_as": [f"{a.name} ({html_kind(a.endpoint)})" for a in here]}
     return action, data

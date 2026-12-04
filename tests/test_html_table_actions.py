@@ -415,3 +415,25 @@ def test_table_action_survives_rediscovery_and_skips_generated_client(
     assert site is not None
     again = {a.name: a for a in site.actions}
     assert set(again) == {ACTION, "get_api_orders"} and again[ACTION].success_count == 2
+
+
+def test_table_and_page_actions_coexist_on_one_path(base_url: str) -> None:
+    """#115: the table keeps its name, the page read of the same path is suffixed."""
+    assert _discover(base_url, *LOGIN_HEADER).exit_code == 0
+    page = CliRunner().invoke(app, ["discover", base_url + PAGE, "--page", *LOGIN_HEADER])
+    assert page.exit_code == 0, page.output
+    assert f"{ACTION}_page" in page.output and "_page suffix" in page.output
+
+    code, out = _run(base_url, *LOGIN_HEADER)
+    assert code == 0 and len(out["data"]["items"]) == 3
+    read = CliRunner().invoke(
+        app, ["run", site_key(base_url), f"{ACTION}_page", "--json", *LOGIN_HEADER]
+    )
+    assert read.exit_code == 0, read.output
+    data = json.loads(read.output)["data"]
+    assert "text" in data and "items" not in data
+
+    assert _discover(base_url, *LOGIN_HEADER).exit_code == 0  # updates the table action
+    site = _get_registry().get_site(site_key(base_url))
+    assert site is not None
+    assert sorted(a.name for a in site.actions) == [ACTION, f"{ACTION}_page"]

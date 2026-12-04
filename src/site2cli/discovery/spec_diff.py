@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from site2cli.models import EndpointInfo, is_html_action
+from site2cli.models import EndpointInfo, html_kind, is_html_action
 
 ADDED = "added"
 PARAM_ADDED = "param_added"
@@ -31,11 +31,15 @@ def endpoint_key(ep: EndpointInfo) -> tuple[str, str]:
     """What makes two discovered endpoints the same one: method and path.
 
     GraphQL operations share both (issue #8), so the operation is part of the
-    path here, after a ``#`` that a request path cannot contain.
+    path here, after a ``#`` that a request path cannot contain. So is the kind
+    of an HTML action (#115): a page's table, page and form actions are three
+    endpoints, and none of them is a JSON endpoint a capture may see there.
     """
     path = ep.path_pattern
     if ep.graphql is not None:
         path += f"#{ep.graphql.get('key')}"
+    elif html_kind(ep) is not None:
+        path += f"#html_{html_kind(ep)}"
     return (ep.method.upper(), path)
 
 
