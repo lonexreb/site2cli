@@ -120,7 +120,10 @@ class DirectAPIExecutor:
     async def execute_all_pages(
         self, site: SiteEntry, endpoint: EndpointInfo, params: dict
     ) -> dict:
-        """Execute a paginated GET page by page; see ``fetch_all_pages``."""
+        """Execute a paginated GET page by page; see ``fetch_all_pages``.
+
+        A cursor is read from the body, so cursor style runs on either path.
+        """
         if endpoint.stream is not None:
             return _invalid_arguments(
                 "--all-pages does not apply to an event stream; bound it with"
