@@ -455,3 +455,22 @@ def test_a_batched_request_records_each_operation(
     actions = _actions(server)
     assert set(actions) == {"graphql_getuser", "graphql_listorders"}
     assert actions["graphql_listorders"].endpoint.example_response == DATA["ListOrders"]  # type: ignore[union-attr]
+
+
+def test_generated_tests_for_a_graphql_site_do_not_expect_client_methods(
+    server: ThreadingHTTPServer, tmp_path: Path
+) -> None:
+    """The test generator (#19) meets GraphQL (#8): operations have no client method."""
+    import subprocess
+    import sys
+
+    _discover(server, tmp_path, [USER, NOTE])
+    host = site_key(_base(server))
+    out = tmp_path / "test_generated.py"
+    made = CliRunner().invoke(app, ["generate", "tests", host, "--output", str(out)])
+    assert made.exit_code == 0, made.output
+    assert "graphql_" not in out.read_text()
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", str(out)], capture_output=True, text=True
+    )
+    assert run.returncode == 0, run.stdout

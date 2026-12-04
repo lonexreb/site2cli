@@ -166,7 +166,13 @@ def _test_for(name: str, endpoint: EndpointInfo, needs_auth: bool) -> str:
 
 def generate_test_code(site: SiteEntry, client_path: Path, output_path: Path) -> str:
     """Generate pytest source for ``site``'s client. Same input gives the same text."""
-    actions = sorted((a for a in site.actions if a.endpoint), key=lambda a: a.name)
+    # ponytail: GraphQL operations are left out. The generated client has no
+    # method for them (they are not REST paths); test them through `site2cli run`
+    # until the client gains GraphQL methods.
+    actions = sorted(
+        (a for a in site.actions if a.endpoint and a.endpoint.graphql is None),
+        key=lambda a: a.name,
+    )
     if output_path.parent.resolve() == client_path.parent.resolve():
         client_expr = f"Path(__file__).parent / {client_path.name!r}"
     else:
