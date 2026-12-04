@@ -168,9 +168,14 @@ def generate_test_code(site: SiteEntry, client_path: Path, output_path: Path) ->
     """Generate pytest source for ``site``'s client. Same input gives the same text."""
     # ponytail: GraphQL operations are left out. The generated client has no
     # method for them (they are not REST paths); test them through `site2cli run`
-    # until the client gains GraphQL methods.
+    # until the client gains GraphQL methods. Event-stream endpoints (issue #11)
+    # are left out for the same reason: the client has no method for them.
     actions = sorted(
-        (a for a in site.actions if a.endpoint and a.endpoint.graphql is None),
+        (
+            a
+            for a in site.actions
+            if a.endpoint and a.endpoint.graphql is None and a.endpoint.stream is None
+        ),
         key=lambda a: a.name,
     )
     if output_path.parent.resolve() == client_path.parent.resolve():

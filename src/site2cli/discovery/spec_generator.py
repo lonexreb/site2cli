@@ -120,6 +120,11 @@ def _endpoint_to_openapi_path(endpoint: EndpointInfo, operation_id: str | None =
     if endpoint.auth_required:
         operation["security"] = [{"bearerAuth": []}]
 
+    if endpoint.stream is not None:
+        # The response never ends, so the generated clients skip an operation
+        # marked this way (issue #11). The example event is not copied here.
+        operation["x-stream"] = {k: v for k, v in endpoint.stream.items() if k != "example"}
+
     return operation
 
 
@@ -165,6 +170,19 @@ def generate_openapi_spec(api: DiscoveredAPI) -> dict:
             spec["paths"][path] = {}
         method = endpoint.method.lower()
         spec["paths"][path][method] = _endpoint_to_openapi_path(endpoint, op_id)
+
+    if api.websockets:
+        # Seen, not runnable: no action is registered for a WebSocket (issue #11).
+        spec["x-websockets"] = [
+            {
+                "url": ws.url,
+                "runnable": False,
+                "framesReceived": ws.frames_received,
+                "framesSent": ws.frames_sent,
+                "messageShapes": ws.message_shapes,
+            }
+            for ws in api.websockets
+        ]
 
     # Add security schemes if any endpoint requires auth
     if any(ep.auth_required for ep in api.endpoints):

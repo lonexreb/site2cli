@@ -14,6 +14,7 @@ from site2cli.models import (
     EndpointInfo,
     ParameterInfo,
 )
+from site2cli.streams import is_event_stream, parse_data
 
 # Regex for common path parameter patterns (UUIDs, numeric IDs, slugs)
 PATH_PARAM_PATTERNS = [
@@ -114,6 +115,33 @@ def _infer_json_schema(data: object) -> dict:
             properties[k] = _infer_json_schema(v)
         return {"type": "object", "properties": properties}
     return {}
+
+
+def stream_hint(exchanges: list[CapturedExchange]) -> dict | None:
+    """The ``stream`` hint of an endpoint that answered with Server-Sent Events (issue #11).
+
+    Event names come in first-seen order. Each name's top-level keys are those
+    of its first JSON-object ``data``, so a later run can compare shapes per
+    event as it does per response.
+    """
+    streams = [
+        ex.response
+        for ex in exchanges
+        if ex.response.sse_events is not None or is_event_stream(ex.response.content_type)
+    ]
+    if not streams:
+        return None
+    hint: dict = {"kind": "sse", "events": [], "shapes": {}}
+    for event in (e for response in streams for e in response.sse_events or []):
+        name = event.get("event") or "message"
+        data = parse_data(event.get("data", ""))
+        if name not in hint["events"]:
+            hint["events"].append(name)
+        if "example" not in hint and len(json.dumps(data)) < 5000:
+            hint["example"] = data
+        if name not in hint["shapes"] and isinstance(data, dict) and data:
+            hint["shapes"][name] = sorted(map(str, data))
+    return hint
 
 
 def _detect_auth_type(exchanges: list[CapturedExchange]) -> AuthType:
@@ -254,6 +282,7 @@ class TrafficAnalyzer:
                     example_request=example_request,
                     example_response=example_response,
                     auth_required=auth_required,
+                    stream=stream_hint(exchanges),
                     pagination=detect_pagination(
                         method,
                         seen_query_params,

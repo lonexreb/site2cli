@@ -19,11 +19,11 @@ from rich.table import Table
 
 from site2cli import __version__
 from site2cli.config import extra_headers, get_config
-from site2cli.models import CaptureStats
+from site2cli.models import CaptureStats, WebSocketInfo
 
 if TYPE_CHECKING:
     from site2cli.discovery.spec_diff import EndpointChange
-    from site2cli.models import EndpointInfo, ParameterInfo
+    from site2cli.models import EndpointInfo, ParameterInfo, SiteEntry
     from site2cli.registry import SiteRegistry
 
 app = typer.Typer(
@@ -321,6 +321,9 @@ def _merge_endpoints(
         if old.pagination is None and new.pagination is not None:
             # A hint an earlier run recorded is kept; a first one is adopted.
             update["pagination"] = new.pagination
+        if new.stream is not None and not (old.stream or {}).get("events"):
+            # Same for a stream hint; one recorded before any event was seen is replaced.
+            update["stream"] = new.stream
         old_props = (old.request_schema or {}).get("properties")
         new_props = (new.request_schema or {}).get("properties")
         if isinstance(old_props, dict) and isinstance(new_props, dict):
@@ -335,6 +338,35 @@ def _merge_endpoints(
             }
         merged.append(old.model_copy(update=update))
     return merged + [ep for ep in seen if fresh.get(key(ep)) is ep]
+
+
+def _merge_websockets(
+    previous: SiteEntry | None, seen: list[WebSocketInfo]
+) -> list[WebSocketInfo]:
+    """This run's WebSockets plus those an earlier run listed in the site's spec.
+
+    They are not actions, so the spec's ``x-websockets`` is their only store.
+    """
+    from site2cli.discovery.spec_generator import load_spec
+
+    merged = {ws.url: ws for ws in reversed(seen)}  # the first of each URL this run
+    known: list[dict] = []
+    if previous and previous.openapi_spec_path:
+        try:
+            known = load_spec(Path(previous.openapi_spec_path)).get("x-websockets") or []
+        except Exception:  # a missing or hand-edited spec: this run's sockets only
+            known = []
+    for old in known:
+        merged.setdefault(
+            old["url"],
+            WebSocketInfo(
+                url=old["url"],
+                frames_received=old.get("framesReceived", 0),
+                frames_sent=old.get("framesSent", 0),
+                message_shapes=old.get("messageShapes") or [],
+            ),
+        )
+    return list(merged.values())
 
 
 # --- Core Commands ---
@@ -556,6 +588,28 @@ def discover(
             " their endpoints may lack a recorded response shape."
         )
 
+    known_site = registry.get_site(domain)
+    if known_site and known_site.domain != domain:
+        known_site = None  # a bare host can resolve to another port's site (#44)
+    websockets = _merge_websockets(known_site, stats.websockets if stats else [])
+    if websockets:
+        console.print(
+            f"  WebSockets: [bold]{len(websockets)}[/bold] seen"
+            " [yellow](listed in the spec under x-websockets; not runnable yet)[/yellow]"
+        )
+    for ws in websockets:
+        shapes = "; ".join(
+            f"{s.get('direction')} {s.get('type') or s.get('kind')}"
+            + (f" {{{', '.join(s['keys'])}}}" if s.get("keys") else "")
+            for s in ws.message_shapes
+        )
+        console.print(
+            f"    {escape(ws.url)}: {ws.frames_received} received, {ws.frames_sent} sent"
+            + escape(f" ({shapes})" if shapes else ""),
+            soft_wrap=True,
+            highlight=False,
+        )
+
     if stats and len(stats.pages) > 1:
         for visit in stats.pages:
             note = "" if visit.kept else " [yellow](kept nothing)[/yellow]"
@@ -622,6 +676,7 @@ def discover(
         site_url=domain,
         base_url=base_url,
         endpoints=endpoints,
+        websockets=websockets,
         auth_type=auth_type,
         description=f"Auto-discovered API for {domain}",
     )
@@ -696,7 +751,10 @@ def discover(
     for ep, action_name in zip(endpoints, action_names):
         name = ep.description or f"{ep.method} {ep.path_pattern}"
         params = ", ".join(p.name for p in ep.parameters[:5])
-        console.print(f"  - {name} ({params})  [dim]run: {action_name}[/dim]")
+        if ep.stream is not None:
+            seen = ", ".join(ep.stream.get("events") or []) or "none seen"
+            params += f"; event stream, events: {seen}"
+        console.print(f"  - {name} ({escape(params)})  [dim]run: {action_name}[/dim]")
 
 
 @app.command()
@@ -733,6 +791,18 @@ def run(
         help="Repeat a paginated GET action until the collection ends (direct API only;"
         " bounded by pagination.max_pages / max_items; see \"pagination\" in the result)",
     ),
+    max_events: Optional[int] = typer.Option(
+        None,
+        "--max-events",
+        min=1,
+        help="Event-stream actions: stop after this many events (default: stream.max_events)",
+    ),
+    max_seconds: Optional[float] = typer.Option(
+        None,
+        "--max-seconds",
+        min=0.1,
+        help="Event-stream actions: stop reading after this long (default: stream.max_seconds)",
+    ),
 ) -> None:
     """Execute a discovered action on a site."""
     from site2cli.router import Router
@@ -741,6 +811,12 @@ def run(
         raise typer.BadParameter(
             "not supported with --session (pages are fetched over direct HTTP)",
             param_hint="--all-pages",
+        )
+
+    if session and (max_events is not None or max_seconds is not None):
+        raise typer.BadParameter(
+            "not supported with --session (the session's daemon uses the configured bounds)",
+            param_hint="--max-events / --max-seconds",
         )
 
     headers = _parse_headers(header)
@@ -762,6 +838,10 @@ def run(
         config.browser.profile = profile
     if proxy:
         config.proxy.url = proxy
+    if max_events is not None:
+        config.stream.max_events = max_events
+    if max_seconds is not None:
+        config.stream.max_seconds = max_seconds
 
     registry = _get_registry()
     router = Router(registry, har=recorder)
@@ -827,6 +907,14 @@ def run(
         # On stderr too: an output filter may drop the "pagination" field.
         Console(stderr=True).print(
             f"[yellow]--all-pages: list is incomplete ({paging.get('stopped')})[/yellow]"
+        )
+
+    stream = result.get("stream") if isinstance(result, dict) else None
+    if isinstance(stream, dict) and "events" in result and not stream.get("complete"):
+        # On stderr too, as for --all-pages: these are the first events, not all.
+        Console(stderr=True).print(
+            f"[yellow]event stream: read stopped ({stream.get('stopped')});"
+            " more events may follow[/yellow]"
         )
 
     # Apply output filters
