@@ -85,6 +85,16 @@ class _Collection(BaseHTTPRequestHandler):
             body = {"items": ITEMS[:10]}
         elif url.path == "/expires" and page >= 2:
             status, body = 401, {"message": "login"}
+        elif url.path == "/cycle":  # A, B, A, B... each with a fresh cursor
+            n = int((q.get("cursor") or "c0")[1:])
+            body = {"items": ITEMS[(n % 2) * 10 : (n % 2) * 10 + 10], "next_cursor": f"c{n + 1}"}
+        elif url.path == "/pagecycle":  # the same for a page-number endpoint
+            body = {"items": ITEMS[(page % 2) * 10 : (page % 2) * 10 + 10]}
+        elif url.path.startswith("/users/"):
+            # The next page names another user's id in its query.
+            host = self.headers["Host"]
+            body = {"items": rows, "next": f"http://{host}{url.path}?cursor=c10&id=2"}
+            headers["Link"] = f'<{url.path}?page=2&id=2>; rel="next"'
         elif url.path in _CURSOR_PATHS:
             body = self._cursor_page(url.path, q)
         elif url.path == "/ambiguous":
@@ -389,6 +399,48 @@ async def test_cursor_walk_respects_the_page_bound(
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "hint"),
+    [("/cycle", CURSOR), ("/pagecycle", {"style": "page", "param": "page"})],
+)
+async def test_an_earlier_page_coming_back_is_not_appended_twice(
+    server: ThreadingHTTPServer, tmp_path: Path, path: str, hint: dict
+) -> None:
+    """A, B, A with fresh cursors: comparing with the previous page alone misses it."""
+    result = await _all(server, tmp_path, False, path, hint)
+
+    ids = [i["id"] for i in result["data"]["items"]]
+    assert len(ids) == 20 and len(set(ids)) == 20
+    assert result["pagination"]["complete"] is False
+    assert "page 3 repeats page 1: the server is cycling" in result["pagination"]["stopped"]
+    assert len(server.hits) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hint", [{"style": "cursor", "field": "next", "confirmed": True}, {"style": "link"}],
+    ids=["cursor", "link"],
+)
+async def test_next_url_cannot_change_a_path_argument(
+    server: ThreadingHTTPServer, tmp_path: Path, hint: dict
+) -> None:
+    endpoint = EndpointInfo(
+        method="GET",
+        path_pattern="/users/{id}/items",
+        parameters=[ParameterInfo(name="id", location="path", required=True)],
+        response_content_type="application/json",
+        pagination=hint,
+    )
+    site = _site(server, endpoint, tmp_path, False)
+    result = await DirectAPIExecutor().execute_all_pages(site, endpoint, {"id": "1"})
+
+    assert result["outcome"] == "success" and len(result["data"]["items"]) == 10
+    assert result["pagination"]["complete"] is False
+    assert "sets id, the name of a path argument" in result["pagination"]["stopped"]
+    assert [h.split("?")[0] for h in server.hits] == ["GET /users/1/items"]  # never /users/2
+
+
 # --- a truncated list never looks complete ---
 
 
@@ -617,6 +669,27 @@ _A = "http://shop.test/api/a"
         (
             [_exchange(_A, body={"items": [], "paging": {"next": f"{_A}?after=q"}})],
             {"style": "cursor", "field": "paging.next", "confirmed": False},
+        ),
+        (  # a page size equal to the token did not carry it: `after` did
+            [
+                _exchange(f"{_A}?limit=20", body={"items": [], "next_cursor": 20}),
+                _exchange(f"{_A}?limit=20&after=20"),
+            ],
+            {"style": "cursor", "param": "after", "field": "next_cursor", "confirmed": True},
+        ),
+        (  # two new parameters hold the token: the known cursor name wins
+            [
+                _exchange(_A, body={"items": [], "next_cursor": "abc"}),
+                _exchange(f"{_A}?ref=abc&page_token=abc"),
+            ],
+            {"style": "cursor", "param": "page_token", "field": "next_cursor", "confirmed": True},
+        ),
+        (  # only an unchanged parameter matches: no pairing shown
+            [
+                _exchange(f"{_A}?limit=20", body={"items": [], "next_cursor": 20}),
+                _exchange(f"{_A}?limit=20"),
+            ],
+            None,
         ),
         # a name on one side only is not evidence
         ([_exchange(_A, body={"items": [], "next_cursor": "abc"})], None),

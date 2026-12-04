@@ -114,7 +114,7 @@ def _detect_cursor(exchanges: Sequence[CapturedExchange]) -> dict | None:
     def is_url(value: object) -> bool:
         return isinstance(value, str) and value.startswith(("http://", "https://"))
 
-    for index, (_, fields) in enumerate(pages):
+    for index, (asked, fields) in enumerate(pages):
         for path, value in fields.items():
             if value is None or value == "":
                 continue
@@ -124,7 +124,17 @@ def _detect_cursor(exchanges: Sequence[CapturedExchange]) -> dict | None:
                     if sent and sent.items() <= later.items():
                         return {"style": "cursor", "field": path, "confirmed": True}
                     continue
-                param = next((name for name, v in later.items() if v == str(value)), None)
+                # A parameter that had this value before the token existed (a page
+                # size that happens to equal it) did not carry it. A known cursor
+                # name wins among those that did.
+                carried = sorted(
+                    (
+                        name for name, v in later.items()
+                        if v == str(value) and asked.get(name) != v
+                    ),
+                    key=lambda name: name.lower() not in _CURSOR_PARAMS,
+                )
+                param = carried[0] if carried else None
                 if param:
                     return {"style": "cursor", "param": param, "field": path, "confirmed": True}
 

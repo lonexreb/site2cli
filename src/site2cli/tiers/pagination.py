@@ -12,6 +12,8 @@ nested deeper than one level (``paging.cursors.after``) is not supported.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Awaitable, Callable
 from urllib.parse import parse_qsl, urljoin, urlparse
@@ -138,7 +140,7 @@ async def fetch_all_pages(
     first: dict = {}
     key: str | None = None
     collected: list = []
-    previous: list | None = None
+    seen: dict[bytes, int] = {}  # digest of each appended page -> its number
     total: int | None = None
     pages = 0
     # Tokens already sent, the caller's own included: one coming back is a loop.
@@ -147,11 +149,22 @@ async def fetch_all_pages(
         " (the cursor hint was not confirmed at discovery and may be wrong)"
         if field and not hint.get("confirmed") else ""
     )
-    path_args = {
-        p.name: params[p.name]
-        for p in endpoint.parameters
-        if p.location == "path" and p.name in params
-    }
+    path_names = {p.name for p in endpoint.parameters if p.location == "path"}
+    path_args = {name: params[name] for name in path_names if name in params}
+
+    def follow(query: dict[str, str], what: str) -> dict | str:
+        """Arguments of the next request, or why the next URL is not followed.
+
+        Path arguments are fixed for the walk: a query key with a path
+        parameter's name would send the next request to another resource.
+        """
+        clash = sorted(path_names & query.keys())
+        if clash:
+            return (
+                f"{what} sets {', '.join(clash)}, the name of a path argument;"
+                " not followed, it could switch to another resource"
+            )
+        return {**query, **path_args}
 
     def report(complete: bool, stopped: str) -> dict:
         return {"pages": pages, "items": len(collected), "complete": complete, "stopped": stopped}
@@ -197,14 +210,25 @@ async def fetch_all_pages(
 
         if not items:
             return done(True, "empty page")
-        if items == previous:
+        # A digest per page, not a copy: an earlier page coming back (A, B, A)
+        # must not be appended twice, whatever the style.
+        digest = hashlib.sha256(
+            json.dumps(items, sort_keys=True, default=str).encode()
+        ).digest()
+        repeated = seen.get(digest)
+        if repeated == number - 1:
             return done(
                 False,
                 f"page {number} repeats page {number - 1}:"
                 f" the server appears to ignore {param or 'the next link'}{unconfirmed}",
             )
+        if repeated is not None:
+            return done(
+                False,
+                f"page {number} repeats page {repeated}: the server is cycling{unconfirmed}",
+            )
+        seen[digest] = number
         collected.extend(items)
-        previous = items
         if len(collected) > limits.max_items:
             del collected[limits.max_items:]
             return done(False, f"max_items ({limits.max_items}) reached")
@@ -219,7 +243,10 @@ async def fetch_all_pages(
             query = _next_query(link, page_url)
             if query is None:
                 return done(False, f"next link points to another endpoint: {link[:200]}")
-            current = {**path_args, **query}
+            followed = follow(query, "next link")
+            if isinstance(followed, str):
+                return done(False, followed)
+            current = followed
 
         if field:
             present, token, last = _next_cursor(data, field)
@@ -250,7 +277,10 @@ async def fetch_all_pages(
                 query = _next_query(token, page_url)
                 if query is None:
                     return done(False, f"next URL points to another endpoint: {token[:200]}")
-                current = {**path_args, **query}
+                followed = follow(query, "next URL")
+                if isinstance(followed, str):
+                    return done(False, followed)
+                current = followed
             elif not param:
                 return done(False, f"no query parameter is known for the cursor in '{field}'")
             else:
