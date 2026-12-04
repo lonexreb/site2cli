@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
@@ -31,6 +32,7 @@ async def create_browser_context(
     proxy: dict | None = None,
     headless: bool | None = None,
     har: HarRecorder | None = None,
+    chromium_args: Sequence[str] = (),
 ) -> AsyncIterator[tuple[Browser, BrowserContext, Page]]:
     """Create a browser context with cookies, profile, and session support.
 
@@ -44,6 +46,8 @@ async def create_browser_context(
         proxy: Playwright proxy dict; overrides the configured proxy.
         headless: Overrides the configured headless setting for a new browser.
         har: Records the requests the yielded page makes (``run --har``).
+        chromium_args: Extra Chromium switches for a newly launched browser. A
+            managed session keeps the browser it has, so they do not apply there.
 
     Yields:
         Tuple of (browser, context, page).
@@ -60,7 +64,9 @@ async def create_browser_context(
         pw = await _start_playwright()
         browser = context = None
         try:
-            browser, context, page = await _launch(pw, profile, proxy, headless, inject_cookies_for)
+            browser, context, page = await _launch(
+                pw, profile, proxy, headless, inject_cookies_for, chromium_args
+            )
             await _apply_extra_headers(page)
             if har:
                 har.attach_page(page)
@@ -210,6 +216,7 @@ async def _launch(
     proxy: dict | None,
     headless: bool | None,
     inject_cookies_for: str | None,
+    chromium_args: Sequence[str] = (),
 ) -> tuple[Browser | None, BrowserContext, Page]:
     """Launch a browser (or persistent profile) and open one page."""
     config = get_config()
@@ -231,6 +238,7 @@ async def _launch(
             "headless": is_headless,
             "viewport": {"width": 1920, "height": 1080},
             "user_agent": user_agent,
+            "args": list(chromium_args),
         }
         if proxy_config:
             launch_kwargs["proxy"] = proxy_config
@@ -238,7 +246,7 @@ async def _launch(
         context = await pw.chromium.launch_persistent_context(**launch_kwargs)
         page = context.pages[0] if context.pages else await context.new_page()
     else:
-        launch_kwargs = {"headless": is_headless}
+        launch_kwargs = {"headless": is_headless, "args": list(chromium_args)}
         if proxy_config:
             launch_kwargs["proxy"] = proxy_config
         browser = await pw.chromium.launch(**launch_kwargs)

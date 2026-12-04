@@ -19,7 +19,7 @@ from rich.table import Table
 
 from site2cli import __version__
 from site2cli.config import extra_headers, get_config
-from site2cli.models import CaptureStats, WebSocketInfo
+from site2cli.models import CaptureStats, WebMCPTool, WebSocketInfo
 
 if TYPE_CHECKING:
     from site2cli.discovery.spec_diff import EndpointChange
@@ -369,6 +369,37 @@ def _merge_websockets(
     return list(merged.values())
 
 
+def _merge_webmcp_tools(previous: SiteEntry | None, stats: CaptureStats | None) -> list[WebMCPTool]:
+    """This run's WebMCP tools plus those the spec lists for pages not loaded this run.
+
+    A tool list is a snapshot of one page, so a page loaded again replaces its
+    own entries (a tool it no longer declares is dropped) and other pages keep
+    theirs. Like WebSockets they are not actions; ``x-webmcp-tools`` is their store.
+    """
+    from site2cli.discovery.spec_generator import load_spec
+
+    seen = list(stats.webmcp_tools) if stats else []
+    loaded = {p.final_url.split("?", 1)[0].split("#", 1)[0] for p in (stats.pages if stats else [])}
+    known: list[dict] = []
+    if previous and previous.openapi_spec_path:
+        try:
+            known = load_spec(Path(previous.openapi_spec_path)).get("x-webmcp-tools") or []
+        except Exception:  # a missing or hand-edited spec: this run's tools only
+            known = []
+    return seen + [
+        WebMCPTool(
+            name=old["name"],
+            description=old.get("description") or "",
+            input_schema=old.get("inputSchema"),
+            annotations=old.get("annotations"),
+            page=old.get("page") or "",
+            source=old.get("source") or "",
+        )
+        for old in known
+        if old.get("page") not in loaded
+    ]
+
+
 def _superseded_literals(
     known_actions: list[SiteAction], seen: list[EndpointInfo]
 ) -> list[tuple[EndpointInfo, list[str]]]:
@@ -442,8 +473,22 @@ def discover(
         "'auto' (a table with named columns first, then the largest), a 1-based index, "
         "or a table id / class",
     ),
+    webmcp: bool = typer.Option(
+        False,
+        "--webmcp",
+        help="Launch Chromium with its experimental WebMCP support on and list the tools "
+        "the page declares. The page then sees a WebMCP browser and may behave differently. "
+        "Tools are listed, not runnable: each needs its live page to call",
+    ),
 ) -> None:
     """Discover API endpoints for a website by capturing network traffic."""
+    if webmcp and (session or action or replay or table is not None):
+        # None of these launch the capture browser this flag configures.
+        console.print(
+            "[red]--webmcp needs a fresh capture browser:[/red]"
+            " it cannot be combined with --session, --action, --replay or --table."
+        )
+        raise typer.Exit(2)
     headers = _parse_headers(header)
     extra_headers.set(headers)
     from site2cli.config import get_config
@@ -589,7 +634,7 @@ def discover(
                 return result.get("exchanges", []), result.get("stats")
             else:
                 kept = await capture.capture_page_traffic(
-                    url, duration_seconds=15, more_urls=more_urls
+                    url, duration_seconds=15, more_urls=more_urls, webmcp=webmcp
                 )
                 return kept, capture.stats
 
@@ -638,6 +683,28 @@ def discover(
             + escape(f" ({shapes})" if shapes else ""),
             soft_wrap=True,
             highlight=False,
+        )
+
+    webmcp_tools = _merge_webmcp_tools(known_site, stats)
+    if webmcp_tools:
+        console.print(
+            f"  WebMCP tools: [bold]{len(webmcp_tools)}[/bold] declared by the page"
+            " [yellow](needs a live page to call, so not runnable; a saved spec"
+            " lists them under x-webmcp-tools)[/yellow]"
+        )
+    for tool in webmcp_tools:
+        hints = [k for k, v in (tool.annotations or {}).items() if v is True]
+        console.print(
+            f"    {escape(tool.name)}: {escape(tool.description[:200])}"
+            + escape(f" [{', '.join(hints)}]" if hints else "")
+            + f" ({escape(tool.source)}, {escape(tool.page)})",
+            soft_wrap=True,
+            highlight=False,
+        )
+    if webmcp and stats and not stats.webmcp_api:
+        console.print(
+            "[yellow]--webmcp: this Chromium exposes no WebMCP tool-listing API even with"
+            " the feature switched on;[/yellow] only <form toolname> attributes could be read."
         )
 
     if stats and len(stats.pages) > 1:
@@ -712,6 +779,7 @@ def discover(
         base_url=base_url,
         endpoints=endpoints,
         websockets=websockets,
+        webmcp_tools=webmcp_tools,
         auth_type=auth_type,
         description=f"Auto-discovered API for {domain}",
     )

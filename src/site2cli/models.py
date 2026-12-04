@@ -108,6 +108,24 @@ class WebSocketInfo(BaseModel):
     message_shapes: list[dict] = Field(default_factory=list)
 
 
+class WebMCPTool(BaseModel):
+    """A WebMCP tool a page declared (issue #22). Discovery only: not runnable.
+
+    The tool's callback lives in the page's document, so a name and schema are
+    not an endpoint: calling one needs that page open in a WebMCP-enabled browser,
+    and this record is a snapshot that a navigation or tool change makes stale.
+    """
+
+    name: str
+    description: str = ""
+    input_schema: dict | None = None  # JSON Schema as the browser reported it
+    annotations: dict | None = None  # readOnlyHint, consequentialHint, ...
+    page: str = ""  # the declaring page, without query string or fragment
+    # "document.modelContext" or "navigator.modelContextTesting" (listed by the
+    # browser), or "form-attribute" (read from <form toolname>; no schema).
+    source: str = ""
+
+
 class CaptureStats(BaseModel):
     """What a capture saw and why it dropped it (issue #49)."""
 
@@ -119,6 +137,8 @@ class CaptureStats(BaseModel):
     no_body: int = 0  # kept responses whose body could not be read
     streams: int = 0  # kept event-stream responses; they have no body to read
     websockets: list[WebSocketInfo] = Field(default_factory=list)
+    webmcp_tools: list[WebMCPTool] = Field(default_factory=list)
+    webmcp_api: str | None = None  # the tool-listing API the browser exposed, if any
     dropped: list[DroppedRequest] = Field(default_factory=list)
     final_url: str = ""
     auth_page: str | None = None  # detector kind ("login", "sso", ...) or None
@@ -180,6 +200,7 @@ class DiscoveredAPI(BaseModel):
     base_url: str
     endpoints: list[EndpointInfo] = Field(default_factory=list)
     websockets: list[WebSocketInfo] = Field(default_factory=list)
+    webmcp_tools: list[WebMCPTool] = Field(default_factory=list)
     auth_type: AuthType = AuthType.NONE
     description: str = ""
     openapi_spec: dict | None = None
