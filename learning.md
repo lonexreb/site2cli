@@ -162,6 +162,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   listing was built, marked not runnable (#99).
 - **Role and name are not an identity.** Two "Save" buttons share both; an indexed action now
   resolves the exact node it was read from.
+- **Record what happened, not what was attempted.** The first step cache appended a key press
+  before sending it and a wait whether or not its condition was met, so a saved workflow could
+  contain an action the accepted run never performed — possibly a write. A step is recorded only
+  after it succeeded; a navigation that raised makes the whole run uncacheable.
+- **A replay has no judge.** Replaying saved steps re-performs clicks with no model looking at
+  the page, so a run that may write is not saved without an explicit opt-in, a POST stays a write
+  even when the action's endpoint is a GET, and a replay ending on a login page is not a success.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -265,3 +272,5 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - WebMCP: listing only, behind `--webmcp`, using a testing API the bundled Chromium 145 has and
   later versions removed; execution waits for Playwright to bundle Chromium 150+.
 - Accessibility tree: Chromium main frame only, no iframes.
+- Step cache (#102): exercised with a scripted stand-in for the LLM against local pages only;
+  never run against a real site. Only flat text results are remembered.
