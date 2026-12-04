@@ -1763,6 +1763,18 @@ def sites_history(
             "[red]yes[/red]" if entry["breaking"] else "no",
         )
     console.print(table)
+    # Numbers start at 1 and are never reused, so any shortfall is pruned history.
+    pruned = versions[-1]["version"] - len(versions)
+    if pruned > 0:
+        from site2cli.config import get_config
+
+        console.print(
+            f"  {pruned} older version{'s' if pruned != 1 else ''} pruned: the newest"
+            f" {max(1, get_config().spec_history.max_versions)} are kept, plus the most"
+            " recent breaking one.",
+            soft_wrap=True,
+            highlight=False,
+        )
     for entry in versions:
         for line in entry["breaking"]:
             console.print(

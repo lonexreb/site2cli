@@ -14,7 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from site2cli.cli import _get_registry, app
-from site2cli.config import reset_config
+from site2cli.config import get_config, reset_config
 from site2cli.discovery.spec_diff import EndpointChange, diff_endpoints, is_breaking
 from site2cli.discovery.trace import save_trace
 from site2cli.models import (
@@ -283,6 +283,81 @@ def test_a_new_response_key_named_like_the_removal_message_is_not_breaking() -> 
 
     gone = [EndpointInfo(method="GET", path_pattern="/r", response_schema=_obj("other"))]
     assert any(is_breaking(c) for c in diff_endpoints(known, known, gone))
+
+
+# --- retention ---
+
+
+def _versions(registry: SiteRegistry, domain: str) -> list[int]:
+    return [v["version"] for v in registry.list_spec_versions(domain)]
+
+
+def test_only_the_newest_versions_are_kept_and_numbers_continue(tmp_path: Path) -> None:
+    keep = get_config().spec_history.max_versions
+    assert keep == 20
+    registry = SiteRegistry(tmp_path / "r.db")
+    try:
+        numbers = [registry.add_spec_version("s", json.dumps({"n": n})) for n in range(keep + 3)]
+        assert numbers == list(range(1, keep + 4))  # pruning never renumbers
+        assert _versions(registry, "s") == list(range(4, keep + 4))
+        assert registry.add_spec_version("s", "{}") == keep + 4
+        assert registry.add_spec_version("other", "{}") == 1
+    finally:
+        registry.close()
+
+
+def test_the_most_recent_breaking_version_outlives_the_limit(tmp_path: Path) -> None:
+    get_config().spec_history.max_versions = 3
+    registry = SiteRegistry(tmp_path / "r.db")
+    try:
+        registry.add_spec_version("s", "{}", breaking=["GET /a: first"])  # 1
+        registry.add_spec_version("s", "{}", breaking=["GET /a: second"])  # 2
+        for _ in range(4):  # 3..6
+            registry.add_spec_version("s", "{}")
+        # Version 2 is the latest breaking one; the earlier breaking version 1 goes.
+        assert _versions(registry, "s") == [2, 4, 5, 6]
+        assert registry.list_spec_versions("s")[0]["breaking"] == ["GET /a: second"]
+
+        registry.add_spec_version("s", "{}", breaking=["GET /a: third"])  # 7
+        registry.add_spec_version("s", "{}")  # 8
+        assert _versions(registry, "s") == [6, 7, 8]  # 2 is no longer the latest breaking one
+    finally:
+        registry.close()
+
+
+def test_existing_over_limit_history_is_pruned_on_the_next_write_for_that_site_only(
+    tmp_path: Path,
+) -> None:
+    config = get_config()
+    config.spec_history.max_versions = 1000  # history written by a site2cli without a limit
+    registry = SiteRegistry(tmp_path / "r.db")
+    try:
+        for site in ("a", "b"):
+            for _ in range(25):
+                registry.add_spec_version(site, "{}")
+        config.spec_history.max_versions = 20
+        assert registry.add_spec_version("a", "{}") == 26
+        assert _versions(registry, "a") == list(range(7, 27))
+        assert _versions(registry, "b") == list(range(1, 26))  # untouched until its own write
+    finally:
+        registry.close()
+
+
+def test_history_says_when_older_versions_were_pruned(base_url: str, tmp_path: Path) -> None:
+    host = base_url.removeprefix("http://")
+    _discover(base_url, tmp_path, ["/api/users"])
+    runner = CliRunner()
+    assert "pruned" not in runner.invoke(app, ["sites", "history", host]).output
+
+    get_config().spec_history.max_versions = 2
+    _discover(base_url, tmp_path, ["/api/users", "/api/orders"])
+    out = _discover(base_url, tmp_path, ["/api/users", "/api/orders", "/api/items"])
+    assert "Spec history: version 3" in out
+    assert [v["version"] for v in _history(base_url)] == [2, 3]
+    listing = runner.invoke(app, ["sites", "history", host])
+    assert "1 older version pruned: the newest 2 are kept" in listing.output, listing.output
+    gone = runner.invoke(app, ["sites", "history", host, "--show", "1"])
+    assert gone.exit_code == 1 and "no spec version 1" in gone.output
 
 
 def test_two_connections_never_take_the_same_version(tmp_path: Path) -> None:

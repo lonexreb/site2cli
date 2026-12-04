@@ -115,6 +115,13 @@ class PaginationConfig(BaseModel):
     max_items: int = 1000  # items returned per run; the list is cut here
 
 
+class SpecHistoryConfig(BaseModel):
+    """How many spec snapshots ``sites history`` keeps per site."""
+
+    # The newest N versions; the most recent breaking one is kept besides. Below 1 acts as 1.
+    max_versions: int = 20
+
+
 class CrawlConfig(BaseModel):
     """Crawl configuration defaults."""
 
@@ -143,6 +150,7 @@ class Config(BaseModel):
     proxy: ProxyConfig = Field(default_factory=ProxyConfig)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     pagination: PaginationConfig = Field(default_factory=PaginationConfig)
+    spec_history: SpecHistoryConfig = Field(default_factory=SpecHistoryConfig)
     crawl: CrawlConfig = Field(default_factory=CrawlConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
     log_level: str = "INFO"
