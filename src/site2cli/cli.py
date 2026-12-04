@@ -482,6 +482,23 @@ def discover(
         " page makes more than about 3 s after its last request is not captured: use this"
         " for pages that load lazily or on a slow timer.",
     ),
+    interactive: bool = typer.Option(
+        False,
+        "--interactive",
+        "-i",
+        help="Drive the page yourself, no LLM: list its elements, click / fill / select by"
+        " number, and see which API calls each step causes. 'done' saves what was discovered"
+        " (and offers to save the steps as a workflow), 'quit' saves nothing",
+    ),
+    commands: Optional[Path] = typer.Option(
+        None,
+        "--commands",
+        exists=True,
+        dir_okay=False,
+        readable=True,
+        help="With --interactive: read the commands (and the answers to its questions) from"
+        " this file, one per line, instead of the terminal",
+    ),
     webmcp: bool = typer.Option(
         False,
         "--webmcp",
@@ -498,6 +515,30 @@ def discover(
             " it cannot be combined with --session, --action, --replay or --table."
         )
         raise typer.Exit(2)
+    if interactive or commands:
+        import sys
+
+        refused = [
+            why
+            for bad, why in [
+                (not interactive, "--commands is only read by --interactive."),
+                (replay, "--replay reads a saved trace: there is no live page to drive."),
+                (table is not None, "--table fetches the page over HTTP: there is no browser."),
+                (action, "--action hands the page to the LLM; --interactive hands it to you."),
+                (session, "--session captures inside the daemon, which has no terminal."),
+                (len(urls) > 1, "it starts from one URL; use 'go URL' inside the session."),
+                (
+                    not commands and not sys.stdin.isatty(),
+                    "stdin is not a terminal, so nobody could answer the prompts:"
+                    " give --commands FILE (one command per line).",
+                ),
+            ]
+            if bad
+        ]
+        for why in refused:
+            console.print(f"[red]--interactive cannot be used here:[/red] {why}")
+        if refused:
+            raise typer.Exit(2)
     headers = _parse_headers(header)
     extra_headers.set(headers)
     from site2cli.config import get_config
@@ -631,6 +672,48 @@ def discover(
         exchanges = trace.exchanges
         stats = trace.stats
         console.print(f"  Replaying [bold]{len(exchanges)}[/bold] exchanges from {replay}")
+    elif interactive:
+        import getpass
+
+        from site2cli.discovery.interactive import InteractiveSession, QuitSession
+        from site2cli.tiers.step_cache import StepTrace, known_secrets
+
+        if commands:
+            lines = iter(commands.read_text().splitlines())
+
+            def read_line(prompt: str) -> str | None:
+                return next(lines, None)
+        else:
+            def read_line(prompt: str) -> str | None:
+                try:
+                    return input(prompt)
+                except EOFError:
+                    return None
+
+        guided = InteractiveSession(
+            capture,
+            url,
+            read_line,
+            console,
+            scripted=bool(commands),
+            read_secret=None if commands else getpass.getpass,
+            trace=StepTrace(secrets=known_secrets(SiteEntry(domain=domain, base_url=base_url))),
+        )
+        try:
+            # No status spinner: it would fight the prompts.
+            exchanges = _run_async(
+                capture.capture_page_traffic(url, interaction_callback=guided.run, webmcp=webmcp)
+            )
+        except QuitSession:
+            console.print("Left without saving anything.")
+            raise typer.Exit(0)
+        except KeyboardInterrupt:
+            console.print("\nInterrupted: left without saving anything.")
+            raise typer.Exit(130)
+        # Every response has been read by now: nothing typed into a password
+        # field may reach the trace, spec, clients, report or console.
+        guided.scrub_capture()
+        exchanges, stats = capture.exchanges, capture.stats
     else:
         async def do_capture():
             goal = action or "explore the main features"
@@ -750,6 +833,8 @@ def discover(
                 " The site may not use XHR/Fetch APIs."
             )
         console.print("Try with --action to specify what to do on the site.")
+        if interactive:
+            console.print("Steps not saved as a workflow: no endpoint was discovered.")
         _record_discovery_tokens(registry, domain, llm_usage, "failed", started)
         raise typer.Exit(1)
 
@@ -881,6 +966,11 @@ def discover(
             seen = ", ".join(ep.stream.get("events") or []) or "none seen"
             params += f"; event stream, events: {seen}"
         console.print(f"  - {name} ({escape(params)})  [dim]run: {action_name}[/dim]")
+
+    if interactive:
+        from site2cli.discovery.interactive import offer_workflow
+
+        offer_workflow(guided, registry, domain)
 
 
 @app.command()

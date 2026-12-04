@@ -1,0 +1,297 @@
+"""`discover --interactive`: a scripted person drives a real Chromium page (issue #12)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from typer.testing import CliRunner
+
+from site2cli.cli import app
+from site2cli.config import extra_headers, get_config, reset_config
+from site2cli.registry import SiteRegistry, site_key
+
+SECRET = "hunter2-Zq9"
+PAGE = """<html><head><title>Shop [bold]</title></head><body>
+<button id="load" onclick="fetch('/api/items')">Load items</button>
+<input id="q" aria-label="Query">
+<button id="go" onclick="fetch('/api/search?q=' + window.q.value)">Search</button>
+<form action="/submit" method="post"><input name="note" aria-label="Note">
+<button id="send" type="submit">Send</button></form>
+<input id="pin" name="pin" type="password" aria-label="PIN">
+<button id="login" onclick="fetch('/api/login', {method: 'POST',
+  headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({pin: document.getElementById('pin').value})})">Log in</button>
+<form action="/page" method="get"><input name="pw" type="password" aria-label="Code">
+<button type="submit">Enter</button></form>
+<button onclick="fetch('/api/slow', {method: 'POST', body: window.pin.value})">Slow</button>
+</body></html>"""
+
+
+class _Site(BaseHTTPRequestHandler):
+    queries: list[str] = []
+    posts: list[str] = []
+
+    def _send(self, body: str, kind: str) -> None:
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802
+        url = urlsplit(self.path)
+        if url.path == "/api/search":
+            type(self).queries.append(parse_qs(url.query).get("q", [""])[0])
+            self._send(json.dumps({"results": [{"name": "widget"}]}), "application/json")
+        elif url.path == "/api/items":
+            self._send(json.dumps({"items": [{"id": 1}]}), "application/json")
+        else:
+            self._send(PAGE, "text/html")
+
+    def do_POST(self) -> None:  # noqa: N802
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        type(self).posts.append(f"{self.path} {body}")
+        if self.path == "/api/slow":
+            # Headers now, body later than the session waits: read after `done`.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.flush()
+            time.sleep(3.6)
+            self.wfile.write(b'{"ok":true}')
+            return
+        self._send(json.dumps({"ok": True}), "application/json")
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def base_url() -> Iterator[str]:
+    _Site.queries, _Site.posts = [], []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Site)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.fixture(autouse=True)
+def data_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    path = Path(tempfile.mkdtemp(prefix="s2c"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(path))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)  # this mode uses no LLM
+    reset_config()
+    yield path
+    extra_headers.set({})
+    reset_config()
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def chromium() -> None:
+    async def launch() -> None:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            await (await pw.chromium.launch()).close()
+
+    try:
+        asyncio.run(launch())
+    except Exception as exc:  # package or browser binary missing
+        pytest.skip(f"Chromium not available: {type(exc).__name__}")
+
+
+def _session(url: str, data_dir: Path, *lines: str, trace: bool = False) -> tuple[int, str]:
+    script = data_dir / "commands.txt"
+    script.write_text("\n".join(lines) + "\n")
+    args = ["discover", url, "--interactive", "--commands", str(script), "--no-enhance"]
+    if trace:
+        args += ["--save-trace", str(data_dir / "trace.json")]
+    result = CliRunner().invoke(app, args)
+    script.unlink()
+    return result.exit_code, result.output
+
+
+def _registry() -> SiteRegistry:
+    return SiteRegistry(get_config().db_path)
+
+
+def _workflows() -> list[Path]:
+    return list(get_config().workflows_dir.glob("*.json"))
+
+
+def test_click_reports_its_api_call_and_done_registers_it(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Element 1 is the "Load items" button; a script button may write, so: y.
+    # Saving a workflow that may write is then declined.
+    code, out = _session(base_url, data_dir, "1", "y", "done", "load", "n")
+    assert code == 0, out
+    assert "Loading the page caused 0 API call(s)" in out
+    after_click = out.split('Clicking button "Load items" caused 1 API call(s)')[1]
+    assert "GET /api/items" in after_click.split("site2cli>")[0]
+    assert "Shop [bold]" in out  # page text is escaped, not read as markup
+    site = _registry().get_site(site_key(base_url))
+    assert [a.endpoint.path_pattern for a in site.actions] == ["/api/items"]
+    assert "saving was not confirmed" in out and _workflows() == []
+
+
+def test_fill_then_search_discovers_the_parameter_and_saves_a_replayable_workflow(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(
+        base_url, data_dir,
+        "find quer", "1", "y", "fill 2 widget", "3", "y", "done", "find-widget", "y",
+    )
+    assert code == 0, out
+    assert _Site.queries == ["widget"]
+    assert '[2] textbox "Query"' in out.split("site2cli> find quer")[1].splitlines()[1]
+    assert 'Fill on textbox "Query" caused 0 API call(s)' in out
+    # Only this step's call: the earlier click's /api/items is not reported again.
+    step = out.split('Clicking button "Search" caused 1 API call(s)')[1].split("Shop")[0]
+    assert "GET /api/search" in step and "/api/items" not in step
+    site = _registry().get_site(site_key(base_url))
+    search = next(a for a in site.actions if a.endpoint and "search" in a.endpoint.path_pattern)
+    assert [p.name for p in search.endpoint.parameters] == ["q"]
+    saved = next(a for a in site.actions if a.name == "find-widget")
+    assert saved.tier.value == "workflow" and saved.workflow_id
+
+    # The existing Tier 2 path replays it: the page is driven again, no prompt.
+    from site2cli.router import Router
+
+    result = asyncio.run(Router(_registry()).execute(site.domain, "find-widget", {}))
+    assert result.get("transport") == "workflow", result
+    assert _Site.queries == ["widget", "widget"]
+
+
+def test_submit_needs_confirmation_other_site_is_refused_and_quit_saves_nothing(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Element 5 is the POST form's submit button; "1"+"y" performs a real step first.
+    code, out = _session(
+        base_url, data_dir, "go http://example.invalid/x", "5", "n", "bogus", "1", "y", "quit"
+    )
+    assert code == 0, out
+    assert "may submit or change something" in out and "Not clicked." in out
+    assert _Site.posts == []
+    assert "example.invalid/x is not on" in out
+    assert "Commands: N (click element N)" in out.split("site2cli> bogus")[1]
+    assert "Left without saving anything." in out
+    assert _registry().get_site(site_key(base_url)) is None
+    assert _workflows() == [] and not list(get_config().specs_dir.glob("*"))
+
+
+def test_password_value_is_never_shown_or_saved(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(base_url, data_dir, f"fill 6 {SECRET}", "7", "y", "done")
+    assert code == 0, out
+    assert _Site.posts == [f'/api/login {{"pin":"{SECRET}"}}']  # it was really typed and sent
+    assert "POST /api/login" in out and "fill 6 ********" in out
+    assert SECRET not in out
+    assert "Steps not saved as a workflow: a value was typed into a password" in out
+    assert _leaks(data_dir) == [] and _workflows() == []
+    assert _registry().get_site(site_key(base_url)).actions  # the endpoint itself is kept
+
+
+def _leaks(data_dir: Path) -> list[Path]:
+    return [p for p in data_dir.rglob("*") if p.is_file() and SECRET.encode() in p.read_bytes()]
+
+
+def test_secret_in_a_response_read_after_done_is_scrubbed(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(base_url, data_dir, f"fill 6 {SECRET}", "10", "y", "done", trace=True)
+    assert code == 0, out
+    assert _Site.posts == [f"/api/slow {SECRET}"]
+    # The exchange was not complete at `done` (not reported) but was captured.
+    assert "/api/slow" not in out.split("site2cli> done")[0]
+    assert "/api/slow" in (data_dir / "trace.json").read_text()
+    assert list(get_config().specs_dir.glob("*")) and list(get_config().clients_dir.glob("*"))
+    assert SECRET not in out and _leaks(data_dir) == []
+
+
+def test_secret_in_a_dropped_request_url_is_scrubbed(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # A GET form sends the password in the URL of a page load, a dropped (non-API) request.
+    code, out = _session(base_url, data_dir, f"fill 8 {SECRET}", "9", "done", trace=True)
+    assert code == 1 and "No API traffic captured" in out, out
+    assert "/page?pw=********" in (data_dir / "trace.json").read_text()
+    assert "/page?pw=********" in out.replace("\n", "")
+    assert SECRET not in out and _leaks(data_dir) == []
+
+
+def test_interrupt_saves_nothing(
+    base_url: str, data_dir: Path, chromium: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from site2cli.discovery.interactive import InteractiveSession
+
+    async def interrupted(self: InteractiveSession, page: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(InteractiveSession, "run", interrupted)
+    code, out = _session(base_url, data_dir, "done")
+    assert code == 130 and "Interrupted: left without saving anything." in out
+    assert _registry().get_site(site_key(base_url)) is None
+    assert not list(get_config().specs_dir.glob("*"))
+
+
+def test_prompt_is_read_on_a_daemon_thread() -> None:
+    from rich.console import Console
+
+    from site2cli.discovery.interactive import InteractiveSession
+
+    seen: list[bool] = []
+
+    def read(prompt: str) -> str:
+        seen.append(threading.current_thread().daemon)
+        return "ok"
+
+    session = InteractiveSession(None, "http://x/", read, Console())  # type: ignore[arg-type]
+    assert asyncio.run(session._ask("? ")) == "ok" and seen == [True]
+
+
+def test_missing_commands_file_is_a_usage_error(data_dir: Path) -> None:
+    args = ["discover", "http://127.0.0.1:1/", "--interactive", "--commands", "/nonexistent/c"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2 and "Traceback" not in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_non_tty_without_commands_fails_fast(base_url: str) -> None:
+    result = CliRunner().invoke(app, ["discover", base_url, "--interactive"])
+    assert result.exit_code == 2
+    assert "stdin is not a terminal" in result.output and "--commands FILE" in result.output
+
+
+@pytest.mark.parametrize(
+    ("extra", "why"),
+    [
+        (["--replay", "t.json"], "--replay reads a saved trace"),
+        (["--table", "auto"], "--table fetches the page over HTTP"),
+        (["--action", "search"], "--action hands the page to the LLM"),
+        (["--session", "s"], "--session captures inside the daemon"),
+        (["http://127.0.0.1:1/other"], "it starts from one URL"),
+    ],
+)
+def test_refused_combinations(data_dir: Path, extra: list[str], why: str) -> None:
+    script = data_dir / "c.txt"
+    script.write_text("quit\n")
+    args = ["discover", "http://127.0.0.1:1/", "--interactive", "--commands", str(script), *extra]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 2 and why in result.output
+    assert _registry().get_site("127.0.0.1:1") is None
