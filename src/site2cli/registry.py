@@ -442,6 +442,16 @@ class SiteRegistry:
         )
         self.conn.commit()
 
+    def set_action_workflow(
+        self, domain: str, action_name: str, workflow_id: str | None, tier: Tier
+    ) -> None:
+        """Link an action to a stored workflow (or unlink it) and set its tier."""
+        self.conn.execute(
+            "UPDATE actions SET workflow_id = ?, tier = ? WHERE site_domain = ? AND name = ?",
+            (workflow_id, tier.value, domain, action_name),
+        )
+        self.conn.commit()
+
     def record_action_result(self, domain: str, action_name: str, success: bool) -> None:
         col = "success_count" if success else "failure_count"
         self.conn.execute(

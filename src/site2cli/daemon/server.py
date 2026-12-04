@@ -158,7 +158,9 @@ class DaemonServer:
                 )
             router = Router(registry, har=recorder)
             try:
-                result = await router.execute(domain, action, action_params)
+                result = await router.execute(
+                    domain, action, action_params, cache_steps=bool(params.get("cache_steps"))
+                )
             finally:
                 if recorder is not None:
                     recorder.save()  # also when a tier raised: requests were sent

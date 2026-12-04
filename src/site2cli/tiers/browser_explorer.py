@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from playwright.async_api import Page
 
     from site2cli.har import HarRecorder
+    from site2cli.tiers.step_cache import StepTrace
 
 
 class BrowserExplorer:
@@ -58,6 +59,11 @@ class BrowserExplorer:
     ) -> dict:
         """Execute a specific action on a website using browser automation.
 
+        When the router names a registered action (``step_cache.cache_request``),
+        the steps of a run that reaches ``done`` are remembered as a workflow
+        if a replay can be trusted; the result's ``cache`` entry says whether
+        they were, and why not.
+
         Args:
             url: The URL to navigate to.
             action: The action to perform (e.g., "search flights").
@@ -72,6 +78,12 @@ class BrowserExplorer:
 
         config = self._config
         domain = _extract_domain(url)
+        from site2cli.tiers.step_cache import StepTrace, cache_request, known_secrets
+
+        trace = None
+        cache = cache_request.get()
+        if cache is not None and self._registry is not None:
+            trace = StepTrace(params=dict(params or {}), secrets=known_secrets(cache.site))
         async with create_browser_context(
             profile=profile or config.browser.profile,
             inject_cookies_for=inject_cookies_for or domain,
@@ -92,22 +104,31 @@ class BrowserExplorer:
             except Exception:
                 pass
 
-            result = await self._llm_driven_interaction(
-                page, action, params
-            )
+            if trace is None:
+                result = await self._llm_driven_interaction(page, action, params)
+            else:
+                result = await self._llm_driven_interaction(page, action, params, trace)
 
-            # Record workflow from LLM exploration history
-            if self._registry and result.get("history") and result.get("outcome") == "success":
-                self._record_workflow(
-                    domain=domain,
-                    action_name=action,
-                    history=result["history"],
-                )
+        # This run used the LLM, whatever happens to its steps.
+        result["cached_steps"] = False
+        if result.get("outcome") == "success":
+            if trace is None or cache is None:
+                result["cache"] = {
+                    "status": "not_saved",
+                    "reason": "the site is not registered, so there is no action to attach to",
+                }
+            else:
+                from site2cli.tiers.step_cache import remember
 
-            return result
+                result["cache"] = remember(trace, cache, self._registry)
+        return result
 
     async def _llm_driven_interaction(
-        self, page: Page, goal: str, params: dict | None = None
+        self,
+        page: Page,
+        goal: str,
+        params: dict | None = None,
+        trace: StepTrace | None = None,
     ) -> dict:
         """Use LLM to decide what actions to take on the page.
 
@@ -295,6 +316,8 @@ Respond with ONLY the JSON object."""
             if action == "done":
                 result_data = instruction.get("result", {})
                 outcome = "success"
+                if trace:
+                    await trace.finish(page, result_data)
                 break
             elif action == "fail":
                 result_data = {"error": instruction.get("reason", "Unknown failure")}
@@ -304,11 +327,14 @@ Respond with ONLY the JSON object."""
                 try:
                     from site2cli.browser.retry import with_retry
 
+                    info = await trace.inspect(page.locator(selector).first) if trace else None
                     await with_retry(
                         lambda: page.click(selector, timeout=5000),
                         retries=config.browser.action_retries,
                         delay_ms=config.browser.retry_delay_ms,
                     )
+                    if trace:  # the click happened, whether or not the page settles
+                        trace.add("click", selector=selector, info=info)
                     await page.wait_for_load_state("networkidle", timeout=5000)
                 except Exception as e:
                     history.append({"step": step, "error": str(e)})
@@ -318,11 +344,16 @@ Respond with ONLY the JSON object."""
                 try:
                     from site2cli.browser.retry import with_retry
 
+                    info = await trace.inspect(page.locator(selector).first) if trace else None
                     await with_retry(
                         lambda: page.fill(selector, value),
                         retries=config.browser.action_retries,
                         delay_ms=config.browser.retry_delay_ms,
                     )
+                    if trace:
+                        trace.add(
+                            "fill", selector=selector, info=info, value=value
+                        )
                 except Exception as e:
                     history.append({"step": step, "error": str(e)})
             elif action == "select":
@@ -331,11 +362,16 @@ Respond with ONLY the JSON object."""
                 try:
                     from site2cli.browser.retry import with_retry
 
+                    info = await trace.inspect(page.locator(selector).first) if trace else None
                     await with_retry(
                         lambda: page.select_option(selector, value),
                         retries=config.browser.action_retries,
                         delay_ms=config.browser.retry_delay_ms,
                     )
+                    if trace:
+                        trace.add(
+                            "select", selector=selector, info=info, value=value
+                        )
                 except Exception as e:
                     history.append({"step": step, "error": str(e)})
             elif action == "navigate":
@@ -343,6 +379,8 @@ Respond with ONLY the JSON object."""
                 if url:
                     try:
                         await page.goto(url, wait_until="networkidle", timeout=10000)
+                        if trace:
+                            trace.add("navigate", value=url)
                     except Exception as e:
                         history.append({"step": step, "error": str(e)})
             elif action == "press":
@@ -350,6 +388,8 @@ Respond with ONLY the JSON object."""
                 try:
                     from site2cli.browser.retry import with_retry
 
+                    if trace:  # classified by what has focus before the key is sent
+                        await trace.add_press(page, str(key))
                     await with_retry(
                         lambda: page.keyboard.press(key),
                         retries=config.browser.action_retries,
@@ -360,6 +400,8 @@ Respond with ONLY the JSON object."""
                     history.append({"step": step, "error": str(e)})
             elif action == "download":
                 download_url = instruction.get("value", "")
+                if trace:
+                    trace.unsupported("download")
                 if download_url:
                     try:
                         from pathlib import Path
@@ -393,13 +435,25 @@ Respond with ONLY the JSON object."""
 
                         target = get_node_by_index(a11y_nodes, int(idx))
                         if target:
+                            locator = page.get_by_role(target.role, name=target.name).first
+                            # Resolved to a selector now: the index means nothing later.
+                            info = (
+                                await trace.inspect(locator, (target.role, target.name))
+                                if trace
+                                else None
+                            )
                             await with_retry(
-                                lambda: page.get_by_role(
-                                    target.role, name=target.name
-                                ).first.click(timeout=5000),
+                                lambda: locator.click(timeout=5000),
                                 retries=config.browser.action_retries,
                                 delay_ms=config.browser.retry_delay_ms,
                             )
+                            if trace:
+                                trace.add(
+                                    "click",
+                                    info=info,
+                                    resolve=True,
+                                    description=f"[{target.role}] {target.name}",
+                                )
                             await page.wait_for_load_state("networkidle", timeout=5000)
                         else:
                             history.append({"step": step, "error": f"No element at index {idx}"})
@@ -415,13 +469,25 @@ Respond with ONLY the JSON object."""
 
                         target = get_node_by_index(a11y_nodes, int(idx))
                         if target:
+                            locator = page.get_by_role(target.role, name=target.name).first
+                            info = (
+                                await trace.inspect(locator, (target.role, target.name))
+                                if trace
+                                else None
+                            )
                             await with_retry(
-                                lambda: page.get_by_role(
-                                    target.role, name=target.name
-                                ).first.fill(value),
+                                lambda: locator.fill(value),
                                 retries=config.browser.action_retries,
                                 delay_ms=config.browser.retry_delay_ms,
                             )
+                            if trace:
+                                trace.add(
+                                    "fill",
+                                    info=info,
+                                    value=value,
+                                    resolve=True,
+                                    description=f"[{target.role}] {target.name}",
+                                )
                         else:
                             history.append({"step": step, "error": f"No element at index {idx}"})
                     except Exception as e:
@@ -429,6 +495,8 @@ Respond with ONLY the JSON object."""
             elif action == "scroll":
                 distance = int(instruction.get("value", "500"))
                 await page.evaluate(f"window.scrollBy(0, {distance})")
+                if trace:
+                    trace.add("scroll", value=distance)
             elif action == "wait":
                 condition = instruction.get("value", "network-idle")
                 timeout = int(instruction.get("timeout", "5000"))
@@ -436,6 +504,8 @@ Respond with ONLY the JSON object."""
                     from site2cli.browser.wait import wait_for_condition
 
                     await wait_for_condition(page, condition, timeout)
+                    if trace:
+                        trace.add("wait", value=condition)
                 except ValueError:
                     await page.wait_for_timeout(2000)
 
@@ -449,49 +519,6 @@ Respond with ONLY the JSON object."""
         if outcome != "success":
             result["error"] = result_data.get("error") or "Browser agent did not reach the goal"
         return result
-
-
-    def _record_workflow(
-        self, domain: str, action_name: str, history: list[dict]
-    ) -> None:
-        """Convert LLM exploration history into a RecordedWorkflow and save it."""
-        from site2cli.models import WorkflowStep
-        from site2cli.tiers.cached_workflow import WorkflowRecorder
-
-        recorder = WorkflowRecorder()
-        for entry in history:
-            instruction = entry.get("instruction", {})
-            act = instruction.get("action", "")
-            if act in ("done", "fail", ""):
-                continue
-            selector = instruction.get("selector")
-            value = instruction.get("value")
-            idx = instruction.get("index")
-            description = instruction.get("reason", "")
-
-            # For index-based actions, note the index in description
-            if act in ("click_index", "fill_index") and idx is not None:
-                description = f"{act} [@{idx}]: {description}"
-
-            recorder.add_step(WorkflowStep(
-                action=act.replace("_index", ""),  # normalize to base action
-                selector=selector,
-                value=value,
-                description=description,
-            ))
-
-        if recorder.steps:
-            workflow = recorder.build(domain, action_name)
-            try:
-                self._registry.save_workflow(workflow)
-                # Update action tier to WORKFLOW
-                self._registry.update_action_tier(
-                    domain,
-                    action_name,
-                    __import__("site2cli.models", fromlist=["Tier"]).Tier.WORKFLOW,
-                )
-            except Exception:
-                pass  # Don't fail the action if recording fails
 
 
 def _extract_domain(url: str) -> str:

@@ -101,17 +101,33 @@ class WorkflowPlayer:
             inject_cookies_for=cookie_domain,
             har=self._har,
         ) as (_browser, _context, page):
+            cached = workflow.auto_cached
             if start_url:
-                await page.goto(
-                    start_url,
-                    wait_until="networkidle",
-                    timeout=config.browser.timeout_ms,
-                )
+                try:
+                    await page.goto(
+                        start_url,
+                        wait_until="networkidle",
+                        timeout=config.browser.timeout_ms,
+                    )
+                except Exception:
+                    if not cached:
+                        raise
+                    # Same start as the LLM-driven run the steps came from.
+                    await page.goto(
+                        start_url, wait_until="domcontentloaded", timeout=config.browser.timeout_ms
+                    )
+            if cached:
+                try:
+                    from site2cli.browser.cookie_banner import dismiss_cookie_banner
+
+                    await dismiss_cookie_banner(page)
+                except Exception:
+                    pass
 
             results = []
             for i, step in enumerate(workflow.steps):
                 try:
-                    result = await self._execute_step(page, step, params)
+                    result = await self._execute_step(page, step, params, lenient=cached)
                     results.append({"step": i, "action": step.action, "success": True, **result})
                 except Exception as e:
                     results.append({
@@ -130,22 +146,104 @@ class WorkflowPlayer:
             except Exception:
                 pass
 
+            outcome: dict = {}
+            if cached:
+                outcome = await self._check_cached(page, workflow, params, results)
+
         return {
             "steps_executed": len(results),
             "steps_total": len(workflow.steps),
             "results": results,
             "final_page": final_data,
+            **outcome,
         }
 
-    async def _execute_step(
-        self, page: Page, step: WorkflowStep, params: dict[str, str]
+    async def _check_cached(
+        self, page: Page, workflow: RecordedWorkflow, params: dict[str, str], results: list[dict]
     ) -> dict:
-        """Execute a single workflow step."""
+        """Evidence for a replay of remembered Tier 1 steps (issue #16).
+
+        No LLM looks at the page, so executing every step is not enough: the
+        replay must end where the LLM-driven run ended (not on a login page,
+        same URL path) and every result field must be readable again.
+
+        A failure is marked ``dispatched: False`` only when no step that may
+        write was reached (the failed one included), which is what lets the
+        router hand the action back to the LLM-driven tier in the same run.
+        """
+        from urllib.parse import unquote, urlsplit
+
+        from site2cli.outcome import Outcome, failure
+
+        ran = workflow.steps[: len(results)]
+        tags: dict = {"cached_steps": True, "may_write": workflow.may_write}
+        if not any(step.may_write for step in ran):
+            tags["dispatched"] = False
+        if results and results[-1]["success"] is False:
+            return {
+                **failure(
+                    Outcome.FAILED,
+                    f"Cached step {len(results) - 1} ({results[-1]['action']}) failed:"
+                    f" {str(results[-1]['error'])[:200]}",
+                ),
+                **tags,
+            }
+        try:
+            from site2cli.browser.detectors import detect_auth_page
+
+            if (await detect_auth_page(page)).detected:
+                return {
+                    **failure(Outcome.AUTH_REQUIRED, "Cached steps ended on a login page"),
+                    **tags,
+                }
+        except Exception:
+            pass
+        expected = workflow.expect_path or ""
+        for name, value in params.items():
+            expected = expected.replace(f"{{{name}}}", str(value))
+        actual = unquote(urlsplit(page.url).path)
+        if workflow.expect_path is None or actual != expected:
+            return {
+                **failure(
+                    Outcome.UNEXPECTED_RESPONSE,
+                    f"Cached steps ended on {actual!r}, not on {expected!r}",
+                ),
+                **tags,
+            }
+        data: dict[str, str] = {}
+        for key, selector in workflow.extract.items():
+            try:
+                await page.wait_for_selector(selector, state="attached", timeout=5000)
+                data[key] = (await page.text_content(selector) or "").strip()
+            except Exception:
+                return {
+                    **failure(
+                        Outcome.UNEXPECTED_RESPONSE,
+                        f"Result field '{key}' is no longer on the page ({selector})",
+                    ),
+                    **tags,
+                }
+        tags.pop("dispatched", None)
+        return {"result": data, "outcome": Outcome.SUCCESS.value, **tags}
+
+    async def _execute_step(
+        self,
+        page: Page,
+        step: WorkflowStep,
+        params: dict[str, str],
+        *,
+        lenient: bool = False,
+    ) -> dict:
+        """Execute a single workflow step.
+
+        ``lenient`` (cached Tier 1 steps) tolerates what the LLM-driven loop
+        tolerated: a page that never goes network-idle after a click.
+        """
         # Substitute parameters in value
         value = step.value
         if value and step.parameterized:
             for param_name, param_value in params.items():
-                value = value.replace(f"{{{param_name}}}", param_value)
+                value = value.replace(f"{{{param_name}}}", str(param_value))
 
         if step.action == "navigate":
             url = step.url or value or ""
@@ -156,18 +254,35 @@ class WorkflowPlayer:
 
         elif step.action == "click":
             await page.click(step.selector or "", timeout=5000)
-            await page.wait_for_load_state("networkidle", timeout=5000)
+            await self._settle(page, lenient)
+            return {}
+
+        elif step.action == "press":
+            await page.keyboard.press(value or "Enter")
+            await self._settle(page, lenient)
+            return {}
+
+        elif step.action == "scroll":
+            await page.evaluate("(y) => window.scrollBy(0, y)", int(value or "500"))
             return {}
 
         elif step.action == "fill":
-            await page.fill(step.selector or "", value or "")
+            await page.fill(step.selector or "", value or "", timeout=5000)
             return {"filled": value}
 
         elif step.action == "select":
-            await page.select_option(step.selector or "", value or "")
+            await page.select_option(step.selector or "", value or "", timeout=5000)
             return {"selected": value}
 
         elif step.action == "wait":
+            if value and not value.isdigit():
+                # A condition as the LLM-driven tier names them ("exists:#rows").
+                from site2cli.browser.wait import wait_for_condition
+
+                met = await wait_for_condition(page, value, 5000)
+                if not met and ":" in value:
+                    raise TimeoutError(f"wait condition not met: {value}")
+                return {}
             await page.wait_for_timeout(int(value or "2000"))
             return {}
 
@@ -178,6 +293,14 @@ class WorkflowPlayer:
 
         else:
             return {"warning": f"Unknown action: {step.action}"}
+
+    @staticmethod
+    async def _settle(page: Page, lenient: bool) -> None:
+        try:
+            await page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            if not lenient:
+                raise
 
 
 def save_workflow(workflow: RecordedWorkflow, output_dir: Path) -> Path:
