@@ -7,7 +7,14 @@ from urllib.parse import parse_qsl, urlparse
 
 from site2cli.discovery.analyzer import _normalize_path
 from site2cli.discovery.spec_generator import make_unique_operation_ids
-from site2cli.models import EndpointInfo, ParameterInfo, SiteAction, SiteEntry, Tier
+from site2cli.models import (
+    EndpointInfo,
+    ParameterInfo,
+    SiteAction,
+    SiteEntry,
+    Tier,
+    html_kind,
+)
 from site2cli.outcome import Outcome
 from site2cli.registry import SiteRegistry
 from site2cli.tiers.direct_api import DirectAPIExecutor
@@ -59,8 +66,10 @@ async def discover_table_action(
 ) -> tuple[SiteAction, dict]:
     """Fetch ``url`` the way ``run`` will, and register its table as an action.
 
-    With ``kind="form"`` the action reads a form's fields instead (#111); the
-    request is the same GET, and nothing is ever submitted.
+    ``kind`` is what the action reads from the page: ``"table"`` its rows,
+    ``"page"`` the page itself (#110: title, text and links; ``select`` is not
+    read), ``"form"`` a form's current field values (#111). Each is the same
+    GET; nothing is ever submitted.
 
     The fetch goes through the API tier itself (stored cookies, ``--header``,
     proxy, outcome classification), so a page that registers is a page that runs.
@@ -72,7 +81,8 @@ async def discover_table_action(
     pattern, path_values, named_after = _parameterise(path, set(query))
     marker = f"html_{kind}"
     # "candidates" asks this one fetch for the tables/forms not chosen; it is not stored.
-    spec = {"select": "" if select == "auto" else select, "candidates": 1}
+    # A page has no title yet: the first fetch has nothing to compare.
+    spec = {} if kind == "page" else {"select": "" if select == "auto" else select, "candidates": 1}
     endpoint = EndpointInfo(
         method="GET",
         path_pattern=pattern,
@@ -108,12 +118,15 @@ async def discover_table_action(
         # login page too, so it would vouch for it).
         shown = [f for f in data["fields"] if not f.get("redacted")]
         evidence = {
+            "select": spec["select"],
             "fields": list(dict.fromkeys(f["name"] for f in shown)),
             "labels": {f["name"]: f["label"] for f in shown if f["label"]},
         }
+    elif kind == "page":
+        evidence = {"title": data["title"]}
     else:
-        evidence = {"columns": data["columns"]}
-    setattr(endpoint, marker, {"select": spec["select"], **evidence})
+        evidence = {"select": spec["select"], "columns": data["columns"]}
+    setattr(endpoint, marker, evidence)
 
     def same_page(action: SiteAction) -> bool:
         ep = action.endpoint
@@ -123,13 +136,15 @@ async def discover_table_action(
         )
 
     existing = next((a for a in site.actions if same_page(a)), None)
-    if existing is not None and getattr(existing.endpoint, marker) is None:
+    was = html_kind(existing.endpoint) if existing is not None else None
+    if existing is not None and was != kind:
         # Same key as _merge_endpoints uses; a second action here would be
-        # folded into the first on the next discover.
-        # ponytail: so one page is a table action or a form action, not both.
-        # Upgrade: key HTML actions by (method, path, kind).
+        # folded into the first on the next discover. A page's table, page and
+        # form actions share that key too: one path holds one kind.
+        # ponytail: upgrade by keying HTML actions by (method, path, kind).
+        is_now = f"{was} action" if was else "action"
         raise TableDiscoveryError(
-            f"GET {endpoint.path_pattern} is already registered as action '{existing.name}'"
+            f"GET {endpoint.path_pattern} is already registered as {is_now} '{existing.name}'"
         )
     if existing is not None:
         # Merge, not replace: counters, transport evidence and known parameters stay.
@@ -147,6 +162,8 @@ async def discover_table_action(
             description=(
                 f"Current field values of the form at {endpoint.path_pattern} (read-only)"
                 if kind == "form"
+                else f"Title, text and links of the page at {endpoint.path_pattern}"
+                if kind == "page"
                 else f"Rows of the HTML table at {endpoint.path_pattern}"
             ),
             tier=Tier.API,

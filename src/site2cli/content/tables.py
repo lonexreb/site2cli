@@ -256,7 +256,7 @@ def table_result(result: dict, spec: dict) -> dict:
                 **base,
                 **failure(Outcome.AUTH_REQUIRED, "Got a login page instead of the table"),
             }
-        wanted = f"table '{select}'" if select else "a table"
+        wanted = f"table '{select}'" if select else "table"
         return {
             **base,
             **failure(

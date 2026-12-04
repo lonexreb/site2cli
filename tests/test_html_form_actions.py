@@ -29,6 +29,7 @@ from site2cli.models import (
     CapturedResponse,
     EndpointInfo,
     Transport,
+    html_kind,
     is_html_action,
 )
 from site2cli.registry import site_key
@@ -119,6 +120,11 @@ class _Admin(BaseHTTPRequestHandler):
             body = LOGIN
         elif path == "/admin/account/":
             body = ACCOUNT
+        elif path == "/admin/about/":
+            body = (
+                "<html><head><title>About</title></head><body><p>Version 2.4.6</p>"
+                '<form><input name="q"/></form></body></html>'
+            )
         elif mode == "no_form":
             body = "<html><body><p>The review no longer exists.</p></body></html>"
         elif mode == "other_form":
@@ -476,6 +482,42 @@ def test_form_is_exclusive_with_table_and_browser_modes(base_url: str) -> None:
     assert _get_registry().get_site(site_key(base_url)) is None
 
 
+def test_form_and_page_are_exclusive_but_coexist_on_different_paths(base_url: str) -> None:
+    refused = _discover(base_url, "--page", *LOGIN_HEADER)
+    assert refused.exit_code == 2
+    assert "--page and --form cannot be combined" in refused.output
+    assert _get_registry().get_site(site_key(base_url)) is None
+
+    assert _discover(base_url, *LOGIN_HEADER).exit_code == 0
+    about = CliRunner().invoke(
+        app, ["discover", base_url + "/admin/about/", "--page", *LOGIN_HEADER]
+    )
+    assert about.exit_code == 0, about.output
+    site = _get_registry().get_site(site_key(base_url))
+    assert site is not None
+    kinds = {a.name: html_kind(a.endpoint) for a in site.actions if a.endpoint}
+    assert kinds == {ACTION: "form", "get_admin_about": "page"}
+
+    code, out = _run(base_url, *LOGIN_HEADER)
+    assert code == 0 and out["data"]["values"]["nickname"] == "Hannah Lim"
+    page = CliRunner().invoke(
+        app, ["run", site_key(base_url), "get_admin_about", "--json", *LOGIN_HEADER]
+    )
+    assert page.exit_code == 0, page.output
+    data = json.loads(page.output)["data"]
+    assert data["title"] == "About" and "Version 2.4.6" in data["text"]
+
+    # One path holds one kind of HTML action; the refusal names the kind it holds.
+    for flag, path, held in (("--page", PAGE, "form"), ("--form", "/admin/about/", "page")):
+        extra = ["auto"] if flag == "--form" else []
+        again = CliRunner().invoke(app, ["discover", base_url + path, flag, *extra, *LOGIN_HEADER])
+        assert again.exit_code == 1, again.output
+        assert f"is already registered as {held} action" in again.output
+    site = _get_registry().get_site(site_key(base_url))
+    assert site is not None
+    assert {a.name: html_kind(a.endpoint) for a in site.actions if a.endpoint} == kinds
+
+
 def test_form_action_survives_rediscovery_and_skips_generated_client(
     base_url: str, tmp_path: Path
 ) -> None:
@@ -525,7 +567,8 @@ def test_form_marker_is_treated_like_the_table_marker() -> None:
     form = EndpointInfo(method="GET", path_pattern="/edit", html_form={"select": ""})
     table = EndpointInfo(method="GET", path_pattern="/grid", html_table={"select": ""})
     plain = EndpointInfo(method="GET", path_pattern="/api", response_content_type="text/html")
-    assert is_html_action(form) and is_html_action(table) and not is_html_action(plain)
+    page = EndpointInfo(method="GET", path_pattern="/about", html_page={})
+    assert all(is_html_action(ep) for ep in (form, table, page)) and not is_html_action(plain)
     # Generated tests do not expect JSON from it, even with a JSON content type on record.
     form.response_content_type = "application/json"
     assert _returns_json(form) is False

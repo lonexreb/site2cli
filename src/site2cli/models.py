@@ -188,6 +188,9 @@ class EndpointInfo(BaseModel):
     # {"select": as for html_table, "fields": [names seen at discovery], "labels": {name: label}}.
     # Names and labels only: a field's value is never stored.
     html_form: dict | None = None
+    # Set for a page registered as it is, without a table (issue #110):
+    # {"title": "<the page's <title> at discovery>"}.
+    html_page: dict | None = None
     # How `run --all-pages` walks this collection, detected at discovery (issue #7):
     # {"style": "page" | "offset", "param": "<query parameter>", "size_param": "<if seen>"}
     # or {"style": "link"} for an RFC 8288 `Link: <...>; rel="next"` response header.
@@ -202,19 +205,6 @@ class EndpointInfo(BaseModel):
     # {"kind": "sse", "events": ["<event names seen>"], "example": <first event's data>,
     #  "shapes": {"<event name>": ["<top-level keys of its JSON data>"]}}.
     stream: dict | None = None
-
-
-def is_html_action(endpoint: EndpointInfo) -> bool:
-    """Whether the action's data is read out of a page's HTML (table, form, page).
-
-    Such an endpoint is fetched over raw HTTP with a navigation's ``Accept``, has
-    no usable generated-client method, and is never seen in captured traffic.
-    """
-    # getattr: html_page arrives with issue #110 on another branch.
-    return any(
-        getattr(endpoint, name, None) is not None
-        for name in ("html_table", "html_form", "html_page")
-    )
 
 
 class DiscoveredAPI(BaseModel):
@@ -537,3 +527,20 @@ class ScreenshotResult(BaseModel):
     full_page: bool = True
     selector: str | None = None
     captured_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+def is_html_action(endpoint: EndpointInfo) -> bool:
+    """True for an action whose answer is the page's HTML (table, page or form action).
+
+    Such an action is always fetched over raw HTTP with ``Accept: text/html``,
+    never through a generated client, and is never seen in captured traffic.
+    """
+    return html_kind(endpoint) is not None
+
+
+def html_kind(endpoint: EndpointInfo) -> str | None:
+    """Which HTML action this is: ``"table"``, ``"page"``, ``"form"``, or ``None``."""
+    return next(
+        (k for k in ("table", "page", "form") if getattr(endpoint, f"html_{k}") is not None),
+        None,
+    )

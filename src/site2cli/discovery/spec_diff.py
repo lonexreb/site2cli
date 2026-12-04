@@ -106,7 +106,7 @@ def diff_endpoints(
     changes += [
         EndpointChange(NOT_SEEN, *_key(ep), "known, not seen this run")
         for ep in known
-        # A table or form action is fetched from its page, never seen in captured traffic.
+        # An HTML action is fetched from its page, never seen in captured traffic.
         if _key(ep) not in this_run and not is_html_action(ep)
     ]
     return changes
