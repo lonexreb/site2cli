@@ -1820,9 +1820,9 @@ def sites_history(
         from site2cli.config import get_config
 
         console.print(
-            f"  {pruned} older version{'s' if pruned != 1 else ''} pruned: the newest"
-            f" {max(1, get_config().spec_history.max_versions)} are kept, plus the most"
-            " recent breaking one.",
+            f"  {pruned} older version{'s' if pruned != 1 else ''} pruned. Retention limit:"
+            f" {max(1, get_config().spec_history.max_versions)} (plus the most recent"
+            " breaking one), applied on the next write.",
             soft_wrap=True,
             highlight=False,
         )

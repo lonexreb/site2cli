@@ -355,7 +355,12 @@ def test_history_says_when_older_versions_were_pruned(base_url: str, tmp_path: P
     assert "Spec history: version 3" in out
     assert [v["version"] for v in _history(base_url)] == [2, 3]
     listing = runner.invoke(app, ["sites", "history", host])
-    assert "1 older version pruned: the newest 2 are kept" in listing.output, listing.output
+    assert "1 older version pruned. Retention limit: 2" in listing.output, listing.output
+    # Raising the limit afterwards does not bring versions back: the message
+    # states the limit, not how many are stored.
+    get_config().spec_history.max_versions = 20
+    raised = runner.invoke(app, ["sites", "history", host]).output
+    assert "1 older version pruned. Retention limit: 20" in raised and "are kept" not in raised
     gone = runner.invoke(app, ["sites", "history", host, "--show", "1"])
     assert gone.exit_code == 1 and "no spec version 1" in gone.output
 

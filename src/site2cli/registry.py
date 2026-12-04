@@ -398,6 +398,11 @@ class SiteRegistry:
                 domain,
             ),
         )
+        # Read the number before committing: after it, another process may
+        # insert and prune this very row.
+        version = self.conn.execute(
+            "SELECT version FROM spec_versions WHERE rowid = ?", (cursor.lastrowid,)
+        ).fetchone()[0]
         self.conn.execute(
             """DELETE FROM spec_versions
                WHERE site_domain = ?1
@@ -410,9 +415,7 @@ class SiteRegistry:
             (domain, keep),
         )
         self.conn.commit()
-        return self.conn.execute(
-            "SELECT version FROM spec_versions WHERE rowid = ?", (cursor.lastrowid,)
-        ).fetchone()[0]
+        return version
 
     def list_spec_versions(self, domain: str) -> list[dict]:
         """Spec snapshots of the exact site key ``domain``, oldest first."""
