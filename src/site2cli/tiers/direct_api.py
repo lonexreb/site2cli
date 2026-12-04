@@ -16,7 +16,7 @@ import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers, get_config
-from site2cli.content.tables import table_result
+from site2cli.content.tables import _PASSWORD_FIELD, table_result
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
 from site2cli.discovery.spec_generator import make_operation_id
 from site2cli.graphql import graphql_result, request_body
@@ -26,11 +26,13 @@ from site2cli.outcome import (
     Outcome,
     classify_exception,
     classify_response,
+    failure,
     is_replay_safe,
     parse_retry_after,
     shape_failure,
 )
 from site2cli.registry import site_key
+from site2cli.streams import EVENT_STREAM, SSEParser, is_event_stream, parse_data
 from site2cli.tiers.pagination import fetch_all_pages
 
 
@@ -81,6 +83,11 @@ class DirectAPIExecutor:
             # lists them outside `paths`), so this is always the raw HTTP path (#8).
             return await self._execute_http(site, endpoint, params, True)
 
+        if endpoint.stream is not None:
+            # A generated client would wait in response.json() for a body that
+            # never ends: a stream is always read here, with bounds (#11).
+            return await self._execute_http(site, endpoint, params)
+
         # Try to use generated client first
         call = self._load_client_call(site, endpoint, params)
         if call is not None:
@@ -114,6 +121,11 @@ class DirectAPIExecutor:
         self, site: SiteEntry, endpoint: EndpointInfo, params: dict
     ) -> dict:
         """Execute a paginated GET page by page; see ``fetch_all_pages``."""
+        if endpoint.stream is not None:
+            return _invalid_arguments(
+                "--all-pages does not apply to an event stream; bound it with"
+                " --max-events / --max-seconds instead"
+            )
         if (endpoint.pagination or {}).get("style") == "link":
             # The generated client returns the body only, and the next page is
             # named in a response header: always raw HTTP, as for HTML tables.
@@ -333,6 +345,8 @@ class DirectAPIExecutor:
             # A table action wants the page itself: ask for HTML as a browser
             # navigation does, rather than httpx's "*/*".
             headers.setdefault("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+        if endpoint.stream is not None:
+            headers.setdefault("Accept", EVENT_STREAM)
         cookies = self._auth.get_httpx_cookies(site.domain)
 
         client_kwargs: dict = {
@@ -349,6 +363,11 @@ class DirectAPIExecutor:
         async with httpx.AsyncClient(**client_kwargs) as client:
 
             async def send() -> dict:
+                if endpoint.stream is not None:
+                    result = await self._read_stream(
+                        client, endpoint, url, query_params or None, json_body
+                    )
+                    return {**result, **self._transport("http")}
                 try:
                     response = await client.request(
                         endpoint.method,
@@ -368,11 +387,122 @@ class DirectAPIExecutor:
                     )
                 return {**result, **self._transport("http")}
 
+            # A stream that delivered events comes back as a success, so the
+            # retry loop only ever re-sends one that was refused with a 429.
             return await self._retry_rate_limited(endpoint, send)
+
+    async def _read_stream(
+        self,
+        client: httpx.AsyncClient,
+        endpoint: EndpointInfo,
+        url: str,
+        query: dict | None,
+        json_body: dict | None,
+    ) -> dict:
+        """Read a Server-Sent Events response until a bound or the server ends it.
+
+        Returns ``events`` and a ``stream`` report; only a stream the server
+        closed is ``complete``. A reply that is not an event stream is classified
+        like any other response, never reported as an empty stream.
+        """
+        limits = self._config.stream
+        parser = SSEParser()
+        events: list[dict] = []
+        size = 0
+        stopped = "server closed"
+        try:
+            async with client.stream(
+                endpoint.method,
+                url,
+                params=query,
+                json=json_body,
+                # The time bound below must fire before httpx's own read timeout.
+                timeout=httpx.Timeout(30, read=max(30.0, limits.max_seconds)),
+            ) as response:
+                if not response.is_success or not is_event_stream(
+                    response.headers.get("content-type")
+                ):
+                    # Bounded too: a wrong reply may be just as endless.
+                    await asyncio.wait_for(response.aread(), limits.max_seconds)
+                    return _not_a_stream(response)
+                started = time.monotonic()
+                chunks = response.aiter_bytes().__aiter__()
+                while True:
+                    left = limits.max_seconds - (time.monotonic() - started)
+                    try:
+                        if left <= 0:
+                            raise asyncio.TimeoutError
+                        chunk = await asyncio.wait_for(chunks.__anext__(), left)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError:
+                        stopped = "time limit"
+                        break
+                    except httpx.HTTPError as exc:
+                        stopped = f"connection lost: {type(exc).__name__}"
+                        break
+                    size += len(chunk)
+                    events += parser.feed(chunk)
+                    if len(events) >= limits.max_events:
+                        del events[limits.max_events:]
+                        stopped = "event limit"
+                        break
+                seconds = round(time.monotonic() - started, 3)
+                if self._har is not None:
+                    self._har.stream_read(response, size)
+        except asyncio.TimeoutError:
+            return failure(
+                Outcome.UNEXPECTED_RESPONSE,
+                f"Expected an event stream; the reply was not one and did not end"
+                f" within {limits.max_seconds:g}s",
+            )
+        except httpx.HTTPError as exc:
+            return classify_exception(exc)
+
+        result = {
+            "outcome": Outcome.SUCCESS.value,
+            "status_code": response.status_code,
+            "headers": {k: v for k, v in response.headers.items() if k.lower() != "set-cookie"},
+            "events": [{**event, "data": parse_data(event["data"])} for event in events],
+            "stream": {
+                "events": len(events),
+                "seconds": seconds,
+                # An endless stream cut by a bound must never look finished.
+                "complete": stopped == "server closed",
+                "stopped": stopped,
+            },
+        }
+        # The shape check, per event: the first event discovery recorded keys for.
+        shapes = (endpoint.stream or {}).get("shapes") or {}
+        for event in result["events"]:
+            if event["event"] in shapes:
+                mismatch = shape_failure(event["data"], frozenset(shapes[event["event"]]))
+                if mismatch:
+                    return {**result, **mismatch}
+                break
+        return result
 
     def _transport(self, name: str) -> dict:
         """Non-secret description of how the request was sent."""
         return {"transport": name, "via_proxy": bool(self._config.proxy.get_httpx_proxy())}
+
+
+def _not_a_stream(response: httpx.Response) -> dict:
+    """Classify a reply to a stream action that is not an event stream."""
+    result = classify_response(response, expects_json=False)
+    if result.get("outcome") != Outcome.SUCCESS.value:
+        return result
+    base = {**result, "data": None}  # do not hand the caller a whole page
+    if _PASSWORD_FIELD.search(response.text):
+        return {
+            **base,
+            **failure(Outcome.AUTH_REQUIRED, "Got a login page instead of the event stream"),
+        }
+    got = response.headers.get("content-type", "no content type")
+    return {
+        **base,
+        **failure(Outcome.UNEXPECTED_RESPONSE, f"Expected an event stream but got {got}"),
+    }
 
 
 def _invalid_arguments(error: str) -> dict:

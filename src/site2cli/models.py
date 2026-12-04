@@ -61,6 +61,10 @@ class CapturedResponse(BaseModel):
     headers: list[CapturedHeader] = Field(default_factory=list)
     body: str | None = None
     content_type: str | None = None
+    # Set for a `text/event-stream` response (issue #11), which has no body to
+    # wait for: the first few events seen while the page was open, each
+    # {"event": "<name>", "data": "<text>", "id": "<id or empty>"}.
+    sse_events: list[dict] | None = None
 
 
 class CapturedExchange(BaseModel):
@@ -89,6 +93,21 @@ class PageVisit(BaseModel):
     auth_page: str | None = None
 
 
+class WebSocketInfo(BaseModel):
+    """A WebSocket a page opened (issue #11). Discovery only: not runnable yet.
+
+    No payloads and no handshake headers are kept; the URL is stored without
+    its query string, which often carries a token.
+    """
+
+    url: str
+    frames_received: int = 0
+    frames_sent: int = 0
+    # A bounded sample of distinct shapes, each {"direction": "received" | "sent",
+    # "kind": "json" | "text" | "binary", "type": ..., "keys": [...top-level names]}.
+    message_shapes: list[dict] = Field(default_factory=list)
+
+
 class CaptureStats(BaseModel):
     """What a capture saw and why it dropped it (issue #49)."""
 
@@ -98,6 +117,8 @@ class CaptureStats(BaseModel):
     non_api: int = 0
     kept: int = 0
     no_body: int = 0  # kept responses whose body could not be read
+    streams: int = 0  # kept event-stream responses; they have no body to read
+    websockets: list[WebSocketInfo] = Field(default_factory=list)
     dropped: list[DroppedRequest] = Field(default_factory=list)
     final_url: str = ""
     auth_page: str | None = None  # detector kind ("login", "sso", ...) or None
@@ -145,6 +166,11 @@ class EndpointInfo(BaseModel):
     # {"key": "<operation name or anon_<hash>>", "operation_type": "query" | "mutation" |
     #  "subscription", "operation_name": "<name>" | None, "query": "<document>"}.
     graphql: dict | None = None
+    # Set for a Server-Sent Events endpoint (issue #11). `run` reads it as a bounded
+    # stream instead of waiting for a body that never ends:
+    # {"kind": "sse", "events": ["<event names seen>"], "example": <first event's data>,
+    #  "shapes": {"<event name>": ["<top-level keys of its JSON data>"]}}.
+    stream: dict | None = None
 
 
 class DiscoveredAPI(BaseModel):
@@ -153,6 +179,7 @@ class DiscoveredAPI(BaseModel):
     site_url: str
     base_url: str
     endpoints: list[EndpointInfo] = Field(default_factory=list)
+    websockets: list[WebSocketInfo] = Field(default_factory=list)
     auth_type: AuthType = AuthType.NONE
     description: str = ""
     openapi_spec: dict | None = None
