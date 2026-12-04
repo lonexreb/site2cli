@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import parse_qs, urlparse
+from collections.abc import Sequence
+from urllib.parse import parse_qs, parse_qsl, urlparse
 
 from site2cli.config import get_config
 from site2cli.graphql import graphql_calls
@@ -61,14 +62,94 @@ _SIZE_PARAMS = (
 _LINK_NEXT = re.compile(r"""<[^>]*>[^<]*\brel\s*=\s*(?:"[^"]*\bnext\b|next\b)""", re.IGNORECASE)
 
 
+_CURSOR_PARAMS = (
+    "cursor", "after", "page_token", "pagetoken", "next_token", "nexttoken", "next_cursor",
+    "nextcursor", "next_page_token", "nextpagetoken", "starting_after", "continuation",
+    "continuation_token",
+)
+_CURSOR_FIELDS = (
+    "next_cursor", "nextCursor", "next_page_token", "nextPageToken", "cursor", "after", "next",
+    "endCursor", "end_cursor",
+)
+_CURSOR_CONTAINERS = ("meta", "paging", "pagination", "page_info", "pageInfo")
+
+
+def _cursor_fields(data: object) -> dict[str, object]:
+    """Known next-token fields of a response body: dotted path -> value.
+
+    Top level, or one level down in a known container (``pageInfo.endCursor``).
+    """
+    if not isinstance(data, dict):
+        return {}
+    found = {k: v for k, v in data.items() if k in _CURSOR_FIELDS}
+    for container in _CURSOR_CONTAINERS:
+        inner = data.get(container)
+        if isinstance(inner, dict):
+            found.update({f"{container}.{k}": v for k, v in inner.items() if k in _CURSOR_FIELDS})
+    return {
+        k: v for k, v in found.items()
+        if v is None or (isinstance(v, (str, int)) and not isinstance(v, bool))
+    }
+
+
+def _detect_cursor(exchanges: Sequence[CapturedExchange]) -> dict | None:
+    """Cursor hint from an endpoint's exchanges, in capture order.
+
+    Confirmed when the capture shows the pairing: a known token field of one
+    response is the value of a query parameter of a later request (whatever
+    that parameter is called), or is a URL whose query a later request used.
+    Otherwise the names alone give an unconfirmed hint: a known token field
+    next to a recorded query parameter with a known cursor name, or a token
+    that is itself a URL. ``--all-pages`` checks an unconfirmed hint as it runs.
+    """
+    pages: list[tuple[dict[str, str], dict[str, object]]] = []
+    for ex in exchanges:
+        try:
+            body = json.loads(ex.response.body) if ex.response.body else None
+        except (json.JSONDecodeError, TypeError):
+            body = None
+        query = dict(parse_qsl(urlparse(ex.request.url).query, keep_blank_values=True))
+        pages.append((query, _cursor_fields(body)))
+
+    def is_url(value: object) -> bool:
+        return isinstance(value, str) and value.startswith(("http://", "https://"))
+
+    for index, (_, fields) in enumerate(pages):
+        for path, value in fields.items():
+            if value is None or value == "":
+                continue
+            for later, _ in pages[index + 1:]:
+                if is_url(value):
+                    sent = dict(parse_qsl(urlparse(str(value)).query, keep_blank_values=True))
+                    if sent and sent.items() <= later.items():
+                        return {"style": "cursor", "field": path, "confirmed": True}
+                    continue
+                param = next((name for name, v in later.items() if v == str(value)), None)
+                if param:
+                    return {"style": "cursor", "param": param, "field": path, "confirmed": True}
+
+    for query, fields in pages:
+        param = next((name for name in query if name.lower() in _CURSOR_PARAMS), None)
+        # Prefer a field that holds a token over one that is null on this page.
+        for path, value in sorted(fields.items(), key=lambda kv: kv[1] is None):
+            if is_url(value):
+                return {"style": "cursor", "field": path, "confirmed": False}
+            if param:
+                return {"style": "cursor", "param": param, "field": path, "confirmed": False}
+    return None
+
+
 def detect_pagination(
-    method: str, query_examples: dict[str, str | None], link_headers: list[str]
+    method: str,
+    query_examples: dict[str, str | None],
+    link_headers: list[str],
+    exchanges: Sequence[CapturedExchange] = (),
 ) -> dict | None:
     """Pagination hint for a GET endpoint, or None when nothing recognisable was seen.
 
     In order: a page-number parameter, an offset parameter next to a page-size
-    parameter, a ``Link`` response header with ``rel="next"``. Cursor-in-body
-    pagination is not detected.
+    parameter, a ``Link`` response header with ``rel="next"``, a cursor token
+    in the response body (see ``_detect_cursor``).
     """
     if method.upper() != "GET":
         return None
@@ -89,7 +170,7 @@ def detect_pagination(
         return {"style": "offset", "param": offset, **with_size}
     if any(_LINK_NEXT.search(value) for value in link_headers):
         return {"style": "link"}
-    return None
+    return _detect_cursor(exchanges)
 
 
 def _infer_json_schema(data: object) -> dict:
@@ -263,6 +344,7 @@ class TrafficAnalyzer:
                             for h in exch.response.headers
                             if h.name.lower() == "link"
                         ],
+                        exchanges,
                     ),
                 )
             )

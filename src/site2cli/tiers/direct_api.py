@@ -113,7 +113,10 @@ class DirectAPIExecutor:
     async def execute_all_pages(
         self, site: SiteEntry, endpoint: EndpointInfo, params: dict
     ) -> dict:
-        """Execute a paginated GET page by page; see ``fetch_all_pages``."""
+        """Execute a paginated GET page by page; see ``fetch_all_pages``.
+
+        A cursor is read from the body, so cursor style runs on either path.
+        """
         if (endpoint.pagination or {}).get("style") == "link":
             # The generated client returns the body only, and the next page is
             # named in a response header: always raw HTTP, as for HTML tables.

@@ -44,6 +44,8 @@ ITEMS = [{"id": i} for i in range(1, 46)]
 IDS = [i["id"] for i in ITEMS]
 PAGE = {"style": "page", "param": "paging[current]", "size_param": "paging[pageSize]"}
 BOTH_PATHS = pytest.mark.parametrize("use_client", [False, True])
+CURSOR = {"style": "cursor", "param": "cursor", "field": "next_cursor", "confirmed": True}
+_CURSOR_PATHS = ("/cursor", "/graph", "/nexturl", "/offsite", "/loop", "/ignores")
 
 
 @pytest.fixture(autouse=True)
@@ -83,6 +85,8 @@ class _Collection(BaseHTTPRequestHandler):
             body = {"items": ITEMS[:10]}
         elif url.path == "/expires" and page >= 2:
             status, body = 401, {"message": "login"}
+        elif url.path in _CURSOR_PATHS:
+            body = self._cursor_page(url.path, q)
         elif url.path == "/ambiguous":
             body = {"items": rows, "related": [{"id": 99}]}
         else:
@@ -95,6 +99,30 @@ class _Collection(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
+
+    def _cursor_page(self, path: str, q: dict) -> dict:
+        """A page of 10 from the token `c<index>`, in each cursor dialect."""
+        host = self.headers["Host"]
+        size = min(int(q.get("limit", 10)), 10)
+        start = int((q.get("cursor") or q.get("after") or "c0")[1:])
+        if path == "/ignores":  # the cursor parameter means nothing to this server
+            start = 0
+        rows = ITEMS[start : start + size]
+        more = start + size < len(ITEMS)
+        token = f"c{start + size}" if more else None
+        if path == "/graph":
+            # endCursor stays set on the last page, as in Relay: hasNextPage decides.
+            info = {"endCursor": f"c{start + size}", "hasNextPage": more}
+            return {"items": rows, "pageInfo": info}
+        if path == "/nexturl":
+            url = f"http://{host}/nexturl?cursor={token}&limit={size}" if more else None
+            return {"items": rows, "next": url}
+        if path == "/offsite":  # same server, another origin: a hit would be a leak
+            port = host.split(":")[1]
+            return {"items": rows, "next": f"http://localhost:{port}/offsite?cursor={token}"}
+        if path == "/loop":  # new items every time, but the token never moves on
+            return {"items": rows, "next_cursor": "c10"}
+        return {"items": rows, "next_cursor": token}
 
     do_GET = do_POST = _serve  # noqa: N815
 
@@ -116,6 +144,7 @@ def _endpoint(path: str, hint: dict | None, method: str = "GET") -> EndpointInfo
     names = {
         "page": ["paging[current]", "paging[pageSize]"],
         "offset": ["offset", "limit"],
+        "cursor": [(hint or {}).get("param") or "cursor", "limit"],
     }.get((hint or {}).get("style", ""), [])
     return EndpointInfo(
         method=method,
@@ -242,6 +271,122 @@ def test_next_link_parsing() -> None:
     assert next_link('<a?p=3>; title="x"; rel="last next"') == "a?p=3"
     assert next_link('<a?p=1>; rel="prev"') is None
     assert next_link(None) is None
+
+
+# --- cursor style ---
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_cursor_style_sends_each_token_until_there_is_none(
+    server: ThreadingHTTPServer, tmp_path: Path, use_client: bool
+) -> None:
+    result = await _all(server, tmp_path, use_client, "/cursor", CURSOR, {"limit": 10})
+
+    assert result["outcome"] == "success"
+    assert result["transport"] == ("generated_client" if use_client else "http")
+    assert [i["id"] for i in result["data"]["items"]] == IDS
+    assert result["pagination"] == {
+        "pages": 5, "items": 45, "complete": True, "stopped": "no next cursor",
+    }
+    assert "cursor=" not in server.hits[0]
+    assert [h.split("cursor=")[1].split("&")[0] for h in server.hits[1:]] == [
+        "c10", "c20", "c30", "c40",
+    ]
+    assert all("limit=10" in hit for hit in server.hits)  # caller arguments are kept
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_nested_cursor_stops_when_has_next_page_is_false(
+    server: ThreadingHTTPServer, tmp_path: Path, use_client: bool
+) -> None:
+    """The last page still carries an endCursor; following it would loop or duplicate."""
+    hint = {"style": "cursor", "param": "after", "field": "pageInfo.endCursor", "confirmed": True}
+    result = await _all(server, tmp_path, use_client, "/graph", hint)
+
+    assert [i["id"] for i in result["data"]["items"]] == IDS
+    assert result["pagination"] == {
+        "pages": 5, "items": 45, "complete": True,
+        "stopped": "the response says there is no next page",
+    }
+    assert len(server.hits) == 5
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_next_url_on_the_same_origin_is_followed(
+    server: ThreadingHTTPServer, tmp_path: Path, use_client: bool
+) -> None:
+    hint = {"style": "cursor", "field": "next", "confirmed": False}
+    result = await _all(server, tmp_path, use_client, "/nexturl", hint)
+
+    assert [i["id"] for i in result["data"]["items"]] == IDS
+    assert result["pagination"]["complete"] is True
+    assert server.hits[1] == "GET /nexturl?cursor=c10&limit=10"
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_next_url_on_another_origin_is_never_requested(
+    server: ThreadingHTTPServer, tmp_path: Path, use_client: bool
+) -> None:
+    """`localhost` is this same server: a second hit would mean credentials left the site."""
+    hint = {"style": "cursor", "param": "cursor", "field": "next", "confirmed": True}
+    result = await _all(server, tmp_path, use_client, "/offsite", hint)
+
+    assert result["outcome"] == "success"
+    assert len(result["data"]["items"]) == 10
+    assert result["pagination"]["complete"] is False
+    assert "another origin" in result["pagination"]["stopped"]
+    assert len(server.hits) == 1
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_repeating_cursor_stops_the_walk(
+    server: ThreadingHTTPServer, tmp_path: Path, use_client: bool
+) -> None:
+    result = await _all(server, tmp_path, use_client, "/loop", CURSOR)
+
+    ids = [i["id"] for i in result["data"]["items"]]
+    assert ids == IDS[:20] and len(set(ids)) == len(ids)
+    assert result["pagination"]["complete"] is False
+    assert "already used" in result["pagination"]["stopped"]
+    assert len(server.hits) == 2  # not walked to the page bound
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_unconfirmed_hint_that_is_wrong_fails_at_page_two_without_duplicates(
+    server: ThreadingHTTPServer, tmp_path: Path, use_client: bool
+) -> None:
+    hint = {**CURSOR, "confirmed": False}
+    ignored = await _all(server, tmp_path, use_client, "/ignores", hint)
+    hits = len(server.hits)
+    # The names matched at discovery, but this response has no such field.
+    absent = await _all(server, tmp_path, use_client, "/grid", {**hint, "field": "meta.cursor"})
+
+    assert [i["id"] for i in ignored["data"]["items"]] == IDS[:10]
+    assert ignored["pagination"]["complete"] is False
+    assert "repeats page 1" in ignored["pagination"]["stopped"]
+    assert "not confirmed at discovery" in ignored["pagination"]["stopped"]
+    assert hits == 2
+    assert absent["pagination"]["complete"] is False
+    assert "has no 'meta.cursor' field" in absent["pagination"]["stopped"]
+    assert len(server.hits) == hits + 1
+
+
+@pytest.mark.asyncio
+async def test_cursor_walk_respects_the_page_bound(
+    server: ThreadingHTTPServer, tmp_path: Path
+) -> None:
+    get_config().pagination.max_pages = 2
+    cut = await _all(server, tmp_path, False, "/cursor", CURSOR)
+
+    assert cut["pagination"] == {
+        "pages": 2, "items": 20, "complete": False, "stopped": "max_pages (2) reached",
+    }
 
 
 # --- a truncated list never looks complete ---
@@ -416,14 +561,78 @@ def test_cli_all_pages(server: ThreadingHTTPServer, tmp_path: Path) -> None:
 # --- detection at discovery ---
 
 
-def _exchange(url: str, method: str = "GET", link: str | None = None) -> CapturedExchange:
+def _exchange(
+    url: str, method: str = "GET", link: str | None = None, body: object = None
+) -> CapturedExchange:
     headers = [CapturedHeader(name="Link", value=link)] if link else []
     return CapturedExchange(
         request=CapturedRequest(method=method, url=url),
         response=CapturedResponse(
-            status=200, headers=headers, body='{"items": []}', content_type="application/json"
+            status=200,
+            headers=headers,
+            body=json.dumps(body or {"items": []}),
+            content_type="application/json",
         ),
     )
+
+
+_A = "http://shop.test/api/a"
+
+
+@pytest.mark.parametrize(
+    ("exchanges", "expected"),
+    [
+        (  # the pairing is in the capture, whatever the parameter is called
+            [
+                _exchange(f"{_A}?limit=5", body={"items": [], "next_cursor": "abc"}),
+                _exchange(f"{_A}?limit=5&since=abc", body={"items": [], "next_cursor": None}),
+            ],
+            {"style": "cursor", "param": "since", "field": "next_cursor", "confirmed": True},
+        ),
+        (
+            [
+                _exchange(_A, body={"pageInfo": {"endCursor": "Y3Vy", "hasNextPage": True}}),
+                _exchange(f"{_A}?after=Y3Vy", body={"pageInfo": {"hasNextPage": False}}),
+            ],
+            {"style": "cursor", "param": "after", "field": "pageInfo.endCursor", "confirmed": True},
+        ),
+        (
+            [
+                _exchange(_A, body={"items": [], "next": f"{_A}?cursor=zz&limit=5"}),
+                _exchange(f"{_A}?limit=5&cursor=zz"),
+            ],
+            {"style": "cursor", "field": "next", "confirmed": True},
+        ),
+        (  # the token was used BEFORE the response that carries it: no pairing shown
+            [
+                _exchange(f"{_A}?since=abc"),
+                _exchange(_A, body={"items": [], "next_cursor": "abc"}),
+            ],
+            None,
+        ),
+        (  # one exchange, both names known: recorded, marked unconfirmed
+            [_exchange(f"{_A}?cursor=", body={"items": [], "nextPageToken": "t1"})],
+            {"style": "cursor", "param": "cursor", "field": "nextPageToken", "confirmed": False},
+        ),
+        (
+            [_exchange(_A, body={"items": [], "paging": {"next": f"{_A}?after=q"}})],
+            {"style": "cursor", "field": "paging.next", "confirmed": False},
+        ),
+        # a name on one side only is not evidence
+        ([_exchange(_A, body={"items": [], "next_cursor": "abc"})], None),
+        ([_exchange(f"{_A}?cursor=abc")], None),
+        ([_exchange(f"{_A}?cursor=abc", body={"items": [], "cursor": {"x": 1}})], None),
+        (
+            [_exchange(f"{_A}?cursor=a", method="POST", body={"items": [], "next_cursor": "b"})],
+            None,
+        ),
+    ],
+)
+def test_analyzer_records_a_cursor_hint_only_on_evidence(
+    exchanges: list[CapturedExchange], expected: dict | None
+) -> None:
+    (endpoint,) = TrafficAnalyzer(exchanges).extract_endpoints()
+    assert endpoint.pagination == expected
 
 
 @pytest.mark.parametrize(
