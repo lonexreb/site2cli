@@ -112,12 +112,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1039 unit/integration tests (no network)
+pytest                    # 1063 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1045 tests (1039 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1069 tests (1063 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -185,6 +185,9 @@ pytest -v                 # Verbose output
 - `test_graphql_operations.py` — One action per GraphQL operation; queries retryable, mutations never
 - `test_response_shape.py` — Response shape recorded for large and body-less captures (real Chromium, skips if absent)
 - `test_string_path_params.py` — String path parameters inferred from one capture; sibling resources stay separate
+- `test_quiet_wait.py` — Capture stops when the network is quiet (real Chromium, skips if absent)
+- `test_a11y_real_browser.py` — Accessibility tree and indexed actions against a real page
+- `test_webmcp_discovery.py` — Listing tools a page declares via WebMCP (`discover --webmcp`)
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 
