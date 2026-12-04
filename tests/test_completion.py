@@ -110,6 +110,7 @@ def test_site_argument_completes_to_registry_keys(registry: SiteRegistry) -> Non
         "auth header list",
         "auth header remove",
         "mcp generate",
+        "generate tests",
         "mcp serve",
         "health check",
         "health repair",
