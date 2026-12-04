@@ -324,7 +324,12 @@ class TrafficAnalyzer:
         return _detect_auth_type(self.exchanges)
 
     async def analyze_with_llm(self, endpoints: list[EndpointInfo]) -> list[EndpointInfo]:
-        """Use LLM to enhance endpoint descriptions and parameter info."""
+        """Use LLM to enhance endpoint descriptions and parameter info.
+
+        The tokens this call spent are left in ``self.llm_usage`` (zeros when
+        no LLM was reached) for the caller to record.
+        """
+        self.llm_usage = {"input_tokens": 0, "output_tokens": 0}
         config = get_config()
         try:
             import anthropic
@@ -365,6 +370,8 @@ Respond with ONLY the JSON array, no other text."""
                 max_tokens=config.llm.max_tokens,
                 messages=[{"role": "user", "content": prompt}],
             )
+            for key in self.llm_usage:
+                self.llm_usage[key] = int(getattr(getattr(response, "usage", None), key, 0) or 0)
             text = response.content[0].text
             # Extract JSON from response
             json_match = re.search(r"\[.*\]", text, re.DOTALL)

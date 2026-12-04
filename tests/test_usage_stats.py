@@ -17,7 +17,18 @@ from typer.testing import CliRunner
 
 from site2cli import cli
 from site2cli.config import get_config, reset_config
-from site2cli.models import EndpointInfo, SiteAction, SiteEntry, Tier
+from site2cli.discovery.analyzer import TrafficAnalyzer
+from site2cli.discovery.capture import TrafficCapture
+from site2cli.discovery.trace import save_trace
+from site2cli.models import (
+    CapturedExchange,
+    CapturedRequest,
+    CapturedResponse,
+    EndpointInfo,
+    SiteAction,
+    SiteEntry,
+    Tier,
+)
 from site2cli.registry import SiteRegistry
 from site2cli.router import Router
 from site2cli.tiers.browser_explorer import BrowserExplorer
@@ -219,6 +230,9 @@ def cli_registry(tmp_path, monkeypatch):
     reg.record_metric("shop.test:7780", "list", "api", "http", "forbidden", 50)
     reg.record_metric("shop.test:7780", "list", "browser", "browser", "success", 900, 500, 20)
     reg.record_metric("other.test", "get", "api", "http", "success", 5)
+    # Discover runs that used an LLM: reported apart, never as attempts.
+    reg.record_metric("shop.test:7780", "(discover)", "discovery", "", "success", 16000, 900, 80)
+    reg.record_metric("other.test", "(discover)", "discovery", "", "failed", 20000, 100, 5)
     reg.close()
     yield
     reset_config()
@@ -234,6 +248,8 @@ def test_stats_json_all_sites(cli_registry):
     assert data["median_latency_ms"] == {"api": 20, "browser": 900}
     assert (data["llm_input_tokens"], data["llm_output_tokens"]) == (500, 20)
     assert (data["successes_without_llm"], data["successes"]) == (3, 4)
+    assert data["discovery_llm_runs"] == 2
+    assert (data["discovery_llm_input_tokens"], data["discovery_llm_output_tokens"]) == (1000, 85)
 
 
 def test_stats_json_for_one_site_resolves_a_bare_host(cli_registry):
@@ -243,6 +259,8 @@ def test_stats_json_for_one_site_resolves_a_bare_host(cli_registry):
     assert data["site"] == "shop.test:7780" and data["attempts"] == 4
     assert data["median_latency_ms"]["api"] == 30
     assert (data["successes_without_llm"], data["successes"]) == (2, 3)
+    assert (data["llm_input_tokens"], data["llm_output_tokens"]) == (500, 20)
+    assert (data["discovery_llm_runs"], data["discovery_llm_input_tokens"]) == (1, 900)
 
 
 def test_stats_text_output(cli_registry):
@@ -250,8 +268,11 @@ def test_stats_text_output(cli_registry):
     assert result.exit_code == 0
     assert "Attempts: 5" in result.output
     assert "Successes without an LLM: 3 of 4" in result.output
-    assert "500 in, 20 out" in result.output
+    assert "LLM tokens in runs: 500 in, 20 out" in result.output
+    assert "LLM tokens in discovery: 1000 in, 85 out" in result.output
+    assert "discover runs that used an LLM: 2" in result.output
     assert "forbidden" in result.output and "browser" in result.output
+    assert "discovery" not in result.output.split("By tier")[1]  # not a tier of attempts
 
     one = CliRunner().invoke(cli.app, ["stats", "other.test"])
     assert one.exit_code == 0 and "Attempts: 1" in one.output
@@ -277,3 +298,158 @@ def test_stats_site_argument_completes_site_keys(cli_registry):
     )
     assert result.exit_code == 0, result.output
     assert "other.test" in result.output and "shop.test" not in result.output
+
+
+# --- LLM tokens spent by `discover` ---
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    reset_config()
+    yield tmp_path
+    reset_config()
+
+
+def _fake_llm(monkeypatch, reply: str = "[]", fail: bool = False) -> None:
+    """An `anthropic` module whose client answers `reply` and reports 300/40 tokens."""
+
+    class _Messages:
+        def create(self, **kwargs: object) -> object:
+            if fail:
+                raise RuntimeError("401 invalid x-api-key")
+            return types.SimpleNamespace(
+                content=[types.SimpleNamespace(text=reply)],
+                usage=types.SimpleNamespace(input_tokens=300, output_tokens=40),
+            )
+
+    fake = types.ModuleType("anthropic")
+    fake.Anthropic = lambda **kw: types.SimpleNamespace(messages=_Messages())  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "anthropic", fake)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+
+def _exchange() -> CapturedExchange:
+    return CapturedExchange(
+        request=CapturedRequest(method="GET", url="http://shop.test:7780/api/items?page=1"),
+        response=CapturedResponse(
+            status=200, body='{"items": [1]}', content_type="application/json"
+        ),
+    )
+
+
+def _discover(data_dir, *flags: str):
+    trace = save_trace([_exchange()], data_dir / "trace.json")
+    args = ["discover", "http://shop.test:7780/app", "--replay", str(trace), *flags]
+    return CliRunner().invoke(cli.app, args)
+
+
+def _metric_rows() -> list[dict]:
+    reg = cli._get_registry()
+    try:
+        return _rows(reg)
+    finally:
+        reg.close()
+
+
+def test_discover_enhance_pass_writes_one_discovery_row(data_dir, monkeypatch):
+    _fake_llm(monkeypatch, '[{"index": 0, "description": "List items"}]')
+    result = _discover(data_dir)
+    assert result.exit_code == 0, result.output
+    assert "List items" in result.output  # the faked LLM reply was really used
+
+    (row,) = _metric_rows()
+    assert (row["site"], row["action"]) == ("shop.test:7780", "(discover)")
+    assert row["tier"] == "discovery"
+    assert (row["outcome"], row["transport"]) == ("success", "")
+    assert (row["input_tokens"], row["output_tokens"]) == (300, 40)
+    assert isinstance(row["latency_ms"], int) and row["latency_ms"] >= 0
+
+    data = json.loads(CliRunner().invoke(cli.app, ["stats", "shop.test", "--json"]).stdout)
+    assert (data["attempts"], data["successes"], data["successes_without_llm"]) == (0, 0, 0)
+    assert data["by_tier"] == {} and data["by_outcome"] == {}
+    assert (data["llm_input_tokens"], data["llm_output_tokens"]) == (0, 0)
+    assert data["discovery_llm_runs"] == 1
+    assert (data["discovery_llm_input_tokens"], data["discovery_llm_output_tokens"]) == (300, 40)
+
+    text = CliRunner().invoke(cli.app, ["stats"])
+    assert text.exit_code == 0 and "Attempts: 0" in text.output
+    assert "LLM tokens in discovery: 300 in, 40 out" in text.output
+
+
+def test_discover_without_an_llm_writes_no_row(data_dir, monkeypatch):
+    _fake_llm(monkeypatch)
+    assert _discover(data_dir, "--no-enhance").exit_code == 0
+    assert _metric_rows() == []
+    # Enhance asked for, but the LLM call failed: no tokens, so nothing to record.
+    _fake_llm(monkeypatch, fail=True)
+    assert _discover(data_dir).exit_code == 0
+    assert _metric_rows() == []
+    assert "No runs recorded yet" in CliRunner().invoke(cli.app, ["stats"]).output
+
+
+def test_discover_action_tokens_are_added_to_the_enhance_pass(data_dir, monkeypatch):
+    _fake_llm(monkeypatch)
+
+    async def explore(self: object, url: str, goal: str) -> dict:
+        return {"exchanges": [_exchange()], "llm_usage": {"input_tokens": 1000, "output_tokens": 9}}
+
+    monkeypatch.setattr(BrowserExplorer, "explore", explore)
+    result = CliRunner().invoke(
+        cli.app, ["discover", "http://shop.test:7780/app", "--action", "list the items"]
+    )
+    assert result.exit_code == 0, result.output
+    (row,) = _metric_rows()  # one row per run, not one per LLM user
+    assert (row["tier"], row["outcome"]) == ("discovery", "success")
+    assert (row["input_tokens"], row["output_tokens"]) == (1300, 49)
+    assert "list the items" not in json.dumps(row)  # the goal is free text: not stored
+
+
+def test_discover_action_that_captures_nothing_records_a_failed_run(data_dir, monkeypatch):
+    async def explore(self: object, url: str, goal: str) -> dict:
+        return {"exchanges": [], "llm_usage": {"input_tokens": 700, "output_tokens": 3}}
+
+    monkeypatch.setattr(BrowserExplorer, "explore", explore)
+    result = CliRunner().invoke(
+        cli.app, ["discover", "http://shop.test:7780/app", "--action", "x", "--no-enhance"]
+    )
+    assert result.exit_code == 1 and "No API traffic captured" in result.output
+    (row,) = _metric_rows()
+    assert (row["tier"], row["outcome"], row["input_tokens"]) == ("discovery", "failed", 700)
+
+
+def test_discover_survives_a_metrics_write_failure(data_dir, monkeypatch):
+    _fake_llm(monkeypatch)
+
+    def broken(*a: object, **k: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(SiteRegistry, "record_metric", broken)
+    result = _discover(data_dir)
+    assert result.exit_code == 0, result.output
+    assert "Discovered 1 capabilities" in result.output
+
+
+async def test_explore_hands_back_the_tokens_its_llm_loop_spent(monkeypatch):
+    async def capture_page_traffic(self: object, url: str, interaction_callback=None, **k):
+        await interaction_callback(object())
+        return []
+
+    async def loop(self: object, page: object, goal: str) -> dict:
+        return {"outcome": "failed", "llm_usage": {"input_tokens": 120, "output_tokens": 6}}
+
+    monkeypatch.setattr(TrafficCapture, "capture_page_traffic", capture_page_traffic)
+    monkeypatch.setattr(BrowserExplorer, "_llm_driven_interaction", loop)
+    result = await BrowserExplorer().explore("http://local.test/", "goal")
+    assert result["llm_usage"] == {"input_tokens": 120, "output_tokens": 6}
+
+
+async def test_analyzer_leaves_token_usage_as_data(monkeypatch):
+    _fake_llm(monkeypatch)
+    analyzer = TrafficAnalyzer([_exchange()])
+    endpoints = analyzer.extract_endpoints()
+    await analyzer.analyze_with_llm(endpoints)
+    assert analyzer.llm_usage == {"input_tokens": 300, "output_tokens": 40}
+    _fake_llm(monkeypatch, fail=True)
+    await analyzer.analyze_with_llm(endpoints)  # set per call, not accumulated
+    assert analyzer.llm_usage == {"input_tokens": 0, "output_tokens": 0}

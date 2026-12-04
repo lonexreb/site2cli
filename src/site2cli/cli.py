@@ -7,6 +7,7 @@ import atexit
 import contextvars
 import json
 import re
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlparse
@@ -160,6 +161,35 @@ def _run_async(coro):
             # Carry context variables (e.g. --header values) into the worker thread.
             return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result()
     return loop.run_until_complete(coro)
+
+
+def _record_discovery_tokens(
+    registry: SiteRegistry, domain: str, usage: dict[str, int], outcome: str, started: float
+) -> None:
+    """Store the LLM tokens one discover run spent, as one metrics row (issue #21).
+
+    No row when no tokens were spent: without an LLM there is nothing to count.
+    ponytail: a run that raises between the LLM call and its end writes no row,
+    and tokens spent inside a daemon session (--session with --action) are not
+    seen here. Upgrade: write from a try/finally, and return usage from the daemon.
+    """
+    if not usage["input_tokens"] + usage["output_tokens"]:
+        return
+    try:
+        from site2cli.registry import DISCOVERY_TIER
+
+        registry.record_metric(
+            domain,
+            "(discover)",
+            DISCOVERY_TIER,
+            "",
+            outcome,
+            int((time.monotonic() - started) * 1000),
+            usage["input_tokens"],
+            usage["output_tokens"],
+        )
+    except Exception:
+        pass  # bookkeeping, as in Router._record_metric: never fail the discovery it describes
 
 
 def _print_capture_stats(stats: CaptureStats) -> None:
@@ -450,6 +480,8 @@ def discover(
         return
 
     console.print(f"[bold]Discovering APIs for[/bold] {domain}...")
+    started = time.monotonic()
+    llm_usage = {"input_tokens": 0, "output_tokens": 0}  # --action steps plus the enhance pass
 
     if session and not replay:
         # Capture inside the daemon's session, then continue from its trace.
@@ -490,6 +522,8 @@ def discover(
 
                 explorer = BrowserExplorer()
                 result = await explorer.explore(url, goal)
+                for key in llm_usage:
+                    llm_usage[key] += int((result.get("llm_usage") or {}).get(key) or 0)
                 return result.get("exchanges", []), result.get("stats")
             else:
                 kept = await capture.capture_page_traffic(
@@ -536,6 +570,7 @@ def discover(
                 " The site may not use XHR/Fetch APIs."
             )
         console.print("Try with --action to specify what to do on the site.")
+        _record_discovery_tokens(registry, domain, llm_usage, "failed", started)
         raise typer.Exit(1)
 
     console.print(f"  Captured [bold]{len(api_exchanges)}[/bold] API requests")
@@ -551,6 +586,8 @@ def discover(
     if enhance and endpoints:
         with console.status("[bold green]Enhancing with LLM analysis..."):
             endpoints = _run_async(analyzer.analyze_with_llm(endpoints))
+        for key in llm_usage:
+            llm_usage[key] += analyzer.llm_usage[key]
 
     # Step 3b: merge with what earlier runs on this site already know (#46).
     # Done here rather than in the registry because the spec and both clients
@@ -642,6 +679,7 @@ def discover(
     if previous:
         site.discovered_at = previous.discovered_at
     registry.add_site(site)
+    _record_discovery_tokens(registry, domain, llm_usage, "success", started)
 
     # Summary
     console.print()
@@ -1555,6 +1593,9 @@ def stats(
 ) -> None:
     """Show usage metrics recorded by `run`: attempts, tiers, outcomes, latency, LLM tokens.
 
+    LLM tokens spent by `discover` (the enhance pass and --action exploration)
+    are listed apart and are not attempts.
+
     One attempt is one tier trying one action, so a run that falls back from the
     API tier to the browser counts as two. Calls rejected for invalid arguments
     are not attempts. "Successes without an LLM" counts successful attempts that
@@ -1574,16 +1615,18 @@ def stats(
         # site that still has recorded attempts can be read.
         key = candidates[0] if candidates else site
     summary = registry.metrics_summary(key)
-    if site is not None and not candidates and not summary["attempts"]:
+    recorded = summary["attempts"] + summary["discovery_llm_runs"]
+    if site is not None and not candidates and not recorded:
         console.print(f"[red]Site {escape(site)} not found.[/red]")
         raise typer.Exit(1)
 
     if json_output:
         print(json.dumps(summary, indent=2))  # plain print: Rich wraps and eats brackets
         return
-    if not summary["attempts"]:
+    if not recorded:
         console.print(
-            "[yellow]No runs recorded yet.[/yellow] Metrics are written by `site2cli run`."
+            "[yellow]No runs recorded yet.[/yellow] Metrics are written by `site2cli run`"
+            " and by a `site2cli discover` that used an LLM."
         )
         return
 
@@ -1594,8 +1637,16 @@ def stats(
         f" of {summary['successes']} successful attempts"
     )
     console.print(
-        f"  LLM tokens: {summary['llm_input_tokens']} in, {summary['llm_output_tokens']} out"
+        f"  LLM tokens in runs: {summary['llm_input_tokens']} in,"
+        f" {summary['llm_output_tokens']} out"
     )
+    console.print(
+        f"  LLM tokens in discovery: {summary['discovery_llm_input_tokens']} in,"
+        f" {summary['discovery_llm_output_tokens']} out"
+        f" (discover runs that used an LLM: {summary['discovery_llm_runs']})"
+    )
+    if not summary["attempts"]:
+        return
     tiers = Table(title="By tier")
     tiers.add_column("Tier", style="bold")
     tiers.add_column("Attempts")
@@ -2243,6 +2294,55 @@ def mcp_generate(
     save_mcp_server(code, output_path)
     console.print(f"[green]MCP server generated at {output_path}[/green]")
     console.print(f"\nRun it with: python {output_path}")
+
+
+generate_app = typer.Typer(help="Generate code for a discovered site")
+app.add_typer(generate_app, name="generate")
+
+
+@generate_app.command("tests")
+def generate_tests(
+    domain: str = typer.Argument(
+        help="Site to generate client tests for", autocompletion=_complete_site
+    ),
+    output: Optional[str] = typer.Option(
+        None, "--output", "-o", help="Output file path (default: next to the client)"
+    ),
+) -> None:
+    """Generate a pytest file for a discovered site's Python client.
+
+    The file sends nothing unless SITE2CLI_LIVE=1 is set, and never calls a
+    non-read (POST, PUT, DELETE...) endpoint.
+    """
+    from site2cli.generators.test_gen import LIVE_ENV, generate_test_code, save_tests
+
+    registry = _get_registry()
+    site = registry.get_site(domain)
+    if not site:
+        console.print(
+            f"[red]Site {domain} not found.[/red]"
+            f" Run `site2cli discover {domain}` first."
+        )
+        raise typer.Exit(1)
+
+    client_path = Path(site.client_module_path) if site.client_module_path else None
+    if not client_path or not client_path.exists():
+        console.print(
+            "[red]No generated client found for this site.[/red]"
+            f" Re-run `site2cli discover {domain}` to regenerate it."
+        )
+        raise typer.Exit(1)
+    if not any(a.endpoint for a in site.actions):
+        console.print("[red]This site has no API actions to test.[/red]")
+        raise typer.Exit(1)
+
+    output_path = Path(output) if output else client_path.with_name(f"test_{client_path.name}")
+    save_tests(generate_test_code(site, client_path, output_path), output_path)
+    console.print(f"[green]Tests generated at {output_path}[/green]")
+    console.print(
+        f"\nRun offline checks: pytest {output_path}"
+        f"\nAlso call read-only endpoints: {LIVE_ENV}=1 pytest {output_path}"
+    )
 
 
 @mcp_app.command("serve")
