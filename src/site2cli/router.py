@@ -11,10 +11,10 @@ from site2cli.har import HarRecorder
 from site2cli.models import SiteAction, SiteEntry, Tier, Transport
 from site2cli.outcome import (
     REJECTED,
-    SAFE_METHODS,
     Outcome,
     TierUnavailableError,
     failure,
+    is_replay_safe,
     outcome_of,
 )
 from site2cli.registry import SiteRegistry, site_key
@@ -267,7 +267,7 @@ def _may_use_direct_http(action: SiteAction) -> bool:
         return False
     if action.transport is Transport.HTTP_VERIFIED:
         return True
-    return action.endpoint.method.upper() in SAFE_METHODS
+    return is_replay_safe(action.endpoint)
 
 
 def _normalize_action_name(name: str) -> str:
@@ -326,9 +326,13 @@ def _may_try_next_tier(
     """
     if outcome is Outcome.RATE_LIMITED:
         return False
-    if result.get("dispatched") is False or (tier is Tier.API and outcome in REJECTED):
+    if result.get("dispatched") is False:
         return True
-    return action.endpoint is not None and action.endpoint.method.upper() in SAFE_METHODS
+    if action.endpoint is not None and is_replay_safe(action.endpoint):
+        return True
+    # A rejection read from a GraphQL 200 body is marked for review when the
+    # operation is a mutation: part of it may have run (issue #8).
+    return tier is Tier.API and outcome in REJECTED and not result.get("requires_review")
 
 
 def _report(failures: list[dict]) -> dict:

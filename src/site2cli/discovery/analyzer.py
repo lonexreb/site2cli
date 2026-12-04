@@ -7,6 +7,7 @@ import re
 from urllib.parse import parse_qs, urlparse
 
 from site2cli.config import get_config
+from site2cli.graphql import graphql_calls
 from site2cli.models import (
     AuthType,
     CapturedExchange,
@@ -146,6 +147,8 @@ class TrafficAnalyzer:
             return self._grouped
         groups: dict[str, list[CapturedExchange]] = {}
         for ex in self.exchanges:
+            if graphql_calls(ex):
+                continue  # one endpoint per operation: see _graphql_endpoints
             parsed = urlparse(ex.request.url)
             norm_path = _normalize_path(parsed.path)
             key = f"{ex.request.method} {norm_path}"
@@ -259,7 +262,63 @@ class TrafficAnalyzer:
                     ),
                 )
             )
-        return endpoints
+        return endpoints + self._graphql_endpoints()
+
+    def _graphql_endpoints(self) -> list[EndpointInfo]:
+        """One endpoint per GraphQL operation seen, in first-seen order (issue #8).
+
+        The operation's variables become body parameters and the ``data`` object
+        of its own response becomes the response example, so the shape check
+        works per operation.
+        """
+        # ponytail: only variables present in a captured `variables` object are
+        # exposed, top level only (a nested input object is one JSON value), none
+        # marked required, typed by their example. Reading the document's variable
+        # definitions, or the schema, is the upgrade. The first document seen for
+        # an operation name is the one stored.
+        found: dict[tuple[str, str], EndpointInfo] = {}
+        for ex in self.exchanges:
+            for call in graphql_calls(ex):
+                # The path is kept literal: a "{id}" placeholder could not be filled.
+                path = urlparse(ex.request.url).path
+                endpoint = found.get((path, call.key))
+                if endpoint is None:
+                    endpoint = found[(path, call.key)] = EndpointInfo(
+                        method="POST",
+                        path_pattern=path,
+                        description=f"GraphQL {call.operation_type} {call.key}",
+                        request_content_type="application/json",
+                        response_content_type=ex.response.content_type,
+                        auth_required=any(
+                            h.name.lower() in ("authorization", "x-api-key", "cookie")
+                            for h in ex.request.headers
+                        ),
+                        graphql={
+                            "key": call.key,
+                            "operation_type": call.operation_type,
+                            "operation_name": call.operation_name,
+                            "query": call.query,
+                        },
+                    )
+                known = {p.name for p in endpoint.parameters}
+                for name, value in call.variables.items():
+                    if name in known:
+                        continue
+                    kind = _infer_json_schema(value).get("type", "string")
+                    endpoint.parameters.append(
+                        ParameterInfo(
+                            name=name,
+                            location="body",
+                            param_type="string" if kind == "null" else kind,
+                            example=value if isinstance(value, str) else json.dumps(value),
+                        )
+                    )
+                data = call.response.get("data") if isinstance(call.response, dict) else None
+                if endpoint.response_schema is None and isinstance(data, dict):
+                    endpoint.response_schema = _infer_json_schema(data)
+                    if len(json.dumps(data)) < 5000:
+                        endpoint.example_response = data
+        return list(found.values())
 
     def detect_auth(self) -> AuthType:
         return _detect_auth_type(self.exchanges)

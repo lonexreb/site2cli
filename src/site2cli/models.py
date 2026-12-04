@@ -139,6 +139,11 @@ class EndpointInfo(BaseModel):
     # {"style": "page" | "offset", "param": "<query parameter>", "size_param": "<if seen>"}
     # or {"style": "link"} for an RFC 8288 `Link: <...>; rel="next"` response header.
     pagination: dict | None = None
+    # Set for one GraphQL operation seen in captured traffic (issue #8). The document
+    # is sent as captured; the endpoint's body parameters are its variables:
+    # {"key": "<operation name or anon_<hash>>", "operation_type": "query" | "mutation" |
+    #  "subscription", "operation_name": "<name>" | None, "query": "<document>"}.
+    graphql: dict | None = None
 
 
 class DiscoveredAPI(BaseModel):

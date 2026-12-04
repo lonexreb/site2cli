@@ -10,8 +10,12 @@ from __future__ import annotations
 import math
 from email.utils import parsedate_to_datetime
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import httpx
+
+if TYPE_CHECKING:
+    from site2cli.models import EndpointInfo
 
 
 class Outcome(str, Enum):
@@ -31,6 +35,17 @@ class Outcome(str, Enum):
 REJECTED = frozenset({Outcome.AUTH_REQUIRED, Outcome.FORBIDDEN, Outcome.CHALLENGE})
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def is_replay_safe(endpoint: EndpointInfo) -> bool:
+    """Whether sending this endpoint's request again cannot repeat a side effect.
+
+    The HTTP method decides, except for GraphQL (issue #8), where every
+    operation is a POST: a ``query`` is a read, a ``mutation`` is a write.
+    """
+    if endpoint.graphql is not None:
+        return endpoint.graphql.get("operation_type") == "query"
+    return endpoint.method.upper() in SAFE_METHODS
 
 # Markup that only appears on interstitial challenge pages. Prose that merely
 # mentions "captcha" must not match, so these are widget/script identifiers.
