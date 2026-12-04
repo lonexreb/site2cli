@@ -137,6 +137,7 @@ class BrowserExplorer:
         # Only an explicit "done" from the agent counts as completion; an LLM
         # error, an unparseable reply or running out of steps does not.
         outcome = "failed"
+        a11y_error = ""  # why the [@N] element listing was not offered, if it was not
 
         # Step 0: Page preparation — cookie banners and auth detection
         try:
@@ -187,8 +188,11 @@ class BrowserExplorer:
                 if a11y_nodes:
                     page_elements_str = format_a11y_for_llm(a11y_nodes)
                     use_a11y = True
-            except Exception:
-                pass
+            except Exception as exc:
+                from site2cli.browser.a11y import warn_a11y_unavailable
+
+                warn_a11y_unavailable("browser exploration", exc)
+                a11y_error = f"{type(exc).__name__}: {exc}"[:300]
 
             if not use_a11y:
                 visible_text = await page.evaluate("""() => {
@@ -388,15 +392,14 @@ Respond with ONLY the JSON object."""
                 idx = instruction.get("index")
                 if idx is not None and a11y_nodes:
                     try:
-                        from site2cli.browser.a11y import get_node_by_index
+                        from site2cli.browser.a11y import get_node_by_index, locator_for_node
                         from site2cli.browser.retry import with_retry
 
                         target = get_node_by_index(a11y_nodes, int(idx))
                         if target:
+                            element = await locator_for_node(page, target)
                             await with_retry(
-                                lambda: page.get_by_role(
-                                    target.role, name=target.name
-                                ).first.click(timeout=5000),
+                                lambda: element.click(timeout=5000),
                                 retries=config.browser.action_retries,
                                 delay_ms=config.browser.retry_delay_ms,
                             )
@@ -410,15 +413,14 @@ Respond with ONLY the JSON object."""
                 value = instruction.get("value", "")
                 if idx is not None and a11y_nodes:
                     try:
-                        from site2cli.browser.a11y import get_node_by_index
+                        from site2cli.browser.a11y import get_node_by_index, locator_for_node
                         from site2cli.browser.retry import with_retry
 
                         target = get_node_by_index(a11y_nodes, int(idx))
                         if target:
+                            element = await locator_for_node(page, target)
                             await with_retry(
-                                lambda: page.get_by_role(
-                                    target.role, name=target.name
-                                ).first.fill(value),
+                                lambda: element.fill(value),
                                 retries=config.browser.action_retries,
                                 delay_ms=config.browser.retry_delay_ms,
                             )
@@ -446,6 +448,8 @@ Respond with ONLY the JSON object."""
             "outcome": outcome,
             "llm_usage": usage,  # the router stores this in the metrics table
         }
+        if a11y_error:
+            result["a11y_unavailable"] = a11y_error
         if outcome != "success":
             result["error"] = result_data.get("error") or "Browser agent did not reach the goal"
         return result
