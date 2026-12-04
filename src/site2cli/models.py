@@ -91,6 +91,9 @@ class PageVisit(BaseModel):
     seen: int = 0
     kept: int = 0
     auth_page: str | None = None
+    waited_seconds: float = 0.0  # time spent waiting for traffic after the load
+    # Why the wait ended: "quiet", "max" or "fixed"; None when a callback drove the page.
+    wait_stopped: str | None = None
 
 
 class WebSocketInfo(BaseModel):

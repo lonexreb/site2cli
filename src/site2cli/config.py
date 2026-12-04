@@ -125,6 +125,20 @@ class StreamConfig(BaseModel):
     max_seconds: float = 10.0  # time spent reading after the response headers arrived
 
 
+class CaptureWaitConfig(BaseModel):
+    """How long ``discover`` stays on a page after it loads (issue #100).
+
+    The wait ends once no request has started for ``quiet_seconds`` and none is
+    in flight, but not before ``min_seconds`` and not after the caller's maximum.
+    A call the page makes later than that is not captured: use ``discover --wait``.
+    """
+
+    min_seconds: float = 3.0  # catches a call fired by a short timer after load
+    quiet_seconds: float = 1.5  # no request started for this long
+    # A request in flight longer than this (a long-poll) no longer holds the wait.
+    long_request_seconds: float = 5.0
+
+
 class SpecHistoryConfig(BaseModel):
     """How many spec snapshots ``sites history`` keeps per site."""
 
@@ -162,6 +176,7 @@ class Config(BaseModel):
     pagination: PaginationConfig = Field(default_factory=PaginationConfig)
     stream: StreamConfig = Field(default_factory=StreamConfig)
     spec_history: SpecHistoryConfig = Field(default_factory=SpecHistoryConfig)
+    capture_wait: CaptureWaitConfig = Field(default_factory=CaptureWaitConfig)
     crawl: CrawlConfig = Field(default_factory=CrawlConfig)
     monitor: MonitorConfig = Field(default_factory=MonitorConfig)
     log_level: str = "INFO"
