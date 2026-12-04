@@ -255,6 +255,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   one stopped after three tool calls. Tell a new agent what the figure measures.
 - Two branches adding the same helper conflict in every file that uses it; when parallel work
   must share a seam, land one first and have the other adopt it.
+- An agent cut off by a network outage left its work uncommitted in its worktree; resuming it
+  (rather than starting over) finished the task in one step. Check the worktree before relaunching.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -310,8 +312,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   agents were driving browsers on the same machine; five consecutive full runs on the idle
   machine afterwards all passed (1094 each). Most likely a timing assertion in a real-browser
   test under load, but the test was never named, so it stays open.
-- Page and form actions: one path cannot hold both kinds, and `--har` redacts a non-secret
-  `Referer` given with `-H` (#115); no action reads JSON embedded in page scripts (product
-  material). A form action reads only controls inside a `<form>`; forms built
+- Page and form actions: a path can now hold one action per kind, and `--har` records standard
+  non-credential headers given with `-H` (#117); no action reads JSON embedded in page scripts
+  (product material). A form action reads only controls inside a `<form>`; forms built
   by JavaScript (the product edit page) yield nothing. A page can hold only one kind of HTML
   action. The direct-API tier does not follow redirects, so a page action's URL is the one asked.
