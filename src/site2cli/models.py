@@ -272,6 +272,7 @@ class WorkflowStep(BaseModel):
     url: str | None = None
     description: str = ""
     parameterized: bool = False  # If True, value is a template like "{departure_city}"
+    may_write: bool = False  # cached Tier 1 step that may submit or change something
 
 
 class RecordedWorkflow(BaseModel):
@@ -285,6 +286,13 @@ class RecordedWorkflow(BaseModel):
     recorded_at: datetime = Field(default_factory=datetime.utcnow)
     replay_count: int = 0
     success_count: int = 0
+    # Set when the steps were remembered from an LLM-driven run (issue #16).
+    # These live in the workflow file the router replays, not in the registry row.
+    auto_cached: bool = False
+    may_write: bool = False  # a replay may repeat a side effect; never re-run automatically
+    expect_path: str | None = None  # URL path the LLM accepted; "{param}" for arguments
+    extract: dict[str, str] = Field(default_factory=dict)  # result field -> selector
+    consecutive_failures: int = 0
 
 
 # --- MCP Tool models ---

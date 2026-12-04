@@ -94,6 +94,9 @@ class BrowserConfig(BaseModel):
     retry_delay_ms: int = 1000
     profile: str | None = None
     session: str | None = None
+    # Replays of remembered Tier 1 steps that may fail in a row before the
+    # steps are dropped and the action returns to the LLM-driven tier.
+    step_cache_max_failures: int = 2
 
 
 class RateLimitConfig(BaseModel):

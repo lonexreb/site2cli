@@ -917,6 +917,13 @@ def run(
         help="Repeat a paginated GET action until the collection ends (direct API only;"
         " bounded by pagination.max_pages / max_items; see \"pagination\" in the result)",
     ),
+    cache_steps: bool = typer.Option(
+        False,
+        "--cache-steps",
+        help="Remember the steps of an LLM-driven browser run even when they may submit or"
+        " change something (runs that only read are remembered without this); the next run"
+        " replays them with no LLM judging the page",
+    ),
     max_events: Optional[int] = typer.Option(
         None,
         "--max-events",
@@ -989,6 +996,7 @@ def run(
                 "params": param_dict,
                 "browser": _browser_options(not no_headless, profile, proxy),
                 "headers": headers,
+                "cache_steps": cache_steps,
             }
             if har:
                 # The run happens in the daemon, which this process cannot
@@ -999,6 +1007,8 @@ def run(
         else:
             try:
                 options = {"all_pages": True} if all_pages else {}
+                if cache_steps:
+                    options["cache_steps"] = True
                 result = _run_async(router.execute(domain, action, param_dict, **options))
             finally:
                 if recorder is not None:

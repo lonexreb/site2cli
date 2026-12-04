@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from contextvars import ContextVar
 
 from site2cli.browser.session import SessionError
 from site2cli.config import get_config
@@ -19,8 +20,13 @@ from site2cli.outcome import (
 )
 from site2cli.registry import SiteRegistry, site_key
 from site2cli.tiers.browser_explorer import BrowserExplorer
-from site2cli.tiers.cached_workflow import WorkflowPlayer, load_workflow
+from site2cli.tiers.cached_workflow import WorkflowPlayer, load_workflow, save_workflow
 from site2cli.tiers.direct_api import DirectAPIExecutor
+
+# Per-run notes for remembering Tier 1 steps (issue #16): whether writes may be
+# remembered and why remembered steps were not used. Per task, not on the
+# router, which the MCP server shares between calls.
+_step_cache_notes: ContextVar[dict] = ContextVar("site2cli_step_cache_notes")
 
 
 class Router:
@@ -40,6 +46,7 @@ class Router:
         params: dict,
         *,
         all_pages: bool = False,
+        cache_steps: bool = False,
     ) -> dict:
         """Execute an action using the best available tier.
 
@@ -49,6 +56,9 @@ class Router:
         With ``all_pages`` only the direct-API tier runs (no other tier can
         paginate). The whole walk is one ``run``: it counts as one success or
         one failure of the action, however many pages were fetched.
+
+        A successful LLM-driven browser run is remembered as a workflow when it
+        only read (issue #16); ``cache_steps`` also remembers one that may write.
         """
         site = self._registry.get_site(domain)
         if not site and all_pages:
@@ -81,6 +91,8 @@ class Router:
 
         # Try the action's current tier, then fall back
         failures: list[dict] = []
+        notes: dict = {"allow_writes": cache_steps, "refresh_reason": None}
+        _step_cache_notes.set(notes)
         browser_only = action.transport is Transport.BROWSER_REQUIRED
         tiers = _tier_fallback_order(action.tier)
         if all_pages:
@@ -121,6 +133,8 @@ class Router:
 
             outcome = outcome_of(result)
             self._record_metric(domain, action.name, tier, result, outcome, started)
+            if tier is Tier.WORKFLOW and result.get("cached_steps"):
+                self._note_replay(domain, action, outcome, result, notes)
             if tier is Tier.API:
                 self._record_http_evidence(domain, action, outcome)
             if outcome is Outcome.SUCCESS:
@@ -146,6 +160,7 @@ class Router:
         params: dict,
     ) -> dict:
         """Execute on a specific tier."""
+        notes = _step_cache_notes.get(None) or {}
         if tier == Tier.API and action.endpoint:
             return await self._direct_api.execute(site, action.endpoint, params)
 
@@ -156,18 +171,75 @@ class Router:
                     workflow = load_workflow(workflow_path)
                 except Exception as exc:
                     raise TierUnavailableError(f"Unreadable workflow: {exc}") from exc
+                if workflow.auto_cached and set(params) != {p.name for p in workflow.parameters}:
+                    # Remembered steps type exactly the arguments of the run they
+                    # came from; replaying them would drop or miss one silently.
+                    notes["refresh_reason"] = "the arguments differ from the remembered run"
+                    raise TierUnavailableError("Cached steps take other arguments")
                 result = await self._workflow_player.replay(
                     workflow, params, start_url=site.base_url
                 )
                 return {**result, "transport": "workflow"}
 
         elif tier == Tier.BROWSER:
-            result = await self._browser.execute_action(
-                site.base_url, action.name, params
+            from site2cli.tiers.step_cache import CacheRequest, cache_request
+
+            token = cache_request.set(
+                CacheRequest(
+                    site=site,
+                    action=action,
+                    known_read=action.endpoint is not None and is_replay_safe(action.endpoint),
+                    allow_writes=bool(notes.get("allow_writes")),
+                    refresh_reason=notes.get("refresh_reason"),
+                )
             )
+            try:
+                result = await self._browser.execute_action(site.base_url, action.name, params)
+            finally:
+                cache_request.reset(token)
             return {**result, "transport": "browser"}
 
         raise TierUnavailableError(f"Cannot execute on tier {tier}")
+
+    def _note_replay(
+        self, domain: str, action: SiteAction, outcome: Outcome, result: dict, notes: dict
+    ) -> None:
+        """Count how a replay of remembered Tier 1 steps went; drop them when they keep failing.
+
+        A login wall says the session is gone, not that the steps are wrong,
+        so it does not count against them.
+        """
+        from site2cli.tiers.step_cache import forget
+
+        path = self._config.workflows_dir / f"{action.workflow_id}.json"
+        try:
+            workflow = load_workflow(path)
+            if outcome is Outcome.SUCCESS:
+                if workflow.consecutive_failures:
+                    workflow.consecutive_failures = 0
+                    save_workflow(workflow, self._config.workflows_dir)
+                return
+            notes["refresh_reason"] = f"the remembered steps failed: {result.get('error')}"
+            if outcome is Outcome.AUTH_REQUIRED:
+                return
+            workflow.consecutive_failures += 1
+            limit = self._config.browser.step_cache_max_failures
+            if workflow.consecutive_failures < limit:
+                save_workflow(workflow, self._config.workflows_dir)
+                return
+            forget(self._registry, workflow.id)
+            tier = Tier.BROWSER if action.tier is Tier.WORKFLOW else action.tier
+            self._registry.set_action_workflow(domain, action.name, None, tier)
+            # The action object is reused by a fallback in this run.
+            action.workflow_id = None
+            result["cache"] = {
+                "status": "dropped",
+                "reason": f"the remembered steps failed {workflow.consecutive_failures} times"
+                f" in a row; the action is back on the LLM-driven tier",
+            }
+        except Exception:
+            # Bookkeeping, like metrics: it must not change the run's result.
+            pass
 
     async def _fallback_browser(
         self, domain: str, action_name: str, params: dict
