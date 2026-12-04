@@ -473,6 +473,13 @@ def discover(
         "'auto' (a table with named columns first, then the largest), a 1-based index, "
         "or a table id / class",
     ),
+    page: bool = typer.Option(
+        False,
+        "--page",
+        help="Register the page itself as an action instead of capturing traffic: a run "
+        "requests it as HTML and returns its title, final URL, main text and same-site links. "
+        "For a page with no table to read; not with --table",
+    ),
     wait: Optional[float] = typer.Option(
         None,
         "--wait",
@@ -508,11 +515,17 @@ def discover(
     ),
 ) -> None:
     """Discover API endpoints for a website by capturing network traffic."""
-    if webmcp and (session or action or replay or table is not None):
+    if page and table is not None:
+        console.print(
+            "[red]--page and --table cannot be combined:[/red]"
+            " one page is registered either as its table's rows or as the page itself."
+        )
+        raise typer.Exit(2)
+    if webmcp and (session or action or replay or table is not None or page):
         # None of these launch the capture browser this flag configures.
         console.print(
             "[red]--webmcp needs a fresh capture browser:[/red]"
-            " it cannot be combined with --session, --action, --replay or --table."
+            " it cannot be combined with --session, --action, --replay, --table or --page."
         )
         raise typer.Exit(2)
     if interactive or commands:
@@ -524,6 +537,7 @@ def discover(
                 (not interactive, "--commands is only read by --interactive."),
                 (replay, "--replay reads a saved trace: there is no live page to drive."),
                 (table is not None, "--table fetches the page over HTTP: there is no browser."),
+                (page, "--page fetches the page over HTTP: there is no browser."),
                 (action, "--action hands the page to the LLM; --interactive hands it to you."),
                 (session, "--session captures inside the daemon, which has no terminal."),
                 (len(urls) > 1, "it starts from one URL; use 'go URL' inside the session."),
@@ -606,19 +620,28 @@ def discover(
     if proxy:
         config.proxy.url = proxy
 
-    if table is not None:
+    if table is not None or page:
         # A server-rendered page makes no API call to capture (#50): fetch it
-        # over plain HTTP and register its table. No browser, spec or client.
+        # over plain HTTP and register its table, or with --page the page itself
+        # (#110). No browser, spec or client.
         from site2cli.discovery.table_actions import TableDiscoveryError, discover_table_action
 
         try:
-            added, data = _run_async(discover_table_action(registry, domain, base_url, url, table))
+            added, data = _run_async(
+                discover_table_action(registry, domain, base_url, url, table or "", page=page)
+            )
         except TableDiscoveryError as exc:
             console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
             raise typer.Exit(1)
+        found = (
+            f"title: {escape(data['title']) or '(none)'}; {len(data['text'])} characters of"
+            f" text, {len(data['links'])} same-site links"
+            if page
+            else f"{len(data['items'])} rows; columns: {escape(', '.join(data['columns']))}"
+        )
         console.print(
-            f"[bold green]Registered table action for {domain}:[/bold green] {added.name}"
-            f" ({len(data['items'])} rows; columns: {escape(', '.join(data['columns']))})",
+            f"[bold green]Registered {'page' if page else 'table'} action for {domain}:"
+            f"[/bold green] {added.name} ({found})",
             soft_wrap=True,
         )
         path_args = "".join(

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from site2cli.models import EndpointInfo
+from site2cli.models import EndpointInfo, is_html_action
 
 ADDED = "added"
 PARAM_ADDED = "param_added"
@@ -106,8 +106,8 @@ def diff_endpoints(
     changes += [
         EndpointChange(NOT_SEEN, *_key(ep), "known, not seen this run")
         for ep in known
-        # A table action is fetched from its page, never seen in captured traffic.
-        if _key(ep) not in this_run and not ep.html_table
+        # A table or page action is fetched from its page, never seen in captured traffic.
+        if _key(ep) not in this_run and not is_html_action(ep)
     ]
     return changes
 

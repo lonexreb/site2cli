@@ -16,12 +16,13 @@ import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers, get_config
+from site2cli.content.pages import page_result
 from site2cli.content.tables import _PASSWORD_FIELD, table_result
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
 from site2cli.discovery.spec_generator import make_operation_id
 from site2cli.graphql import graphql_result, request_body
 from site2cli.har import HarRecorder
-from site2cli.models import EndpointInfo, SiteEntry
+from site2cli.models import EndpointInfo, SiteEntry, is_html_action
 from site2cli.outcome import (
     Outcome,
     classify_exception,
@@ -71,12 +72,15 @@ class DirectAPIExecutor:
         """
         expects_json = _expects_json(endpoint)
 
-        if endpoint.html_table is not None:
-            # The rows are in the page's HTML: the generated client would call
-            # response.json() on it, so this is always the raw HTTP path (#50).
+        if is_html_action(endpoint):
+            # The answer is in the page's HTML: the generated client would call
+            # response.json() on it, so this is always the raw HTTP path (#50, #110).
             result = await self._execute_http(site, endpoint, params)
             if result.get("outcome") == Outcome.SUCCESS.value:
-                result = table_result(result, endpoint.html_table)
+                if endpoint.html_table is not None:
+                    result = table_result(result, endpoint.html_table)
+                else:
+                    result = page_result(result, endpoint.html_page or {})
             return result
 
         if endpoint.graphql is not None:
@@ -385,8 +389,8 @@ class DirectAPIExecutor:
             json_body = request_body(endpoint, body_params)
 
         headers = self._headers(site, expects_json)
-        if endpoint.html_table is not None:
-            # A table action wants the page itself: ask for HTML as a browser
+        if is_html_action(endpoint):
+            # A table or page action wants the page itself: ask for HTML as a browser
             # navigation does, rather than httpx's "*/*".
             headers.setdefault("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
         if endpoint.stream is not None:
@@ -429,6 +433,8 @@ class DirectAPIExecutor:
                     result = classify_response(
                         response, expects_json=expects_json, expected_keys=_expected_keys(endpoint)
                     )
+                if endpoint.html_page is not None:
+                    result = {**result, "url": str(response.url)}  # links resolve against it
                 return {**result, **self._transport("http")}
 
             # A stream that delivered events comes back as a success, so the
