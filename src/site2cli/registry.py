@@ -366,10 +366,19 @@ class SiteRegistry:
         not_seen: int = 0,
         breaking: list[str] | None = None,
     ) -> int:
-        """Append a spec snapshot for the exact site key ``domain``; return its number."""
-        # ponytail: history grows without bound, one full spec per changed
-        # discovery. Upgrade: keep the last N versions per site (delete older
-        # rows here), or store only a diff against the previous version.
+        """Append a spec snapshot for the exact site key ``domain``; return its number.
+
+        Older snapshots of that site are pruned in the same write: the newest
+        ``spec_history.max_versions`` stay, plus the most recent breaking one
+        when it is older than those. Numbers are never reused.
+        """
+        from site2cli.config import get_config
+
+        keep = max(1, get_config().spec_history.max_versions)
+        # ponytail: at most max_versions + 1 full specs per site, each stored
+        # whole. A site is pruned only when it gets a new version, and earlier
+        # breaking versions go with the rest. Upgrade: store a diff against the
+        # previous version, or keep every breaking version's summary row.
         # One statement picks the number and inserts, so two discovers of one
         # site cannot both take the same version.
         cursor = self.conn.execute(
@@ -389,10 +398,24 @@ class SiteRegistry:
                 domain,
             ),
         )
-        self.conn.commit()
-        return self.conn.execute(
+        # Read the number before committing: after it, another process may
+        # insert and prune this very row.
+        version = self.conn.execute(
             "SELECT version FROM spec_versions WHERE rowid = ?", (cursor.lastrowid,)
         ).fetchone()[0]
+        self.conn.execute(
+            """DELETE FROM spec_versions
+               WHERE site_domain = ?1
+                 AND version NOT IN (
+                     SELECT version FROM spec_versions WHERE site_domain = ?1
+                     ORDER BY version DESC LIMIT ?2)
+                 AND version IS NOT (
+                     SELECT MAX(version) FROM spec_versions
+                     WHERE site_domain = ?1 AND breaking_json != '[]')""",
+            (domain, keep),
+        )
+        self.conn.commit()
+        return version
 
     def list_spec_versions(self, domain: str) -> list[dict]:
         """Spec snapshots of the exact site key ``domain``, oldest first."""
