@@ -25,6 +25,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   a `discover` took 16.05 s, of which 15.00 s was a fixed wait and 0.31 s browser overhead; raw
   CDP would save about 0.15 s. The answer was "keep Playwright, remove the fixed wait" (#104).
   The claim in the issue ("capture is ~80% of the time") was true and pointed at the wrong cause.
+- **Read-only run of the remaining tasks: 4 of 13.** Retrieval 4 of 5; navigate 0 of 8, because
+  the data was reachable only as JSON grid calls and the scorer counts an HTML page request as
+  a navigation. Running totals on shop-admin, no LLM: retrieval 59 of 62 attempted (86 on the
+  site), navigate 7 of 18, change-data 0 of 78 attempted. The run named two missing
+  capabilities, both since built: page actions (#112) and read-only form actions (#113).
 - **A benchmark finds bugs unit tests do not.** Every bug below was invisible to 620 passing tests
   because the fixtures were friendlier than a real server (lower-case headers, dotted hostnames,
   JSON regardless of `Accept`, honest status codes).
@@ -173,6 +178,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   captured requests when the step ran; a slow request captured later kept it, and so did the
   URLs of filtered-out requests kept as examples in the capture statistics. A secret is removed
   once, after the capture has finished, from everything that will be written or printed.
+- **Check that the data is in the page before building the reader.** Review ratings looked
+  unreachable; fetching the real edit page first showed five radio inputs with one checked, so a
+  form reader could work. All five labels are "★", so the rating comes from the checked input's
+  id (`Rating_4`), not its label — only the real page could show that.
+- **A CSRF token is on the login form too.** Using it as evidence that "the expected form is
+  here" would let a login page pass; secret-named fields are excluded from the evidence as well
+  as from the output.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -234,6 +246,10 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   assertions. One full run on a busy machine had a single failure that did not recur in the next
   full run and could not be identified afterwards. Capture failing test names on every full run
   (`-p no:cacheprovider` plus a grep for FAILED), and treat an unexplained failure as open.
+- A context-usage hook that reflects the long parent session also fires inside fresh subagents;
+  one stopped after three tool calls. Tell a new agent what the figure measures.
+- Two branches adding the same helper conflict in every file that uses it; when parallel work
+  must share a seam, land one first and have the other adopt it.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -289,3 +305,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   agents were driving browsers on the same machine; five consecutive full runs on the idle
   machine afterwards all passed (1094 each). Most likely a timing assertion in a real-browser
   test under load, but the test was never named, so it stays open.
+- Page and form actions: not yet scored on the benchmark (8 navigate and about 20 rating tasks
+  should now be attemptable). A form action reads only controls inside a `<form>`; forms built
+  by JavaScript (the product edit page) yield nothing. A page can hold only one kind of HTML
+  action. The direct-API tier does not follow redirects, so a page action's URL is the one asked.
