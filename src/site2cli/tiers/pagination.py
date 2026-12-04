@@ -93,7 +93,8 @@ async def fetch_all_pages(
     ``fetch`` is the normal single-call execution path, so auth, headers,
     rate-limit retry (its budget applies to each page separately), the shape
     check and HAR recording apply to every page. Non-list top-level fields are
-    those of the first page.
+    those of the first page. When a page's rate-limit headers say no request
+    is left, the walk stops as incomplete instead of running into a 429.
     """
     hint = endpoint.pagination or {}
     style, param = hint.get("style"), hint.get("param")
@@ -117,6 +118,7 @@ async def fetch_all_pages(
 
     current = dict(params)
     first: dict = {}
+    rate: dict = {}  # what the latest page's headers say, if anything
     key: str | None = None
     collected: list = []
     previous: list | None = None
@@ -128,7 +130,8 @@ async def fetch_all_pages(
 
     def done(complete: bool, stopped: str, base: dict | None = None) -> dict:
         data = collected if key is None else {**first["data"], key: collected}
-        return {**(base or first), "data": data, "pagination": report(complete, stopped)}
+        latest = {"rate_limit": rate} if rate and base is None else {}
+        return {**(base or first), **latest, "data": data, "pagination": report(complete, stopped)}
 
     while True:
         number = pages + 1
@@ -143,6 +146,7 @@ async def fetch_all_pages(
             return {**done(False, stopped, base=result), "failed_page_data": result.get("data")}
 
         data = result.get("data")
+        rate = result.get("rate_limit") or {}
         if not first:
             located = _locate_items(data)
             if isinstance(located, str):
@@ -198,6 +202,14 @@ async def fetch_all_pages(
 
         if len(collected) >= limits.max_items:
             return done(False, f"max_items ({limits.max_items}) reached")
+        if rate.get("remaining") == 0:
+            reset = rate.get("reset_seconds")
+            when = f", resets in {reset:g}s" if reset is not None else ""
+            return done(
+                False,
+                f"rate limit used up after page {number} (remaining 0{when});"
+                " more pages may remain",
+            )
         if pages >= limits.max_pages:
             return done(False, f"max_pages ({limits.max_pages}) reached")
         # By what the server returned, not what was asked for: a server that
