@@ -41,6 +41,9 @@ BODY_WAIT_SECONDS = 10
 WEBMCP_CHROMIUM_ARGS = ("--enable-blink-features=WebMCP,WebMCPTesting",)
 # ponytail: a page's tool list is page-controlled input; keep a bounded number.
 MAX_WEBMCP_TOOLS = 100
+# ponytail: fixed cap on one page's tool listing, which the page itself may
+# implement; make it configurable if real sites list slower than this.
+WEBMCP_LIST_SECONDS = 5
 # Reads what the page declared and defines nothing: on a browser without WebMCP
 # the page must keep seeing a browser without WebMCP. `document.modelContext`
 # `.getTools()` is the current draft API (same-origin documents only);
@@ -69,7 +72,8 @@ _WEBMCP_TOOLS_JS = """async () => {
     name: String(t.name), description: String(t.description || ''),
     inputSchema: asObject(t.inputSchema), annotations: asObject(t.annotations), source: api}));
   const names = new Set(tools.map(t => t.name));
-  return {api, tools: tools.concat(forms.filter(f => f.name && !names.has(f.name)))};
+  const unlisted = forms.filter(f => f.name && !names.has(f.name));
+  return {url: location.href, api, tools: tools.concat(unlisted)};
 }"""
 
 
@@ -457,7 +461,7 @@ class TrafficCapture:
                         min(duration_seconds * 1000, config.browser.timeout_ms)
                     )
 
-                await self._note_webmcp_tools(page, visit.final_url)
+                await self._note_webmcp_tools(page)
 
                 # ponytail: a response that arrives after the next navigation starts
                 # is counted for the next page. Tag requests by CDP frame/loader id
@@ -477,18 +481,30 @@ class TrafficCapture:
 
         return self.exchanges
 
-    async def _note_webmcp_tools(self, page, page_url: str) -> None:
+    async def _note_webmcp_tools(self, page) -> None:
         """Record the WebMCP tools the loaded page declares (issue #22).
 
         Read-only: nothing is injected before the page loads and no tool is
         called. Tools are recorded, never registered as actions.
         """
         try:
-            found = await page.evaluate(_WEBMCP_TOOLS_JS)
+            # The listing function may be the page's own: one that never settles
+            # or throws must not hold up or abort the capture.
+            found = await asyncio.wait_for(
+                page.evaluate(_WEBMCP_TOOLS_JS), timeout=WEBMCP_LIST_SECONDS
+            )
         except Exception:
-            return  # page navigated away or closed: no tools known for it
+            # Timed out, threw, or the page went away: its tools are unknown,
+            # which is not the same as "declares none".
+            self.stats.webmcp_unread += 1
+            return
         self.stats.webmcp_api = self.stats.webmcp_api or found.get("api")
-        where = page_url.split("?", 1)[0].split("#", 1)[0]
+        # The document that answered, which need not be the URL navigated to.
+        where = found["url"].split("?", 1)[0].split("#", 1)[0]
+        # A page loaded again replaces its own earlier snapshot.
+        self.stats.webmcp_tools = [t for t in self.stats.webmcp_tools if t.page != where]
+        if where not in self.stats.webmcp_pages:
+            self.stats.webmcp_pages.append(where)
         room = MAX_WEBMCP_TOOLS - len(self.stats.webmcp_tools)
         for tool in found.get("tools", [])[: max(room, 0)]:
             self.stats.webmcp_tools.append(

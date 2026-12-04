@@ -139,6 +139,10 @@ class CaptureStats(BaseModel):
     websockets: list[WebSocketInfo] = Field(default_factory=list)
     webmcp_tools: list[WebMCPTool] = Field(default_factory=list)
     webmcp_api: str | None = None  # the tool-listing API the browser exposed, if any
+    # Documents whose tool list was read (query string stripped), and how many
+    # page loads it could not be read on (timed out, threw, or the page went away).
+    webmcp_pages: list[str] = Field(default_factory=list)
+    webmcp_unread: int = 0
     dropped: list[DroppedRequest] = Field(default_factory=list)
     final_url: str = ""
     auth_page: str | None = None  # detector kind ("login", "sso", ...) or None

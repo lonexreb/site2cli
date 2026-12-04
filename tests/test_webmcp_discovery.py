@@ -7,6 +7,7 @@ because its callback lives in the page's document.
 from __future__ import annotations
 
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
@@ -47,12 +48,35 @@ if (mc) mc.registerTool({
 </script></body></html>"""
 
 
+def _form(name: str) -> bytes:
+    return f'<html><form toolname="{name}" tooldescription="d"></form></html>'.encode()
+
+
+PAGES = {
+    "/": PAGE,
+    # A page can supply the listing function itself, WebMCP browser or not.
+    # The pending promise stays reachable: Chromium ends an evaluation whose
+    # promise was garbage-collected, which would hide the hang.
+    "/hang": b"<html><script>window.pending = new Promise(() => {});"
+    b"navigator.modelContextTesting = {listTools: () => window.pending};</script></html>",
+    "/throws": b"<html><script>navigator.modelContextTesting ="
+    b" {listTools: () => { throw new Error('no'); }};</script></html>",
+    "/spa": b"<html><body>start</body></html>",
+    "/flip": _form("old_tool"),  # declares its tool on the first load only
+    "/other": _form("other_tool"),
+}
+
+
 class _Site(BaseHTTPRequestHandler):
     requests: list[str] = []
 
     def do_GET(self) -> None:  # noqa: N802
+        first = self.path not in type(self).requests
         type(self).requests.append(self.path)
-        body = PAGE if self.path.split("?")[0] == "/" else b""
+        path = self.path.split("?")[0]
+        body = PAGES.get(path, b"")
+        if path == "/flip" and not first:
+            body = b"<html><body>no tools any more</body></html>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html" if body else "text/plain")
         self.send_header("Content-Length", str(len(body)))
@@ -159,10 +183,95 @@ async def test_webmcp_flag_lists_the_tool_the_page_registered(base_url: str) -> 
     assert "/called" not in _Site.requests
 
 
+@pytest.mark.asyncio
+async def test_a_listing_that_never_answers_or_throws_does_not_hold_up_the_capture(
+    base_url: str,
+) -> None:
+    await _need_chromium()
+    capture = TrafficCapture("localhost")
+    started = time.monotonic()
+
+    await capture.capture_page_traffic(
+        base_url + "/hang",
+        duration_seconds=1,
+        more_urls=[base_url + "/throws", base_url + "/other"],
+    )
+
+    # Three one-second pages plus one listing timeout; an unbounded read never returns.
+    assert time.monotonic() - started < 20
+    stats = capture.stats
+    assert stats.webmcp_unread == 2  # unknown, not "declares none"
+    assert stats.webmcp_pages == [base_url + "/other"]
+    assert [t.name for t in stats.webmcp_tools] == ["other_tool"]  # the capture went on
+    assert len(stats.pages) == 3
+
+
+@pytest.mark.asyncio
+async def test_tools_are_recorded_under_the_url_of_the_document_that_declared_them(
+    base_url: str,
+) -> None:
+    await _need_chromium()
+    capture = TrafficCapture("localhost")
+
+    async def route_change(page: object) -> None:
+        # What a single-page app does some time after load: new URL, then its tool.
+        await page.evaluate(
+            "history.pushState({}, '', '/tools?tab=1'); document.body.innerHTML ="
+            " '<form toolname=\"routeTool\" tooldescription=\"d\"></form>'"
+        )
+
+    await capture.capture_page_traffic(base_url + "/spa", interaction_callback=route_change)
+
+    (tool,) = capture.stats.webmcp_tools
+    assert (tool.name, tool.page) == ("routeTool", base_url + "/tools")
+    assert capture.stats.webmcp_pages == [base_url + "/tools"]  # the replacement key too
+    assert capture.stats.pages[0].final_url == base_url + "/spa"  # where navigation landed
+
+
+@pytest.mark.asyncio
+async def test_a_page_loaded_again_in_one_run_replaces_its_earlier_tools(base_url: str) -> None:
+    await _need_chromium()
+    capture = TrafficCapture("localhost")
+    flip, other = base_url + "/flip", base_url + "/other"
+
+    await capture.capture_page_traffic(flip, duration_seconds=1, more_urls=[other, flip, other])
+
+    # /flip dropped its tool on the second load; /other declared the same one twice.
+    assert [(t.name, t.page) for t in capture.stats.webmcp_tools] == [("other_tool", other)]
+    assert sorted(capture.stats.webmcp_pages) == [flip, other]
+
+
+@pytest.mark.asyncio
+async def test_the_tool_cap_counts_what_is_left_after_a_page_is_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Page:  # one document that answers with its current list
+        tools: list[str] = []
+
+        async def evaluate(self, script: str) -> dict:
+            listed = [
+                {"name": n, "description": "", "inputSchema": None, "annotations": None,
+                 "source": "form-attribute"}
+                for n in self.tools
+            ]
+            return {"url": "http://local.test/p?x=1", "api": None, "tools": listed}
+
+    monkeypatch.setattr("site2cli.discovery.capture.MAX_WEBMCP_TOOLS", 2)
+    capture, page = TrafficCapture("local.test"), _Page()
+    page.tools = ["a", "b"]
+    await capture._note_webmcp_tools(page)
+    page.tools = ["c", "d", "e"]
+
+    await capture._note_webmcp_tools(page)
+
+    # The earlier two no longer count against the cap, so the new ones fit up to it.
+    assert [t.name for t in capture.stats.webmcp_tools] == ["c", "d"]
+
+
 # --- discover, from saved traces ---
 
 
-def _trace(path: Path, page: str, tools: list[WebMCPTool]) -> Path:
+def _trace(path: Path, page: str, tools: list[WebMCPTool], read: bool = True) -> Path:
     exchange = CapturedExchange(
         request=CapturedRequest(method="GET", url="http://local.test/api/items"),
         response=CapturedResponse(
@@ -170,7 +279,12 @@ def _trace(path: Path, page: str, tools: list[WebMCPTool]) -> Path:
         ),
     )
     stats = CaptureStats(
-        seen=1, kept=1, webmcp_tools=tools, pages=[PageVisit(url=page, final_url=page)]
+        seen=1,
+        kept=1,
+        webmcp_tools=tools,
+        webmcp_pages=[page] if read else [],
+        webmcp_unread=0 if read else 1,
+        pages=[PageVisit(url=page, final_url=page)],
     )
     save_trace([exchange], path, stats=stats)
     return path
@@ -193,13 +307,16 @@ def test_discover_lists_tools_in_the_spec_and_registers_no_action_for_them(
     )
     args = ["discover", "http://local.test/", "--no-enhance", "--replay"]
 
-    def run(name: str, page: str, tools: list[WebMCPTool]) -> tuple[object, list[dict]]:
-        result = CliRunner().invoke(cli.app, [*args, str(_trace(tmp_path / name, page, tools))])
+    def run(
+        name: str, page: str, tools: list[WebMCPTool], read: bool = True
+    ) -> tuple[object, list[dict]]:
+        trace = _trace(tmp_path / name, page, tools, read)
+        result = CliRunner().invoke(cli.app, [*args, str(trace)])
         site = SiteRegistry(get_config().db_path).get_site("local.test")
         assert [a.endpoint.path_pattern for a in site.actions] == ["/api/items"]  # no tool action
         return result, load_spec(Path(site.openapi_spec_path)).get("x-webmcp-tools") or []
 
-    first, listed = run("a.json", "http://local.test/todos?tab=1", [todo])
+    first, listed = run("a.json", "http://local.test/todos", [todo])
     assert first.exit_code == 0, first.output
     assert "needs a live page to call" in first.output
     assert "add_todo: Add a todo [item] [consequentialHint]" in first.output
@@ -217,6 +334,11 @@ def test_discover_lists_tools_in_the_spec_and_registers_no_action_for_them(
 
     # Another page adds its tools and keeps the first page's.
     _, listed = run("b.json", "http://local.test/search", [search])
+    assert sorted(t["name"] for t in listed) == ["add_todo", "searchForm"]
+
+    # The first page again, but its list could not be read: unknown, so it is kept.
+    unread, listed = run("u.json", "http://local.test/todos", [], read=False)
+    assert "could not be read on 1 page" in unread.output
     assert sorted(t["name"] for t in listed) == ["add_todo", "searchForm"]
 
     # The first page again, now declaring nothing: its stale tool is dropped.

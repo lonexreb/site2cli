@@ -379,7 +379,7 @@ def _merge_webmcp_tools(previous: SiteEntry | None, stats: CaptureStats | None) 
     from site2cli.discovery.spec_generator import load_spec
 
     seen = list(stats.webmcp_tools) if stats else []
-    loaded = {p.final_url.split("?", 1)[0].split("#", 1)[0] for p in (stats.pages if stats else [])}
+    loaded = set(stats.webmcp_pages) if stats else set()  # a page left unread keeps its tools
     known: list[dict] = []
     if previous and previous.openapi_spec_path:
         try:
@@ -700,6 +700,12 @@ def discover(
             + f" ({escape(tool.source)}, {escape(tool.page)})",
             soft_wrap=True,
             highlight=False,
+        )
+    if stats and stats.webmcp_unread:
+        console.print(
+            f"[yellow]WebMCP tool list could not be read on {stats.webmcp_unread} page"
+            " load(s)[/yellow] (no answer in time, or the listing failed);"
+            " tools already known for those pages are kept."
         )
     if webmcp and stats and not stats.webmcp_api:
         console.print(
