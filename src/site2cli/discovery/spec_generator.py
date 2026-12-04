@@ -17,6 +17,9 @@ def make_operation_id(endpoint: EndpointInfo) -> str:
     client method, and an MCP tool-name component.
     """
     raw = endpoint.description or f"{endpoint.method} {endpoint.path_pattern}"
+    if endpoint.graphql is not None:
+        # Never the description: the name must not change when an LLM pass adds one.
+        raw = f"graphql {endpoint.graphql.get('key')}"
     op_id = re.sub(r"[^a-zA-Z0-9]+", "_", raw.lower()).strip("_")
     return op_id or "operation"
 
@@ -137,6 +140,26 @@ def generate_openapi_spec(api: DiscoveredAPI) -> dict:
     # Group endpoints by path
     op_ids = make_unique_operation_ids(api.endpoints)
     for endpoint, op_id in zip(api.endpoints, op_ids):
+        if endpoint.graphql is not None:
+            # Every GraphQL operation is a POST to one path, and an OpenAPI path
+            # has one POST. They are listed in an extension instead; the generated
+            # clients read `paths` only, so they do not cover them (issue #8).
+            spec.setdefault("x-graphql-operations", []).append(
+                {
+                    "operationId": op_id,
+                    "path": endpoint.path_pattern,
+                    "operationType": endpoint.graphql.get("operation_type"),
+                    "operationName": endpoint.graphql.get("operation_name"),
+                    "query": endpoint.graphql.get("query"),
+                    "variables": {
+                        p.name: _param_to_openapi(p)
+                        for p in endpoint.parameters
+                        if p.location == "body"
+                    },
+                    "dataSchema": endpoint.response_schema,
+                }
+            )
+            continue
         path = endpoint.path_pattern
         if path not in spec["paths"]:
             spec["paths"][path] = {}

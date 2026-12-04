@@ -27,8 +27,19 @@ class EndpointChange:
     removed_keys: tuple[str, ...] = ()  # response keys the stored spec has, this run lacks
 
 
-def _key(ep: EndpointInfo) -> tuple[str, str]:
-    return (ep.method.upper(), ep.path_pattern)
+def endpoint_key(ep: EndpointInfo) -> tuple[str, str]:
+    """What makes two discovered endpoints the same one: method and path.
+
+    GraphQL operations share both (issue #8), so the operation is part of the
+    path here, after a ``#`` that a request path cannot contain.
+    """
+    path = ep.path_pattern
+    if ep.graphql is not None:
+        path += f"#{ep.graphql.get('key')}"
+    return (ep.method.upper(), path)
+
+
+_key = endpoint_key
 
 
 def _response_keys(ep: EndpointInfo) -> set[str] | None:

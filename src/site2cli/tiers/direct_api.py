@@ -19,13 +19,14 @@ from site2cli.config import extra_headers, get_config
 from site2cli.content.tables import table_result
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
 from site2cli.discovery.spec_generator import make_operation_id
+from site2cli.graphql import graphql_result, request_body
 from site2cli.har import HarRecorder
 from site2cli.models import EndpointInfo, SiteEntry
 from site2cli.outcome import (
-    SAFE_METHODS,
     Outcome,
     classify_exception,
     classify_response,
+    is_replay_safe,
     parse_retry_after,
     shape_failure,
 )
@@ -75,6 +76,11 @@ class DirectAPIExecutor:
                 result = table_result(result, endpoint.html_table)
             return result
 
+        if endpoint.graphql is not None:
+            # The generated client has no method for a GraphQL operation (the spec
+            # lists them outside `paths`), so this is always the raw HTTP path (#8).
+            return await self._execute_http(site, endpoint, params, True)
+
         # Try to use generated client first
         call = self._load_client_call(site, endpoint, params)
         if call is not None:
@@ -97,7 +103,7 @@ class DirectAPIExecutor:
                 }
 
             try:
-                return await self._retry_rate_limited(endpoint.method, send_with_client)
+                return await self._retry_rate_limited(endpoint, send_with_client)
             finally:
                 with contextlib.suppress(Exception):
                     client.close()
@@ -128,11 +134,11 @@ class DirectAPIExecutor:
         )
 
     async def _retry_rate_limited(
-        self, method: str, send: Callable[[], Awaitable[dict]]
+        self, endpoint: EndpointInfo, send: Callable[[], Awaitable[dict]]
     ) -> dict:
         """Send, and re-send a rate-limited (HTTP 429) safe request within a budget.
 
-        Only ``SAFE_METHODS`` are re-sent. The server's ``Retry-After`` is
+        Only replay-safe requests (``is_replay_safe``) are re-sent. The server's ``Retry-After`` is
         honoured exactly; without a usable one the wait doubles from
         ``backoff_seconds``. A wait that does not fit in what is left of
         ``max_wait_seconds`` is not slept: the rate-limited result is returned
@@ -157,8 +163,11 @@ class DirectAPIExecutor:
             delay = seconds
             if delay is None:
                 delay = limits.backoff_seconds * 2 ** (attempts - 1)
-            if method.upper() not in SAFE_METHODS:
-                stopped = f"{method.upper()} is not replay-safe; not retried"
+            if not is_replay_safe(endpoint):
+                what = endpoint.method.upper()
+                if endpoint.graphql is not None:
+                    what = f"GraphQL {endpoint.graphql.get('operation_type')}"
+                stopped = f"{what} is not replay-safe; not retried"
             elif attempts >= limits.max_attempts:
                 stopped = f"attempt budget used ({limits.max_attempts})"
             elif waited + delay > limits.max_wait_seconds:
@@ -307,11 +316,17 @@ class DirectAPIExecutor:
         # Discovery only sees the arguments one page load used; an argument it
         # did not record must never be dropped silently (issue #41).
         unknown = sorted(set(params) - {p.name for p in endpoint.parameters})
-        if unknown and endpoint.method.upper() in SAFE_METHODS:
+        # A GraphQL server refuses a variable the document does not declare, and
+        # a query-string argument would mean nothing to it: reject for both kinds.
+        if unknown and endpoint.graphql is None and is_replay_safe(endpoint):
             query_params.update({name: params[name] for name in unknown})
         elif unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
             return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
+
+        json_body: dict | None = body_params or None
+        if endpoint.graphql is not None:
+            json_body = request_body(endpoint, body_params)
 
         headers = self._headers(site, expects_json)
         if endpoint.html_table is not None:
@@ -339,18 +354,21 @@ class DirectAPIExecutor:
                         endpoint.method,
                         url,
                         params=query_params or None,
-                        json=body_params or None,
+                        json=json_body,
                     )
                 except httpx.HTTPError as exc:
                     return {**classify_exception(exc), **self._transport("http")}
-                return {
-                    **classify_response(
+                if endpoint.graphql is not None:
+                    # The recorded shape is that of `data`, not of the envelope.
+                    result = classify_response(response, expects_json=expects_json)
+                    result = graphql_result(result, endpoint, _expected_keys(endpoint))
+                else:
+                    result = classify_response(
                         response, expects_json=expects_json, expected_keys=_expected_keys(endpoint)
-                    ),
-                    **self._transport("http"),
-                }
+                    )
+                return {**result, **self._transport("http")}
 
-            return await self._retry_rate_limited(endpoint.method, send)
+            return await self._retry_rate_limited(endpoint, send)
 
     def _transport(self, name: str) -> dict:
         """Non-secret description of how the request was sent."""

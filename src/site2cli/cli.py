@@ -263,13 +263,13 @@ def _merge_endpoints(
 
     ``known`` endpoints keep their position and description, so their operation
     IDs (and with them the registry action names) do not change. An endpoint is
-    the same when method and path pattern match; its parameters become the union.
+    the same when method and path pattern (and GraphQL operation) match; its parameters
+    become the union.
     A parameter only one run used cannot be mandatory, so it stops being required.
     """
     # ponytail: the first run's example values and response schema win; recording
     # every observed example per parameter needs a list field on ParameterInfo.
-    def key(ep: EndpointInfo) -> tuple[str, str]:
-        return (ep.method.upper(), ep.path_pattern)
+    from site2cli.discovery.spec_diff import endpoint_key as key
 
     def optional(param: ParameterInfo) -> ParameterInfo:
         if param.location == "path":
