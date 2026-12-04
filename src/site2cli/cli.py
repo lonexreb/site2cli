@@ -499,6 +499,13 @@ def discover(
         help="With --interactive: read the commands (and the answers to its questions) from"
         " this file, one per line, instead of the terminal",
     ),
+    form: Optional[str] = typer.Option(
+        None,
+        "--form",
+        help="Register an action that reads the current field values of the page's HTML form "
+        "(it never submits): 'auto' (the form with the most visible fields), a 1-based index, "
+        "or a form id / class. Password and token fields are listed without their value",
+    ),
     webmcp: bool = typer.Option(
         False,
         "--webmcp",
@@ -508,6 +515,15 @@ def discover(
     ),
 ) -> None:
     """Discover API endpoints for a website by capturing network traffic."""
+    if form is not None and table is not None:
+        console.print("[red]--form and --table each register one action:[/red] give one of them.")
+        raise typer.Exit(2)
+    if form is not None and (session or action or replay or interactive or commands or webmcp):
+        console.print(
+            "[red]--form fetches the page over HTTP:[/red] it cannot be combined with"
+            " --session, --action, --replay, --interactive, --commands or --webmcp."
+        )
+        raise typer.Exit(2)
     if webmcp and (session or action or replay or table is not None):
         # None of these launch the capture browser this flag configures.
         console.print(
@@ -632,6 +648,40 @@ def discover(
             console.print(
                 f"    {other['index']}: {escape(label) or '(no id or class)'},"
                 f" {other['rows']} rows; columns: {escape(', '.join(other['columns']))}",
+                soft_wrap=True,
+            )
+        return
+
+    if form is not None:
+        # An edit page keeps a record's values in its form controls (#111):
+        # fetch it over plain HTTP and register a read of them. Nothing is sent.
+        from site2cli.discovery.table_actions import TableDiscoveryError, discover_table_action
+
+        try:
+            added, data = _run_async(
+                discover_table_action(registry, domain, base_url, url, form, kind="form")
+            )
+        except TableDiscoveryError as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
+            raise typer.Exit(1)
+        # Names only: a value shown here would also end up in logs and transcripts.
+        names = ", ".join(dict.fromkeys(f["name"] for f in data["fields"]))
+        console.print(
+            f"[bold green]Registered form action for {domain}:[/bold green] {added.name}"
+            f" ({len(data['fields'])} fields: {escape(names)})",
+            soft_wrap=True,
+        )
+        path_args = "".join(
+            f" {p.name}={p.example}" for p in added.endpoint.parameters if p.location == "path"
+        )
+        console.print(f"  run: site2cli run {domain} {added.name}{escape(path_args)}")
+        if data.get("candidates"):
+            console.print("  Not chosen (re-run with --form <index, id or class>):")
+        for other in data.get("candidates") or []:
+            label = " ".join([f"#{other['id']}"] * bool(other["id"]) + other["classes"])
+            console.print(
+                f"    {other['index']}: {escape(label) or '(no id or class)'},"
+                f" {other['fields']} fields",
                 soft_wrap=True,
             )
         return

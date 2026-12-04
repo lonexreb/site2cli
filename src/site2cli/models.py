@@ -184,6 +184,10 @@ class EndpointInfo(BaseModel):
     # Set for a page whose rows live in an HTML table (issue #50):
     # {"select": "" | "<index>" | "<id or class>", "columns": [...seen at discovery]}.
     html_table: dict | None = None
+    # Set for a page whose form fields are read as data, never submitted (issue #111):
+    # {"select": as for html_table, "fields": [names seen at discovery], "labels": {name: label}}.
+    # Names and labels only: a field's value is never stored.
+    html_form: dict | None = None
     # How `run --all-pages` walks this collection, detected at discovery (issue #7):
     # {"style": "page" | "offset", "param": "<query parameter>", "size_param": "<if seen>"}
     # or {"style": "link"} for an RFC 8288 `Link: <...>; rel="next"` response header.
@@ -198,6 +202,19 @@ class EndpointInfo(BaseModel):
     # {"kind": "sse", "events": ["<event names seen>"], "example": <first event's data>,
     #  "shapes": {"<event name>": ["<top-level keys of its JSON data>"]}}.
     stream: dict | None = None
+
+
+def is_html_action(endpoint: EndpointInfo) -> bool:
+    """Whether the action's data is read out of a page's HTML (table, form, page).
+
+    Such an endpoint is fetched over raw HTTP with a navigation's ``Accept``, has
+    no usable generated-client method, and is never seen in captured traffic.
+    """
+    # getattr: html_page arrives with issue #110 on another branch.
+    return any(
+        getattr(endpoint, name, None) is not None
+        for name in ("html_table", "html_form", "html_page")
+    )
 
 
 class DiscoveredAPI(BaseModel):

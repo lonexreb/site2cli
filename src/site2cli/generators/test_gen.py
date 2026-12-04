@@ -12,7 +12,7 @@ from pathlib import Path
 
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
 from site2cli.har import _SECRET_NAME
-from site2cli.models import AuthType, EndpointInfo, SiteEntry
+from site2cli.models import AuthType, EndpointInfo, SiteEntry, is_html_action
 from site2cli.outcome import SAFE_METHODS
 
 LIVE_ENV = "SITE2CLI_LIVE"
@@ -104,7 +104,7 @@ def _expected_keys(endpoint: EndpointInfo) -> list[str]:
 
 
 def _returns_json(endpoint: EndpointInfo) -> bool:
-    if endpoint.html_table is not None:
+    if is_html_action(endpoint):
         return False
     if endpoint.response_content_type:
         return "json" in endpoint.response_content_type.lower()
