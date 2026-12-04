@@ -184,6 +184,10 @@ class EndpointInfo(BaseModel):
     # Set for a page whose rows live in an HTML table (issue #50):
     # {"select": "" | "<index>" | "<id or class>", "columns": [...seen at discovery]}.
     html_table: dict | None = None
+    # Set for a page whose form fields are read as data, never submitted (issue #111):
+    # {"select": as for html_table, "fields": [names seen at discovery], "labels": {name: label}}.
+    # Names and labels only: a field's value is never stored.
+    html_form: dict | None = None
     # Set for a page registered as it is, without a table (issue #110):
     # {"title": "<the page's <title> at discovery>"}.
     html_page: dict | None = None
@@ -526,9 +530,17 @@ class ScreenshotResult(BaseModel):
 
 
 def is_html_action(endpoint: EndpointInfo) -> bool:
-    """True for an action whose answer is the page's HTML (table or page action).
+    """True for an action whose answer is the page's HTML (table, page or form action).
 
     Such an action is always fetched over raw HTTP with ``Accept: text/html``,
     never through a generated client, and is never seen in captured traffic.
     """
-    return endpoint.html_table is not None or endpoint.html_page is not None
+    return html_kind(endpoint) is not None
+
+
+def html_kind(endpoint: EndpointInfo) -> str | None:
+    """Which HTML action this is: ``"table"``, ``"page"``, ``"form"``, or ``None``."""
+    return next(
+        (k for k in ("table", "page", "form") if getattr(endpoint, f"html_{k}") is not None),
+        None,
+    )

@@ -506,6 +506,13 @@ def discover(
         help="With --interactive: read the commands (and the answers to its questions) from"
         " this file, one per line, instead of the terminal",
     ),
+    form: Optional[str] = typer.Option(
+        None,
+        "--form",
+        help="Register an action that reads the current field values of the page's HTML form "
+        "(it never submits): 'auto' (the form with the most visible fields), a 1-based index, "
+        "or a form id / class. Password and token fields are listed without their value",
+    ),
     webmcp: bool = typer.Option(
         False,
         "--webmcp",
@@ -515,17 +522,29 @@ def discover(
     ),
 ) -> None:
     """Discover API endpoints for a website by capturing network traffic."""
-    if page and table is not None:
+    # What the page is registered as, without a browser: at most one of these.
+    html_flags = [
+        flag
+        for flag, given in [("--page", page), ("--table", table is not None), ("--form", form)]
+        if given not in (None, False)
+    ]
+    if len(html_flags) > 1:
         console.print(
-            "[red]--page and --table cannot be combined:[/red]"
-            " one page is registered either as its table's rows or as the page itself."
+            f"[red]{' and '.join(html_flags)} cannot be combined:[/red] one page is registered"
+            " as its table's rows, as the page itself, or as its form's fields."
         )
         raise typer.Exit(2)
-    if webmcp and (session or action or replay or table is not None or page):
+    if html_flags and (session or action or replay):
+        console.print(
+            f"[red]{html_flags[0]} fetches the page over HTTP:[/red]"
+            " it cannot be combined with --session, --action or --replay."
+        )
+        raise typer.Exit(2)
+    if webmcp and (session or action or replay or html_flags):
         # None of these launch the capture browser this flag configures.
         console.print(
             "[red]--webmcp needs a fresh capture browser:[/red]"
-            " it cannot be combined with --session, --action, --replay, --table or --page."
+            " it cannot be combined with --session, --action, --replay, --table, --page or --form."
         )
         raise typer.Exit(2)
     if interactive or commands:
@@ -538,6 +557,7 @@ def discover(
                 (replay, "--replay reads a saved trace: there is no live page to drive."),
                 (table is not None, "--table fetches the page over HTTP: there is no browser."),
                 (page, "--page fetches the page over HTTP: there is no browser."),
+                (form is not None, "--form fetches the page over HTTP: there is no browser."),
                 (action, "--action hands the page to the LLM; --interactive hands it to you."),
                 (session, "--session captures inside the daemon, which has no terminal."),
                 (len(urls) > 1, "it starts from one URL; use 'go URL' inside the session."),
@@ -620,28 +640,36 @@ def discover(
     if proxy:
         config.proxy.url = proxy
 
-    if table is not None or page:
+    if html_flags:
         # A server-rendered page makes no API call to capture (#50): fetch it
-        # over plain HTTP and register its table, or with --page the page itself
-        # (#110). No browser, spec or client.
+        # over plain HTTP and register its table, with --page the page itself
+        # (#110), or with --form a read of its form's fields (#111; nothing is
+        # ever submitted). No browser, spec or client.
         from site2cli.discovery.table_actions import TableDiscoveryError, discover_table_action
 
+        kind = html_flags[0][2:]
+        select = (form if kind == "form" else table) or ""
         try:
             added, data = _run_async(
-                discover_table_action(registry, domain, base_url, url, table or "", page=page)
+                discover_table_action(registry, domain, base_url, url, select, kind=kind)
             )
         except TableDiscoveryError as exc:
             console.print(f"[red]{escape(str(exc))}[/red]", soft_wrap=True)
             raise typer.Exit(1)
-        found = (
-            f"title: {escape(data['title']) or '(none)'}; {len(data['text'])} characters of"
-            f" text, {len(data['links'])} same-site links"
-            if page
-            else f"{len(data['items'])} rows; columns: {escape(', '.join(data['columns']))}"
-        )
+        if kind == "page":
+            found = (
+                f"title: {escape(data['title']) or '(none)'}; {len(data['text'])} characters of"
+                f" text, {len(data['links'])} same-site links"
+            )
+        elif kind == "form":
+            # Names only: a value shown here would also end up in logs and transcripts.
+            names = ", ".join(dict.fromkeys(f["name"] for f in data["fields"]))
+            found = f"{len(data['fields'])} fields: {escape(names)}"
+        else:
+            found = f"{len(data['items'])} rows; columns: {escape(', '.join(data['columns']))}"
         console.print(
-            f"[bold green]Registered {'page' if page else 'table'} action for {domain}:"
-            f"[/bold green] {added.name} ({found})",
+            f"[bold green]Registered {kind} action for {domain}:[/bold green]"
+            f" {added.name} ({found})",
             soft_wrap=True,
         )
         path_args = "".join(
@@ -649,12 +677,16 @@ def discover(
         )
         console.print(f"  run: site2cli run {domain} {added.name}{escape(path_args)}")
         if data.get("candidates"):
-            console.print("  Not chosen (re-run with --table <index, id or class>):")
+            console.print(f"  Not chosen (re-run with --{kind} <index, id or class>):")
         for other in data.get("candidates") or []:
             label = " ".join([f"#{other['id']}"] * bool(other["id"]) + other["classes"])
+            holds = (
+                f"{other['fields']} fields"
+                if kind == "form"
+                else f"{other['rows']} rows; columns: {escape(', '.join(other['columns']))}"
+            )
             console.print(
-                f"    {other['index']}: {escape(label) or '(no id or class)'},"
-                f" {other['rows']} rows; columns: {escape(', '.join(other['columns']))}",
+                f"    {other['index']}: {escape(label) or '(no id or class)'}, {holds}",
                 soft_wrap=True,
             )
         return

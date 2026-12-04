@@ -7,7 +7,14 @@ from urllib.parse import parse_qsl, urlparse
 
 from site2cli.discovery.analyzer import _normalize_path
 from site2cli.discovery.spec_generator import make_unique_operation_ids
-from site2cli.models import EndpointInfo, ParameterInfo, SiteAction, SiteEntry, Tier
+from site2cli.models import (
+    EndpointInfo,
+    ParameterInfo,
+    SiteAction,
+    SiteEntry,
+    Tier,
+    html_kind,
+)
 from site2cli.outcome import Outcome
 from site2cli.registry import SiteRegistry
 from site2cli.tiers.direct_api import DirectAPIExecutor
@@ -55,12 +62,14 @@ def _parameterise(path: str, taken: set[str]) -> tuple[str, dict[str, str], str]
 
 
 async def discover_table_action(
-    registry: SiteRegistry, domain: str, base_url: str, url: str, select: str, page: bool = False
+    registry: SiteRegistry, domain: str, base_url: str, url: str, select: str, kind: str = "table"
 ) -> tuple[SiteAction, dict]:
     """Fetch ``url`` the way ``run`` will, and register its table as an action.
 
-    With ``page`` the page itself is the action (#110): ``select`` is not read,
-    and the result is its title, text and links instead of rows.
+    ``kind`` is what the action reads from the page: ``"table"`` its rows,
+    ``"page"`` the page itself (#110: title, text and links; ``select`` is not
+    read), ``"form"`` a form's current field values (#111). Each is the same
+    GET; nothing is ever submitted.
 
     The fetch goes through the API tier itself (stored cookies, ``--header``,
     proxy, outcome classification), so a page that registers is a page that runs.
@@ -70,6 +79,10 @@ async def discover_table_action(
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
     path = parsed.path or "/"
     pattern, path_values, named_after = _parameterise(path, set(query))
+    marker = f"html_{kind}"
+    # "candidates" asks this one fetch for the tables/forms not chosen; it is not stored.
+    # A page has no title yet: the first fetch has nothing to compare.
+    spec = {} if kind == "page" else {"select": "" if select == "auto" else select, "candidates": 1}
     endpoint = EndpointInfo(
         method="GET",
         path_pattern=pattern,
@@ -84,13 +97,8 @@ async def discover_table_action(
         # the name survives a later full discover, which recomputes every ID.
         description=f"GET {named_after}" if named_after != path else "",
         response_content_type="text/html",
-        # "candidates" asks this one fetch for the tables not chosen; it is not stored.
-        html_table=None
-        if page
-        else {"select": "" if select == "auto" else select, "columns": [], "candidates": 1},
-        html_page={} if page else None,  # no title yet: the first fetch has nothing to compare
+        **{marker: spec},
     )
-    kind = "page" if page else "table"
 
     site = registry.get_site(domain)
     if site is None or site.domain != domain:  # a bare host may resolve to another port's site
@@ -104,10 +112,21 @@ async def discover_table_action(
             f"No {kind} registered ({result.get('outcome')}): {result.get('error')}"
         )
     data = result["data"]
-    if page:
-        endpoint.html_page = {"title": data["title"]}
+    if kind == "form":
+        # Evidence for later runs: names and labels of the readable fields.
+        # Never a value, and never a secret field's name (form_key is on the
+        # login page too, so it would vouch for it).
+        shown = [f for f in data["fields"] if not f.get("redacted")]
+        evidence = {
+            "select": spec["select"],
+            "fields": list(dict.fromkeys(f["name"] for f in shown)),
+            "labels": {f["name"]: f["label"] for f in shown if f["label"]},
+        }
+    elif kind == "page":
+        evidence = {"title": data["title"]}
     else:
-        endpoint.html_table = {"select": endpoint.html_table["select"], "columns": data["columns"]}
+        evidence = {"select": spec["select"], "columns": data["columns"]}
+    setattr(endpoint, marker, evidence)
 
     def same_page(action: SiteAction) -> bool:
         ep = action.endpoint
@@ -117,15 +136,15 @@ async def discover_table_action(
         )
 
     existing = next((a for a in site.actions if same_page(a)), None)
-    same_kind = existing is not None and (
-        existing.endpoint.html_page if page else existing.endpoint.html_table
-    ) is not None
-    if existing is not None and not same_kind:
+    was = html_kind(existing.endpoint) if existing is not None else None
+    if existing is not None and was != kind:
         # Same key as _merge_endpoints uses; a second action here would be
-        # folded into the first on the next discover. A page's table action and
-        # its page action share that key too: one path is one or the other.
+        # folded into the first on the next discover. A page's table, page and
+        # form actions share that key too: one path holds one kind.
+        # ponytail: upgrade by keying HTML actions by (method, path, kind).
+        is_now = f"{was} action" if was else "action"
         raise TableDiscoveryError(
-            f"GET {endpoint.path_pattern} is already registered as action '{existing.name}'"
+            f"GET {endpoint.path_pattern} is already registered as {is_now} '{existing.name}'"
         )
     if existing is not None:
         # Merge, not replace: counters, transport evidence and known parameters stay.
@@ -141,8 +160,10 @@ async def discover_table_action(
         action = SiteAction(
             name=name,
             description=(
-                f"Title, text and links of the page at {endpoint.path_pattern}"
-                if page
+                f"Current field values of the form at {endpoint.path_pattern} (read-only)"
+                if kind == "form"
+                else f"Title, text and links of the page at {endpoint.path_pattern}"
+                if kind == "page"
                 else f"Rows of the HTML table at {endpoint.path_pattern}"
             ),
             tier=Tier.API,
