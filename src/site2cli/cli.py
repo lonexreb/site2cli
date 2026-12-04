@@ -23,7 +23,7 @@ from site2cli.models import CaptureStats, WebSocketInfo
 
 if TYPE_CHECKING:
     from site2cli.discovery.spec_diff import EndpointChange
-    from site2cli.models import EndpointInfo, ParameterInfo, SiteEntry
+    from site2cli.models import EndpointInfo, ParameterInfo, SiteAction, SiteEntry
     from site2cli.registry import SiteRegistry
 
 app = typer.Typer(
@@ -369,6 +369,36 @@ def _merge_websockets(
     return list(merged.values())
 
 
+def _superseded_literals(
+    known_actions: list[SiteAction], seen: list[EndpointInfo]
+) -> list[tuple[EndpointInfo, list[str]]]:
+    """New string-parameter patterns with the known literal-path actions each covers (#6).
+
+    An earlier capture that saw one value stored a literal path; nothing is
+    removed or folded here, so its name and statistics stay. The caller says so.
+    """
+    from site2cli.discovery.spec_diff import endpoint_key
+
+    known = {endpoint_key(a.endpoint) for a in known_actions}
+    found = []
+    for ep in seen:
+        named = any(p.location == "path" and p.name != "id" for p in ep.parameters)
+        if not named or ep.graphql is not None or endpoint_key(ep) in known:
+            continue
+        parts = re.split(r"\{[^/{}]+\}", ep.path_pattern)
+        covers = re.compile(r"[^/]+".join(re.escape(part) for part in parts))
+        names = [
+            a.name
+            for a in known_actions
+            if a.endpoint.graphql is None
+            and a.endpoint.method.upper() == ep.method.upper()
+            and covers.fullmatch(a.endpoint.path_pattern)
+        ]
+        if names:
+            found.append((ep, names))
+    return found
+
+
 # --- Core Commands ---
 
 
@@ -659,6 +689,11 @@ def discover(
     known_actions = [a for a in (previous.actions if previous else []) if a.endpoint]
     seen_endpoints = endpoints
     endpoints = _merge_endpoints([a.endpoint for a in known_actions], endpoints)
+    for pattern, names in _superseded_literals(known_actions, seen_endpoints):
+        console.print(
+            f"  {pattern.method} {escape(pattern.path_pattern)} supersedes literal action(s) "
+            f"{escape(', '.join(names))}: kept as they are, with their statistics"
+        )
     changes: list[EndpointChange] = []
     if known_actions:
         console.print(
