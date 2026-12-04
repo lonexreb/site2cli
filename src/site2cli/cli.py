@@ -2245,6 +2245,55 @@ def mcp_generate(
     console.print(f"\nRun it with: python {output_path}")
 
 
+generate_app = typer.Typer(help="Generate code for a discovered site")
+app.add_typer(generate_app, name="generate")
+
+
+@generate_app.command("tests")
+def generate_tests(
+    domain: str = typer.Argument(
+        help="Site to generate client tests for", autocompletion=_complete_site
+    ),
+    output: Optional[str] = typer.Option(
+        None, "--output", "-o", help="Output file path (default: next to the client)"
+    ),
+) -> None:
+    """Generate a pytest file for a discovered site's Python client.
+
+    The file sends nothing unless SITE2CLI_LIVE=1 is set, and never calls a
+    non-read (POST, PUT, DELETE...) endpoint.
+    """
+    from site2cli.generators.test_gen import LIVE_ENV, generate_test_code, save_tests
+
+    registry = _get_registry()
+    site = registry.get_site(domain)
+    if not site:
+        console.print(
+            f"[red]Site {domain} not found.[/red]"
+            f" Run `site2cli discover {domain}` first."
+        )
+        raise typer.Exit(1)
+
+    client_path = Path(site.client_module_path) if site.client_module_path else None
+    if not client_path or not client_path.exists():
+        console.print(
+            "[red]No generated client found for this site.[/red]"
+            f" Re-run `site2cli discover {domain}` to regenerate it."
+        )
+        raise typer.Exit(1)
+    if not any(a.endpoint for a in site.actions):
+        console.print("[red]This site has no API actions to test.[/red]")
+        raise typer.Exit(1)
+
+    output_path = Path(output) if output else client_path.with_name(f"test_{client_path.name}")
+    save_tests(generate_test_code(site, client_path, output_path), output_path)
+    console.print(f"[green]Tests generated at {output_path}[/green]")
+    console.print(
+        f"\nRun offline checks: pytest {output_path}"
+        f"\nAlso call read-only endpoints: {LIVE_ENV}=1 pytest {output_path}"
+    )
+
+
 @mcp_app.command("serve")
 def mcp_serve(
     domain: str = typer.Argument(
