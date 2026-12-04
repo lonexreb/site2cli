@@ -285,3 +285,66 @@ def test_har_is_saved_when_the_run_raises(
     result = CliRunner().invoke(cli.app, ["run", "local.test", "orders", "--har", str(out)])
     assert isinstance(result.exception, RuntimeError)
     assert json.loads(out.read_text())["log"]["entries"] == []
+
+
+def _sent_headers(out: Path) -> dict[str, str]:
+    entry = json.loads(out.read_text())["log"]["entries"][0]
+    return {h["name"].lower(): h["value"] for h in entry["request"]["headers"]}
+
+
+def test_standard_headers_given_on_the_command_line_are_recorded(
+    base_url: str, tmp_path: Path
+) -> None:
+    """#115: a Referer is not a credential, but its query string may hold one."""
+    from site2cli.config import extra_headers
+
+    _register(base_url)
+    out = tmp_path / "network.har"
+    given = [
+        "Referer: http://site/x?token=REFERER-SECRET&p=1",
+        "User-Agent: probe",
+        "Accept-Language: nl",
+        "X-Door: KNOCK-SECRET",
+        "Authorization: Bearer TYPED-SECRET",
+        "X-Auth-Token: NAMED-SECRET",
+    ]
+    try:
+        result = CliRunner().invoke(
+            cli.app,
+            ["run", "local.test", "orders", "--json", "--har", str(out)]
+            + [arg for header in given for arg in ("-H", header)],
+        )
+    finally:
+        extra_headers.set({})  # CliRunner runs in this process
+    assert result.exit_code == 0, result.output
+    sent = _sent_headers(out)
+    assert sent["referer"] == "http://site/x?token=%5Bredacted%5D&p=1"
+    assert (sent["user-agent"], sent["accept-language"]) == ("probe", "nl")
+    assert sent["x-door"] == sent["authorization"] == sent["x-auth-token"] == REDACTED
+    for secret in ("REFERER-SECRET", "KNOCK-SECRET", "TYPED-SECRET", "NAMED-SECRET"):
+        assert secret not in out.read_text()
+
+
+def test_stored_header_stays_redacted_even_with_a_standard_name(
+    base_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`auth header set` stores credentials: the allow-list is for --header only."""
+    from site2cli.config import extra_headers
+    from site2cli.registry import site_key
+
+    store: dict[tuple[str, str], str] = {}
+    keyring = "site2cli.auth.manager.keyring."
+    monkeypatch.setattr(keyring + "set_password", lambda s, k, v: store.__setitem__((s, k), v))
+    monkeypatch.setattr(keyring + "get_password", lambda s, k: store.get((s, k)))
+    AuthManager().store_header(site_key(base_url), "Referer", "http://site/STORED-REFERER")
+    _register(base_url)
+    out = tmp_path / "network.har"
+    args = ["run", "local.test", "orders", "--json", "--har", str(out)]
+    try:
+        # Also given now: still the stored name, so still redacted.
+        result = CliRunner().invoke(cli.app, [*args, "-H", "Referer: http://site/TYPED-REFERER"])
+    finally:
+        extra_headers.set({})
+    assert result.exit_code == 0, result.output
+    assert _sent_headers(out)["referer"] == REDACTED
+    assert "REFERER" not in out.read_text()

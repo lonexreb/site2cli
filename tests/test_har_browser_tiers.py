@@ -377,3 +377,37 @@ def test_stored_site_header_is_sent_by_a_workflow_run_but_kept_out_of_the_har(
     assert _Site.doors == ["STORED-SECRET"]  # the header really was sent
     assert "STORED-SECRET" not in out.read_text()
     assert _headers(_entries(out)[2]["request"])["x-door"] == REDACTED
+
+
+def test_standard_header_given_with_dash_h_is_recorded_on_the_page_path(
+    base_url: str, tmp_path: Path
+) -> None:
+    """#115 on the page-recorded path: same rules as the direct-API tier."""
+    _require_chromium()
+    _register(base_url)
+    out = tmp_path / "network.har"
+
+    async def run() -> dict:
+        extra_headers.set(
+            {
+                "X-Door": "KNOCK-SECRET",
+                "Accept-Language": "nl",
+                "Referer": f"{base_url}/from?token=QUERY-SECRET&p=1",
+            }
+        )
+        recorder = HarRecorder(out)
+        registry = SiteRegistry(get_config().db_path)
+        try:
+            return await Router(registry, har=recorder).execute("local.test", "page", {})
+        finally:
+            recorder.save()
+            registry.close()
+
+    result = asyncio.run(run())
+
+    assert result["transport"] == "workflow", result
+    sent = _headers(_entries(out)[2]["request"])
+    assert sent["accept-language"] == "nl" and sent["x-door"] == REDACTED
+    assert sent["referer"].endswith("p=1") and "redacted" in sent["referer"]
+    for secret in SECRETS:
+        assert secret not in out.read_text()

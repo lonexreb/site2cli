@@ -20,7 +20,7 @@ from typer.testing import CliRunner
 from site2cli.cli import _get_registry, app
 from site2cli.config import reset_config
 from site2cli.content.forms import field_values, parse_forms, select_form
-from site2cli.discovery.spec_diff import diff_endpoints
+from site2cli.discovery.spec_diff import diff_endpoints, endpoint_key
 from site2cli.discovery.trace import save_trace
 from site2cli.generators.test_gen import _returns_json
 from site2cli.models import (
@@ -507,15 +507,94 @@ def test_form_and_page_are_exclusive_but_coexist_on_different_paths(base_url: st
     data = json.loads(page.output)["data"]
     assert data["title"] == "About" and "Version 2.4.6" in data["text"]
 
-    # One path holds one kind of HTML action; the refusal names the kind it holds.
-    for flag, path, held in (("--page", PAGE, "form"), ("--form", "/admin/about/", "page")):
-        extra = ["auto"] if flag == "--form" else []
-        again = CliRunner().invoke(app, ["discover", base_url + path, flag, *extra, *LOGIN_HEADER])
-        assert again.exit_code == 1, again.output
-        assert f"is already registered as {held} action" in again.output
+
+
+def _kinds(base_url: str) -> dict[str, str | None]:
     site = _get_registry().get_site(site_key(base_url))
     assert site is not None
-    assert {a.name: html_kind(a.endpoint) for a in site.actions if a.endpoint} == kinds
+    return {a.name: html_kind(a.endpoint) for a in site.actions if a.endpoint}
+
+
+def _json(base_url: str, action: str, *args: str) -> dict:
+    result = CliRunner().invoke(
+        app, ["run", site_key(base_url), action, "--json", *args, *LOGIN_HEADER]
+    )
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output)["data"]
+
+
+def test_form_and_page_actions_coexist_on_one_path_with_stable_names(
+    base_url: str, tmp_path: Path
+) -> None:
+    """#115: one action per kind; the first keeps its name, the second says its kind."""
+    assert _discover(base_url, *LOGIN_HEADER).exit_code == 0
+    assert _kinds(base_url) == {ACTION: "form"}  # alone on its path: the name it always had
+    page = CliRunner().invoke(app, ["discover", base_url + PAGE, "--page", *LOGIN_HEADER])
+    assert page.exit_code == 0, page.output
+    assert f"{ACTION}_page" in page.output and "_page suffix" in page.output
+    # The other order, on another path: the page came first, the form is suffixed.
+    about = base_url + "/admin/about/"
+    assert CliRunner().invoke(app, ["discover", about, "--page", *LOGIN_HEADER]).exit_code == 0
+    form = CliRunner().invoke(app, ["discover", about, "--form", "auto", *LOGIN_HEADER])
+    assert form.exit_code == 0, form.output
+    kinds = {
+        ACTION: "form",
+        f"{ACTION}_page": "page",
+        "get_admin_about": "page",
+        "get_admin_about_form": "form",
+    }
+    assert _kinds(base_url) == kinds
+
+    def check_runs() -> None:
+        values = _json(base_url, ACTION, "id=352")
+        assert values["values"]["nickname"] == "Emma" and "text" not in values
+        text = _json(base_url, f"{ACTION}_page", "id=352")
+        assert "Great fit" in text["text"] and "links" in text and "values" not in text
+        assert _json(base_url, "get_admin_about")["title"] == "About"
+        assert [f["name"] for f in _json(base_url, "get_admin_about_form")["fields"]] == ["q"]
+
+    check_runs()
+
+    # Registering a kind again updates that action: no third one, no renaming.
+    assert _discover(base_url, *LOGIN_HEADER).exit_code == 0
+    for flags in (["--form", "auto"], ["--page"]):
+        again = CliRunner().invoke(app, ["discover", about, *flags, *LOGIN_HEADER])
+        assert again.exit_code == 0 and "suffix" not in again.output, again.output
+    assert _kinds(base_url) == kinds
+
+    # A normal re-discovery merges by kind and recomputes every name.
+    trace = save_trace(
+        [
+            CapturedExchange(
+                request=CapturedRequest(method="GET", url=base_url + "/api/orders"),
+                response=CapturedResponse(
+                    status=200, body='{"items": [{"id": 1}]}', content_type="application/json"
+                ),
+            )
+        ],
+        tmp_path / "orders.json",
+    )
+    for _ in range(2):
+        result = CliRunner().invoke(
+            app, ["discover", base_url + "/admin/", "--replay", str(trace), "--no-enhance"]
+        )
+        assert result.exit_code == 0, result.output
+        assert _kinds(base_url) == {**kinds, "get_api_orders": None}
+    site = _get_registry().get_site(site_key(base_url))
+    assert site is not None
+    counts = {a.name: a.success_count for a in site.actions}
+    assert counts[ACTION] == counts[f"{ACTION}_page"] == 1  # each kept its own history
+    check_runs()
+
+
+def test_endpoint_key_tells_html_kinds_apart_and_leaves_other_keys_alone() -> None:
+    def key(**marker: dict) -> tuple[str, str]:
+        return endpoint_key(EndpointInfo(method="get", path_pattern="/p", **marker))
+
+    assert key() == ("GET", "/p")
+    assert key(graphql={"key": "query:Orders"}) == ("GET", "/p#query:Orders")
+    keys = {key(), key(html_form={}), key(html_page={}), key(html_table={})}
+    assert len(keys) == 4
 
 
 def test_form_action_survives_rediscovery_and_skips_generated_client(

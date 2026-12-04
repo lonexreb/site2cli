@@ -30,6 +30,11 @@ _SECRET_NAME = re.compile(
     r"cookie|auth|token|secret|password|passwd|session|csrf|api[-_]?key|form_key", re.I
 )
 _EXT_KEY = "site2cli_har"
+# Standard request headers that are not credentials: given with --header they are
+# recorded (#115). Stored headers and secret-looking names are redacted regardless.
+_NOT_A_CREDENTIAL = frozenset(
+    {"referer", "accept", "accept-language", "user-agent", "origin", "content-type"}
+)
 
 
 class HarRecorder:
@@ -315,7 +320,9 @@ class HarRecorder:
 
     def _extra_names(self) -> set[str]:
         # A header given with --header is a credential whatever it is called.
-        return {name.lower() for name in extra_headers.get()} if self._redact else set()
+        if not self._redact:
+            return set()
+        return {name.lower() for name in extra_headers.get()} - _NOT_A_CREDENTIAL
 
     def _headers(
         self, headers: Iterable[tuple[str, str]], extra: set[str], url: str
@@ -330,8 +337,11 @@ class HarRecorder:
         ]
 
     def _header_value(self, name: str, value: str) -> str:
-        # A redirect target can carry a token in its query string.
-        return self._url(value)[0] if name.lower() == "location" else self._value(name, value)
+        # A redirect target, or the page a request came from, can carry a token
+        # in its query string.
+        if name.lower() in ("location", "referer"):
+            return self._url(value)[0]
+        return self._value(name, value)
 
     def _body(self, body: bytes, mime: str) -> str:
         text = body.decode("utf-8", errors="replace")
