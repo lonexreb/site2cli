@@ -169,6 +169,10 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **A replay has no judge.** Replaying saved steps re-performs clicks with no model looking at
   the page, so a run that may write is not saved without an explicit opt-in, a POST stays a write
   even when the action's endpoint is a GET, and a replay ending on a login page is not a success.
+- **Scrub at the end, not at the moment.** The interactive mode scrubbed a typed password from
+  captured requests when the step ran; a slow request captured later kept it, and so did the
+  URLs of filtered-out requests kept as examples in the capture statistics. A secret is removed
+  once, after the capture has finished, from everything that will be written or printed.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 
@@ -226,6 +230,10 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   that site was small (10–16 s), because the page itself keeps loading; simple pages gain most.
 - Quote the agent's numbers only after re-checking the two that matter (the fixed wait in the
   code, the dead API in a real browser) — both were confirmed before anything was posted.
+- The suite now takes about seven minutes and includes many real-browser tests with timing
+  assertions. One full run on a busy machine had a single failure that did not recur in the next
+  full run and could not be identified afterwards. Capture failing test names on every full run
+  (`-p no:cacheprovider` plus a grep for FAILED), and treat an unexplained failure as open.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
@@ -274,3 +282,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - Accessibility tree: Chromium main frame only, no iframes.
 - Step cache (#102): exercised with a scripted stand-in for the LLM against local pages only;
   never run against a real site. Only flat text results are remembered.
+- Interactive discovery (#107): checked with a scripted session on a real site, never on a real
+  terminal; a real Ctrl-C at the prompt and the hidden-input path are untested. Calls arriving
+  more than about 3 s after a step are reported with the next step.
+- An intermittent test failure under load is unidentified (see process notes).
