@@ -47,6 +47,7 @@ class Router:
         *,
         all_pages: bool = False,
         cache_steps: bool = False,
+        confirm_submit: bool = False,
     ) -> dict:
         """Execute an action using the best available tier.
 
@@ -59,6 +60,9 @@ class Router:
 
         A successful LLM-driven browser run is remembered as a workflow when it
         only read (issue #16); ``cache_steps`` also remembers one that may write.
+
+        A form-submit action sends its form only with ``confirm_submit``, and
+        only over direct HTTP: no other tier is ever tried for it.
         """
         site = self._registry.get_site(domain)
         if not site and all_pages:
@@ -91,10 +95,19 @@ class Router:
 
         # Try the action's current tier, then fall back
         failures: list[dict] = []
-        notes: dict = {"allow_writes": cache_steps, "refresh_reason": None}
+        notes: dict = {
+            "allow_writes": cache_steps,
+            "refresh_reason": None,
+            "confirm_submit": confirm_submit,
+        }
         _step_cache_notes.set(notes)
         browser_only = action.transport is Transport.BROWSER_REQUIRED
         tiers = _tier_fallback_order(action.tier)
+        submits = action.endpoint is not None and action.endpoint.html_form_submit is not None
+        if submits:
+            # A browser or a replayed workflow attempting it after a failure
+            # would be a second, unconfirmed submission.
+            tiers = [Tier.API]
         if all_pages:
             if browser_only or action.endpoint is None:
                 return _no_all_pages(f"{domain}/{action.name} has no direct-API endpoint")
@@ -135,7 +148,7 @@ class Router:
             self._record_metric(domain, action.name, tier, result, outcome, started)
             if tier is Tier.WORKFLOW and result.get("cached_steps"):
                 self._note_replay(domain, action, outcome, result, notes)
-            if tier is Tier.API:
+            if tier is Tier.API and not submits:  # one accepted write verifies nothing
                 self._record_http_evidence(domain, action, outcome)
             if outcome is Outcome.SUCCESS:
                 self._registry.record_action_result(domain, action.name, success=True)
@@ -162,7 +175,9 @@ class Router:
         """Execute on a specific tier."""
         notes = _step_cache_notes.get(None) or {}
         if tier == Tier.API and action.endpoint:
-            return await self._direct_api.execute(site, action.endpoint, params)
+            # Only a confirmed run says so: every other call stays the plain three arguments.
+            confirm = {"confirm_submit": True} if notes.get("confirm_submit") else {}
+            return await self._direct_api.execute(site, action.endpoint, params, **confirm)
 
         elif tier == Tier.WORKFLOW and action.workflow_id:
             workflow_path = self._config.workflows_dir / f"{action.workflow_id}.json"

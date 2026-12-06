@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qsl, urlparse
 
+from site2cli.content.forms import settable
 from site2cli.discovery.analyzer import _normalize_path
 from site2cli.discovery.spec_generator import make_unique_operation_ids
 from site2cli.models import (
@@ -69,7 +70,8 @@ async def discover_table_action(
     ``kind`` is what the action reads from the page: ``"table"`` its rows,
     ``"page"`` the page itself (#110: title, text and links; ``select`` is not
     read), ``"form"`` a form's current field values (#111). Each is the same
-    GET; nothing is ever submitted.
+    GET; nothing is ever submitted. ``"form_submit"`` reads the form the same
+    way, and registers an action that submits it when run with ``--submit``.
 
     The fetch goes through the API tier itself (stored cookies, ``--header``,
     proxy, outcome classification), so a page that registers is a page that runs.
@@ -79,7 +81,9 @@ async def discover_table_action(
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
     path = parsed.path or "/"
     pattern, path_values, named_after = _parameterise(path, set(query))
-    marker = f"html_{kind}"
+    submit = kind == "form_submit"
+    read_as = "form" if submit else kind  # discovery itself only ever reads
+    marker = f"html_{read_as}"
     # "candidates" asks this one fetch for the tables/forms not chosen; it is not stored.
     # A page has no title yet: the first fetch has nothing to compare.
     spec = {} if kind == "page" else {"select": "" if select == "auto" else select, "candidates": 1}
@@ -112,7 +116,7 @@ async def discover_table_action(
             f"No {kind} registered ({result.get('outcome')}): {result.get('error')}"
         )
     data = result["data"]
-    if kind == "form":
+    if read_as == "form":
         # Evidence for later runs: names and labels of the readable fields.
         # Never a value, and never a secret field's name (form_key is on the
         # login page too, so it would vouch for it).
@@ -127,11 +131,36 @@ async def discover_table_action(
     else:
         evidence = {"select": spec["select"], "columns": data["columns"]}
     setattr(endpoint, marker, evidence)
+    if submit:
+        form = data["form"]
+        if form["method"] not in ("get", "post") or "multipart" in form.get("enctype", ""):
+            raise TableDiscoveryError(
+                f"No form_submit registered: a {form['method']} {form.get('enctype', '')} form"
+                " cannot be submitted over HTTP here (only urlencoded GET or POST)"
+            )
+        # ponytail: a field named like one of the page URL's own arguments
+        # cannot be set (the name is taken); it is sent as the page holds it.
+        taken = {p.name for p in endpoint.parameters}
+        names = dict.fromkeys(f["name"] for f in data["fields"] if settable(f))
+        endpoint = endpoint.model_copy(
+            update={
+                "method": form["method"].upper(),
+                "html_form": None,
+                "html_form_submit": evidence,
+                # Names only, as for the read action: no example value is stored.
+                "parameters": [
+                    *endpoint.parameters,
+                    *(ParameterInfo(name=n, location="body") for n in names if n not in taken),
+                ],
+                "description": f"submit {named_after}",
+                "response_content_type": "text/html",
+            }
+        )
 
     def same_page(action: SiteAction) -> bool:
         ep = action.endpoint
         return ep is not None and (ep.method.upper(), ep.path_pattern) == (
-            "GET",
+            endpoint.method,
             endpoint.path_pattern,
         )
 
@@ -142,7 +171,8 @@ async def discover_table_action(
         # ponytail: a path already captured as an API endpoint is still refused;
         # upgrade by giving the HTML action its kind suffix here too.
         raise TableDiscoveryError(
-            f"GET {endpoint.path_pattern} is already registered as action '{plain.name}'"
+            f"{endpoint.method} {endpoint.path_pattern} is already registered as"
+            f" action '{plain.name}'"
         )
     existing = next((a for a in here if html_kind(a.endpoint) == kind), None)
     if existing is not None:
@@ -157,7 +187,7 @@ async def discover_table_action(
             # The first kind on this path keeps the plain name; a later one says
             # what it is. In the description, so a full discover (which rebuilds
             # every ID from it) gives the same name whatever the order.
-            endpoint.description = f"GET {named_after} {kind}"
+            endpoint.description = f"{endpoint.method} {named_after} {kind}"
         # The ID a full discover would give it, after the endpoints already known.
         known = [a.endpoint for a in site.actions if a.endpoint]
         name = make_unique_operation_ids([*known, endpoint])[-1]
@@ -166,7 +196,10 @@ async def discover_table_action(
         action = SiteAction(
             name=name,
             description=(
-                f"Current field values of the form at {endpoint.path_pattern} (read-only)"
+                f"Submits the form at {endpoint.path_pattern} ({endpoint.method}; a write:"
+                " runs only with --submit)"
+                if submit
+                else f"Current field values of the form at {endpoint.path_pattern} (read-only)"
                 if kind == "form"
                 else f"Title, text and links of the page at {endpoint.path_pattern}"
                 if kind == "page"

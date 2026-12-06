@@ -188,6 +188,10 @@ class EndpointInfo(BaseModel):
     # {"select": as for html_table, "fields": [names seen at discovery], "labels": {name: label}}.
     # Names and labels only: a field's value is never stored.
     html_form: dict | None = None
+    # Set for an action that submits a form (opt-in, `discover --form-submit`): the same
+    # evidence as html_form. The path is the page holding the form; hidden fields and the
+    # target URL are read from that page on every run. Always a write: see is_replay_safe.
+    html_form_submit: dict | None = None
     # Set for a page registered as it is, without a table (issue #110):
     # {"title": "<the page's <title> at discovery>"}.
     html_page: dict | None = None
@@ -539,8 +543,10 @@ def is_html_action(endpoint: EndpointInfo) -> bool:
 
 
 def html_kind(endpoint: EndpointInfo) -> str | None:
-    """Which HTML action this is: ``"table"``, ``"page"``, ``"form"``, or ``None``."""
+    """Which HTML action this is: ``"table"``, ``"page"``, ``"form"``,
+    ``"form_submit"``, or ``None``."""
+    kinds = ("table", "page", "form", "form_submit")
     return next(
-        (k for k in ("table", "page", "form") if getattr(endpoint, f"html_{k}") is not None),
+        (k for k in kinds if getattr(endpoint, f"html_{k}") is not None),
         None,
     )
