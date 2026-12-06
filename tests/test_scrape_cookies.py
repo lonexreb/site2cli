@@ -131,3 +131,23 @@ def test_redirect_to_another_port_does_not_carry_the_cookie(sites):
     assert site.cookies_seen == ["admin=s3cret"]
     assert other.cookies_seen == [""]
     assert result.exit_code == 1  # the other app answered with its login page
+
+
+def test_https_to_http_hop_loses_the_site_scope():
+    from site2cli.content.converter import _same_site_hop
+    from site2cli.registry import site_key
+
+    assert _same_site_hop("https://example.test/a", "https://example.test/b", site_key)
+    assert _same_site_hop("http://example.test/a", "https://example.test/a", site_key)
+    assert not _same_site_hop("https://example.test/a", "http://example.test/a", site_key)
+    assert not _same_site_hop("https://example.test/a", "https://example.test:8443/a", site_key)
+
+
+def test_password_text_in_a_comment_or_script_is_not_a_login_page():
+    from site2cli.content.converter import _has_password_input
+
+    assert _has_password_input('<form><input TYPE="Password" name="p"></form>')
+    assert not _has_password_input('<!-- <input type="password"> --><p>docs</p>')
+    assert not _has_password_input("<script>var t = '<input type=password>';</script>")
+    assert not _has_password_input('<input type="text" name="password">')
+

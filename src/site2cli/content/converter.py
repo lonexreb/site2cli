@@ -221,7 +221,7 @@ def fetch_and_convert(
 
         def scope_to_site(request: httpx.Request) -> None:
             # Runs for every hop; a redirect copies the previous hop's headers.
-            same_site = site_key(str(request.url)) == site_key(url)
+            same_site = _same_site_hop(url, str(request.url), site_key)
             for name, value in (site_headers or {}).items():
                 if same_site:
                     request.headers[name] = value
@@ -252,16 +252,40 @@ def fetch_and_convert(
         }
 
     converted = convert_page(response.text, output_format, main_content_only)
-    from site2cli.content.tables import _PASSWORD_FIELD
-
     return {
         # ponytail: any password field means "login page", as for page and table
         # actions, so a public page with a sign-in box in its header is flagged
         # too. Upgrade: require the field inside the main content.
-        "login_page": bool(_PASSWORD_FIELD.search(response.text)),
+        "login_page": _has_password_input(response.text),
         "content": converted,
         "url": str(response.url),
         "status_code": response.status_code,
         "content_type": content_type.split(";")[0].strip(),
         "format": output_format,
     }
+
+
+def _same_site_hop(original: str, hop: str, site_key) -> bool:
+    """True when a redirect hop may still receive the site's cookies and headers."""
+    from urllib.parse import urlsplit
+
+    # An https -> http hop keeps the same site key (default ports are dropped) but
+    # would send the credentials in cleartext; http -> https is the normal upgrade.
+    downgrade = urlsplit(original).scheme == "https" and urlsplit(hop).scheme != "https"
+    return site_key(hop) == site_key(original) and not downgrade
+
+
+def _has_password_input(html: str) -> bool:
+    """True when the page has a real <input type=password>, not just the text of one."""
+    from html.parser import HTMLParser
+
+    class _Finder(HTMLParser):
+        found = False
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "input" and (dict(attrs).get("type") or "").lower() == "password":
+                self.found = True
+
+    finder = _Finder()  # comments and <script>/<style> bodies never reach handle_starttag
+    finder.feed(html)
+    return finder.found
