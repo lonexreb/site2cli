@@ -263,7 +263,12 @@ def test_submit_sends_fresh_hidden_fields_and_the_arguments(base_url: str) -> No
             "action": "/admin/review/save/id/353/",
             "fields": ["product_id", "detail", "nickname", "status_id"],
         },
-        "landed": {"status_code": 200, "path": "/admin/review/", "form_returned": False},
+        "landed": {
+            "status_code": 200,
+            "path": "/admin/review/",
+            "form_returned": False,
+            "success_message": "You saved it.",
+        },
     }
     assert _Admin.keys[-1] not in json.dumps(out)
 
@@ -388,7 +393,8 @@ def test_the_form_shown_again_without_an_error_is_a_success() -> None:
 
     page = {"outcome": "success", "data": {"text": _edit("k")}, "headers": {}}
     done = submit_result(page, {"fields": ["nickname"]})
-    assert done["outcome"] == "success" and done["data"] == {"form_returned": True}
+    assert done["outcome"] == "success"
+    assert done["data"] == {"form_returned": True, "success_message": ""}
     # A hidden error template and script text are not errors; an invalid field is.
     assert error_markers(_edit("k")) == []
     assert error_markers('<script>"<p class=error>x</p>"</script><input aria-invalid="true">') == [

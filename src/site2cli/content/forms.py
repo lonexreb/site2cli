@@ -33,6 +33,7 @@ _VOID = frozenset(
 # paragraph is missed; one that always ships a filled error element (Bootstrap's
 # static invalid-feedback) is always refused. Upgrade: a per-action success marker.
 _ERROR_CLASS = re.compile(r"(?:^|[\s_-])(?:errors?|errorlist|invalid|danger)(?:$|[\s_-])", re.I)
+_SUCCESS_CLASS = re.compile(r"(?:^|[\s_-])success(?:$|[\s_-])", re.I)
 
 
 def _clean(parts: list[str]) -> str:
@@ -436,60 +437,97 @@ def submission(form: HtmlForm, values: dict) -> tuple[list[tuple[str, str]], str
     return pairs, ""
 
 
-class _ErrorParser(HTMLParser):
-    def __init__(self) -> None:
+def _hidden(tag: str, attr: dict[str, str]) -> bool:
+    return (
+        tag in _NO_TEXT
+        or "hidden" in attr
+        or "display:none" in attr.get("style", "").replace(" ", "").lower()
+    )
+
+
+class _MarkerParser(HTMLParser):
+    """Text of the visible, non-empty elements whose class matches ``pattern``."""
+
+    # ponytail: hidden means the hidden attribute, an inline display:none, or
+    # template/script/style content, on the element or an ancestor. An element
+    # only a stylesheet hides looks visible here (see submit_result's `before`),
+    # and a hidden element that is never closed hides the rest of the page.
+    # Upgrade: judge the landing page in the browser tier.
+
+    def __init__(self, pattern: re.Pattern[str]) -> None:
         super().__init__(convert_charrefs=True)
         self.messages: list[str] = []
         self.invalid = False
-        self._depth = 0  # open elements inside the error element being read
+        self._pattern = pattern
+        self._depth = 0  # open elements inside the matching element being read
         self._parts: list[str] = []
-        self._skip = 0
+        # The hidden element being skipped: its tag and how many of that tag
+        # are open, so an unclosed <p> or <li> inside it cannot end it early.
+        self._hidden_tag = ""
+        self._hidden_open = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr = {k: v or "" for k, v in attrs}
-        if tag in _NO_TEXT:
-            self._skip += 1
+        if self._hidden_open:
+            self._hidden_open += tag == self._hidden_tag
             return
+        attr = {k: v or "" for k, v in attrs}
         if attr.get("aria-invalid") == "true":
             self.invalid = True
         if tag in _VOID:
             return
-        if self._depth:
+        if _hidden(tag, attr):
+            self._hidden_tag, self._hidden_open = tag, 1
+        elif self._depth:
             self._depth += 1
-        elif (
-            _ERROR_CLASS.search(attr.get("class", ""))
-            and "hidden" not in attr
-            and "display:none" not in attr.get("style", "").replace(" ", "")
-        ):
+        elif self._pattern.search(attr.get("class", "")):
             self._depth, self._parts = 1, []
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in _NO_TEXT:
-            self._skip = max(self._skip - 1, 0)
+        if self._hidden_open:
+            self._hidden_open -= tag == self._hidden_tag
         elif self._depth and tag not in _VOID:
             self._depth -= 1
             if not self._depth and _clean(self._parts):
                 self.messages.append(_clean(self._parts)[:200])
 
     def handle_data(self, data: str) -> None:
-        if self._depth and not self._skip:
+        if self._depth and not self._hidden_open:
             self._parts.append(data)
+
+
+def _markers(html: str, pattern: re.Pattern[str]) -> _MarkerParser:
+    parser = _MarkerParser(pattern)
+    parser.feed(html)
+    parser.close()
+    return parser
 
 
 def error_markers(html: str) -> list[str]:
     """Text of the page's visible error elements (at most five)."""
-    parser = _ErrorParser()
-    parser.feed(html)
-    parser.close()
+    parser = _markers(html, _ERROR_CLASS)
     return parser.messages[:5] or ["a field is marked invalid"] * parser.invalid
 
 
-def submit_result(result: dict, spec: dict) -> dict:
+def submit_result(result: dict, spec: dict, *, before: str = "", moved_away: str = "") -> dict:
     """Judge the page a submission ended on (a successful HTML fetch).
 
-    An HTTP 200 proves little: a login page, or the form shown again with an
-    error, is also a 200. Neither is success. The page itself is never returned.
+    An HTTP 200 proves little: a login page, the form shown again with an
+    error, or the dashboard a refused session is redirected to, is also a 200.
+    The rule (issue #123), first match wins:
+
+    1. a visible error element, or a login page: not success;
+    2. redirected to a page that is neither the form's page nor its target
+       (``moved_away``, that page's path) with no visible success element:
+       ``unexpected_response`` to review, since nothing says the write was taken;
+    3. otherwise success.
+
+    An error element the form page (``before``) already showed word for word
+    is passed over only beside a success element: static markup a stylesheet
+    hides, not this submission's error. The page itself is never returned.
     """
+    # ponytail: a success element is one whose class says "success" and holds
+    # text; a site that confirms in plain words after redirecting elsewhere is
+    # reported for review, never as saved. Upgrade: a per-action success marker.
     data = result.get("data")
     html = data.get("text", "") if isinstance(data, dict) else ""
     base = {**result, "data": None}
@@ -497,7 +535,11 @@ def submit_result(result: dict, spec: dict) -> dict:
         return {**base, **failure(Outcome.CHALLENGE, "Bot challenge page returned")}
     expected = set(spec.get("fields") or [])
     returned = any(expected & f.names for f in parse_forms(html))
+    saved = _markers(html, _SUCCESS_CLASS).messages
     errors = error_markers(html)
+    if errors and saved:
+        static = set(error_markers(before))
+        errors = [e for e in errors if e not in static]
     if errors:
         what = "The form came back with an error" if returned else "The page shows an error"
         return {
@@ -513,4 +555,18 @@ def submit_result(result: dict, spec: dict) -> dict:
                 requires_review=True,
             ),
         }
-    return {**base, "outcome": Outcome.SUCCESS.value, "data": {"form_returned": returned}}
+    if moved_away and not saved:
+        return {
+            **base,
+            **failure(
+                Outcome.UNEXPECTED_RESPONSE,
+                f"The submission was redirected to {moved_away}, which is not the form's page"
+                " or its target and shows no success message; check whether the change was made",
+                requires_review=True,
+            ),
+        }
+    return {
+        **base,
+        "outcome": Outcome.SUCCESS.value,
+        "data": {"form_returned": returned, "success_message": saved[0] if saved else ""},
+    }
