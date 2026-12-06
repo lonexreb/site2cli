@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import httpx
 
 
 def html_to_markdown(html: str) -> str:
@@ -181,7 +184,7 @@ def fetch_and_convert(
     output_format: str = "markdown",
     main_content_only: bool = True,
     headers: dict[str, str] | None = None,
-    cookies: dict[str, str] | None = None,
+    cookies: dict[str, str] | httpx.Cookies | None = None,
     proxy: str | None = None,
     timeout: int = 30,
     site_headers: dict[str, str] | None = None,
@@ -193,14 +196,16 @@ def fetch_and_convert(
         output_format: Output format (markdown, text, html).
         main_content_only: Extract main content only.
         headers: Additional HTTP headers.
-        cookies: Cookies to send.
+        cookies: Cookies to send; dropped when a redirect leaves this URL's
+            site (host and port).
         proxy: Proxy URL.
         timeout: Request timeout in seconds.
         site_headers: Headers stored for this URL's site. Unlike ``headers``,
             they are dropped when a redirect leaves that site (host and port).
 
     Returns:
-        Dict with content, url, status_code, and content_type.
+        Dict with content, url, status_code, content_type and, for HTML,
+        login_page (the page has a password field).
     """
     import httpx
 
@@ -211,17 +216,24 @@ def fetch_and_convert(
         client_kwargs["headers"] = headers
     if cookies:
         client_kwargs["cookies"] = cookies
-    if site_headers:
+    if site_headers or cookies:
         from site2cli.registry import site_key
 
         def scope_to_site(request: httpx.Request) -> None:
             # Runs for every hop; a redirect copies the previous hop's headers.
             same_site = site_key(str(request.url)) == site_key(url)
-            for name, value in site_headers.items():
+            for name, value in (site_headers or {}).items():
                 if same_site:
                     request.headers[name] = value
                 else:
                     request.headers.pop(name, None)
+            if cookies and not same_site:
+                # A cookie jar is scoped by host, not port: without this a redirect
+                # to another app on the same host would receive the site's cookies.
+                # ponytail: this also drops cookies the other site set earlier in
+                # the same redirect chain; keep a per-site jar if a login round
+                # trip through another host ever has to work in one scrape.
+                request.headers.pop("cookie", None)
 
         client_kwargs["event_hooks"] = {"request": [scope_to_site]}
 
@@ -240,8 +252,13 @@ def fetch_and_convert(
         }
 
     converted = convert_page(response.text, output_format, main_content_only)
+    from site2cli.content.tables import _PASSWORD_FIELD
 
     return {
+        # ponytail: any password field means "login page", as for page and table
+        # actions, so a public page with a sign-in box in its header is flagged
+        # too. Upgrade: require the field inside the main content.
+        "login_page": bool(_PASSWORD_FIELD.search(response.text)),
         "content": converted,
         "url": str(response.url),
         "status_code": response.status_code,

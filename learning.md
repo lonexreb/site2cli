@@ -192,6 +192,12 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   as from the output.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
+- **A parameter nobody passes is not a feature.** `fetch_and_convert` always accepted cookies;
+  `scrape` never passed the stored ones, so it returned the sign-in page with a 200 (#45). It
+  now sends the host's scoped jar, drops it when a redirect leaves the host:port, and exits 1
+  with a warning when the fetched page has a password field. The stored jar is still per host,
+  so a direct scrape of another port on the same host gets the same cookies; `extract` and
+  `search --scrape` use the same fetch and still send none.
 
 ## Process notes
 

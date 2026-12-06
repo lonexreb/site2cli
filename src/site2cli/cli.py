@@ -1356,6 +1356,7 @@ def scrape(
             main_content_only=main_content,
             proxy=proxy,
             headers=headers,
+            cookies=AuthManager().get_httpx_cookies(site_key(url)),
             site_headers=stored,
         )
 
@@ -1372,6 +1373,15 @@ def scrape(
             console.print(Markdown(content))
         else:
             console.print(content)
+
+    if result.get("login_page"):
+        # After the content, on stderr: what was fetched is still shown, but a
+        # 200 with a sign-in form is not the page that was asked for.
+        Console(stderr=True).print(
+            "[yellow]Got a login page instead of the page (auth_required). Store the site's "
+            "session cookie with `site2cli cookies set`, or pass one with --header.[/yellow]"
+        )
+        raise typer.Exit(1)
 
 
 # --- Search, Chunk & PDF Commands ---

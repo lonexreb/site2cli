@@ -116,12 +116,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1122 unit/integration tests (no network)
+pytest                    # 1133 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1128 tests (1122 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1139 tests (1133 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -196,6 +196,7 @@ pytest -v                 # Verbose output
 - `test_interactive_discover.py` — `discover --interactive` with scripted commands; confirmation before writes, typed secrets scrubbed
 - `test_page_actions.py` — `discover --page`: a table-less page as an action (HTML navigation, login page is not success)
 - `test_html_form_actions.py` — `discover --form`: read a form's field values, never submit; secrets redacted
+- `test_scrape_cookies.py` — `scrape` sends stored cookies (path-scoped, dropped on a redirect to another host or port); a login page exits 1 with a warning
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 
