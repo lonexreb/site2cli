@@ -192,12 +192,22 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   as from the output.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
+- **A local server that holds the user's login is a new way in, so it starts closed (#9).**
+  `serve` listens on 127.0.0.1 only, wants a per-run bearer token, checks the `Host` header
+  (a rebinding page reaches loopback but cannot fake it), sends no CORS header and refuses
+  writes unless started with `--allow-writes`. It also parts from the first rule above: an
+  unknown argument of a read is rejected, not forwarded, because the caller is a program rather
+  than the user at a prompt. Stored credential values are removed from every response, since a
+  "who am I" endpoint echoes the headers it was sent.
 - **A parameter nobody passes is not a feature.** `fetch_and_convert` always accepted cookies;
   `scrape` never passed the stored ones, so it returned the sign-in page with a 200 (#45). It
   now sends the host's scoped jar, drops it when a redirect leaves the host:port, and exits 1
   with a warning when the fetched page has a password field. The stored jar is still per host,
   so a direct scrape of another port on the same host gets the same cookies; `extract` and
-  `search --scrape` use the same fetch and still send none.
+  `search --scrape` use the same fetch and still send none. Review then found two holes:
+  an https to http redirect keeps the same site key, so the scope check now also refuses a
+  downgrade; and a regex over the source flagged a password field quoted in a comment or
+  script, so the page is parsed and only a real `<input type=password>` counts.
 
 ## Process notes
 
@@ -323,3 +333,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   (product material). A form action reads only controls inside a `<form>`; forms built
   by JavaScript (the product edit page) yield nothing. A page can hold only one kind of HTML
   action. The direct-API tier does not follow redirects, so a page action's URL is the one asked.
+- Local API server (#9): `serve` is tested against a local fixture only, never a real site. One
+  request at a time; loopback only (no team gateway, no TLS); actions without an endpoint take
+  no arguments; a credential the upstream returns transformed (base64, URL-encoded) is not
+  scrubbed. The issue's FastAPI code generator and webhooks are not built.

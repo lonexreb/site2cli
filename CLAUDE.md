@@ -19,6 +19,7 @@ src/site2cli/
 ├── har.py              # HAR 1.2 export of the requests a run makes (`run --har`), secrets redacted
 ├── graphql.py          # GraphQL detection, operation parsing, request body and error classification
 ├── streams.py          # SSE line parser, WebSocket frame-shape summary, stream bounds
+├── serve.py            # `serve <site>`: actions as a local HTTP API (127.0.0.1, bearer token, reads only by default)
 ├── discovery/
 │   ├── capture.py      # CDP-based network traffic capture
 │   ├── analyzer.py     # LLM-assisted pattern analysis
@@ -116,12 +117,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1133 unit/integration tests (no network)
+pytest                    # 1147 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1139 tests (1133 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1153 tests (1147 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -196,6 +197,7 @@ pytest -v                 # Verbose output
 - `test_interactive_discover.py` — `discover --interactive` with scripted commands; confirmation before writes, typed secrets scrubbed
 - `test_page_actions.py` — `discover --page`: a table-less page as an action (HTML navigation, login page is not success)
 - `test_html_form_actions.py` — `discover --form`: read a form's field values, never submit; secrets redacted
+- `test_serve.py` — `serve`: loopback bind, bearer token, Host check, writes refused by default, unknown action/argument, credentials scrubbed (13 tests)
 - `test_scrape_cookies.py` — `scrape` sends stored cookies (path-scoped, dropped on a redirect to another host or port); a login page exits 1 with a warning
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
