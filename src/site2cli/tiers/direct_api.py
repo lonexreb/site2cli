@@ -8,6 +8,7 @@ import importlib.util
 import inspect
 import time
 from collections.abc import Awaitable, Callable
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urljoin, urlsplit
@@ -16,6 +17,7 @@ import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers, get_config
+from site2cli.content.converter import _same_site_hop
 from site2cli.content.forms import (
     form_result,
     parse_forms,
@@ -310,7 +312,21 @@ class DirectAPIExecutor:
         not_sent = {"submitted": False, **self._transport("http")}
         # One client for the read and the submission: a cookie the page sets
         # (a CSRF cookie paired with its hidden field) goes back with the form.
-        async with httpx.AsyncClient(**self._client_kwargs(site, headers)) as client:
+        kwargs = self._client_kwargs(site, headers)
+        keep, send = _own_cookie_hooks(site.base_url)
+
+        async def keep_cookies(response: httpx.Response) -> None:
+            keep(response)
+
+        async def send_cookies(request: httpx.Request) -> None:
+            send(request)
+
+        hooks = kwargs.get("event_hooks") or {}  # the HAR's, which must see the Cookie header
+        kwargs["event_hooks"] = {
+            "request": [send_cookies, *hooks.get("request", [])],
+            "response": [keep_cookies, *hooks.get("response", [])],
+        }
+        async with httpx.AsyncClient(**kwargs) as client:
             got = await self._execute_http(
                 site, page, {k: v for k, v in params.items() if k not in fields}, client=client
             )
@@ -348,6 +364,7 @@ class DirectAPIExecutor:
                 request["content"] = urlencode(pairs).encode()
                 request["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
             sent = {"submitted": True, **self._transport("http")}
+            redirected = False
             try:
                 response = await client.request(method, target, **request)
                 for _ in range(_SUBMIT_REDIRECTS):
@@ -359,13 +376,23 @@ class DirectAPIExecutor:
                     if _origin(landing) != _origin(target):
                         break
                     response = await client.get(landing)
+                    redirected = True
             except httpx.HTTPError as exc:
                 return {**classify_exception(exc), **sent}
             result = classify_response(response, expects_json=False)
             if result.get("outcome") != Outcome.SUCCESS.value:
                 # The error page is not returned: it may echo what was sent.
                 return {**result, "data": None, **sent}
-            result = submit_result(result, spec)
+            # A redirect to some other page (the dashboard, when the session
+            # was not accepted) is not evidence that anything was saved.
+            own = {urlsplit(u).path.rstrip("/") for u in (got["url"], target)}
+            away = redirected and response.url.path.rstrip("/") not in own
+            result = submit_result(
+                result,
+                spec,
+                before=got["data"]["text"],
+                moved_away=response.url.path if away else "",
+            )
             if result.get("outcome") == Outcome.SUCCESS.value:
                 secret = secret_names(form)
                 result["data"] = {
@@ -696,6 +723,56 @@ def _not_a_stream(response: httpx.Response) -> dict:
         **base,
         **failure(Outcome.UNEXPECTED_RESPONSE, f"Expected an event stream but got {got}"),
     }
+
+
+def _own_cookie_hooks(
+    base_url: str,
+) -> tuple[Callable[[httpx.Response], None], Callable[[httpx.Request], None]]:
+    """``(keep, send)``: carry the cookies a site sets for its own host name
+    from one response of a client to its later requests.
+
+    Python's cookie jar refuses ``Domain=localhost`` (a domain without a dot),
+    so such a session cookie set by a page read never reached the form's POST
+    (issue #123). They are held here instead and sent only to the site's exact
+    host and port, never on an https to http hop.
+    """
+    # ponytail: Domain equal to the host only (a parent domain is the jar's
+    # job), Path and Max-Age=0 honoured, Expires and Secure not. Upgrade: a
+    # cookie policy for the jar that accepts dotless domains.
+    held: dict[str, tuple[str, str]] = {}  # name -> (value, path)
+
+    def keep(response: httpx.Response) -> None:
+        if not _same_site_hop(base_url, str(response.url), site_key):
+            return
+        for raw in response.headers.get_list("set-cookie"):
+            cookie: SimpleCookie = SimpleCookie()
+            try:
+                cookie.load(raw)
+            except CookieError:
+                continue
+            for name, morsel in cookie.items():
+                if morsel["domain"].lstrip(".").lower() != response.url.host:
+                    continue
+                if morsel["max-age"] == "0" or not morsel.coded_value:
+                    held.pop(name, None)
+                else:
+                    held[name] = (morsel.coded_value, morsel["path"].rstrip("/"))
+
+    def send(request: httpx.Request) -> None:
+        if not _same_site_hop(base_url, str(request.url), site_key):
+            return
+        present = request.headers.get("cookie", "")
+        names = {part.split("=")[0].strip() for part in present.split(";")}
+        path = request.url.path
+        extra = [
+            f"{name}={value}"
+            for name, (value, scope) in held.items()
+            if name not in names and (path == scope or path.startswith(scope + "/"))
+        ]
+        if extra:
+            request.headers["cookie"] = "; ".join(filter(None, [present, *extra]))
+
+    return keep, send
 
 
 def _origin(url: str) -> str:

@@ -215,6 +215,16 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   an https to http redirect keeps the same site key, so the scope check now also refuses a
   downgrade; and a regex over the source flagged a password field quoted in a comment or
   script, so the page is parsed and only a real `<input type=password>` counts.
+- **After a write, absence of an error is not evidence (#123).** The first real submits (a
+  Magento admin) were wrong both ways. The session cookie came with `Domain=localhost`, which
+  Python's cookie jar refuses (no dot), so the POST went without it, was answered 302 to the
+  dashboard, saved nothing and was called success; and a save that worked was called failed
+  because of a static `_error` tooltip that only a stylesheet hides. Now: cookies a site sets
+  for its own host name are carried from the read to the submit, to the exact host:port only;
+  a redirect to a page that is neither the form's page nor its target needs a visible
+  success element, or the run is `unexpected_response` with `requires_review`; hidden ancestors
+  hide their error elements; and an error element the form page already showed word for word
+  is passed over only beside a success element. The write is still sent once.
 
 ## Process notes
 
@@ -285,7 +295,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 
 ## Open questions
 
-- Form submission (`--form-submit`): exercised against a local fixture only, never a real site.
+- Form submission evidence (#123): the fix is checked on a fixture imitating the Magento
+  behaviour, not re-run on the real admin. A site that confirms a save in plain words after
+  redirecting elsewhere is reported for review; a stylesheet-hidden error on a landing page
+  without a success element still fails the run; the cookie carry is on the submit path only.
+- Form submission (`--form-submit`): first exercised against a local fixture only (see #123).
   The pressed button's name is not sent, a typed password cannot be supplied, multipart forms
   are refused, error detection is by class name (`error`, `errorlist`, `invalid-feedback`...),
   `run --session` and MCP callers cannot confirm, and a later full discover puts the action in
