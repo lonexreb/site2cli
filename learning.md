@@ -190,6 +190,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - **A CSRF token is on the login form too.** Using it as evidence that "the expected form is
   here" would let a login page pass; secret-named fields are excluded from the evidence as well
   as from the output.
+- **A form submission is its own action, confirmed on every run.** `discover --form-submit`
+  registers it (never `--form`); `run --submit` sends it. The page is read first each run, so
+  the form key is fresh and the target comes from the page; the form is sent once, never
+  retried, and no other tier is tried after a failure, because a browser "finishing the job"
+  would be a second, unconfirmed write. A 200 is not success: the landing page is read, and a
+  login page or an error element fails the run with `requires_review`. A password-type field is
+  only identifiable from the markup, so the HAR recorder is told its name before the request.
 - **Errors must say why.** A bad API key surfaced as "did not reach the goal"; "No API traffic
   captured" appeared on a page making 20+ XHR calls.
 - **A local server that holds the user's login is a new way in, so it starts closed (#9).**
@@ -278,6 +285,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 
 ## Open questions
 
+- Form submission (`--form-submit`): exercised against a local fixture only, never a real site.
+  The pressed button's name is not sent, a typed password cannot be supplied, multipart forms
+  are refused, error detection is by class name (`error`, `errorlist`, `invalid-feedback`...),
+  `run --session` and MCP callers cannot confirm, and a later full discover puts the action in
+  the generated client as a plain POST to the page path, which is not a submission.
 - Mutate and navigate tasks (96 of 182 on shop-admin) are untested.
 - Table actions: path parameters (#75) and header-aware selection (#74) landed; actions registered
   earlier with literal paths are not upgraded. Review ratings live on the review edit page,

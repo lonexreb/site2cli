@@ -513,6 +513,13 @@ def discover(
         "(it never submits): 'auto' (the form with the most visible fields), a 1-based index, "
         "or a form id / class. Password and token fields are listed without their value",
     ),
+    form_submit: Optional[str] = typer.Option(
+        None,
+        "--form-submit",
+        help="Register an action that SUBMITS the page's HTML form over HTTP (a write; chosen "
+        "like --form). Discovery only reads the page. The action sends nothing unless it is "
+        "run with --submit",
+    ),
     webmcp: bool = typer.Option(
         False,
         "--webmcp",
@@ -525,7 +532,12 @@ def discover(
     # What the page is registered as, without a browser: at most one of these.
     html_flags = [
         flag
-        for flag, given in [("--page", page), ("--table", table is not None), ("--form", form)]
+        for flag, given in [
+            ("--page", page),
+            ("--table", table is not None),
+            ("--form", form),
+            ("--form-submit", form_submit),
+        ]
         if given not in (None, False)
     ]
     if len(html_flags) > 1:
@@ -558,6 +570,7 @@ def discover(
                 (table is not None, "--table fetches the page over HTTP: there is no browser."),
                 (page, "--page fetches the page over HTTP: there is no browser."),
                 (form is not None, "--form fetches the page over HTTP: there is no browser."),
+                (form_submit is not None, "--form-submit fetches the page over HTTP."),
                 (action, "--action hands the page to the LLM; --interactive hands it to you."),
                 (session, "--session captures inside the daemon, which has no terminal."),
                 (len(urls) > 1, "it starts from one URL; use 'go URL' inside the session."),
@@ -647,8 +660,9 @@ def discover(
         # ever submitted). No browser, spec or client.
         from site2cli.discovery.table_actions import TableDiscoveryError, discover_table_action
 
-        kind = html_flags[0][2:]
-        select = (form if kind == "form" else table) or ""
+        flag = html_flags[0][2:]
+        kind = flag.replace("-", "_")
+        select = (form_submit if kind == "form_submit" else form if kind == "form" else table) or ""
         try:
             added, data = _run_async(
                 discover_table_action(registry, domain, base_url, url, select, kind=kind)
@@ -665,6 +679,9 @@ def discover(
             # Names only: a value shown here would also end up in logs and transcripts.
             names = ", ".join(dict.fromkeys(f["name"] for f in data["fields"]))
             found = f"{len(data['fields'])} fields: {escape(names)}"
+        elif kind == "form_submit":
+            names = ", ".join(p.name for p in added.endpoint.parameters if p.location == "body")
+            found = f"{added.endpoint.method} form; settable fields: {escape(names) or 'none'}"
         else:
             found = f"{len(data['items'])} rows; columns: {escape(', '.join(data['columns']))}"
         console.print(
@@ -675,7 +692,15 @@ def discover(
         path_args = "".join(
             f" {p.name}={p.example}" for p in added.endpoint.parameters if p.location == "path"
         )
+        if kind == "form_submit":
+            path_args += " <field>=<value> --submit"
         console.print(f"  run: site2cli run {domain} {added.name}{escape(path_args)}")
+        if kind == "form_submit":
+            console.print(
+                "  Nothing was submitted. Every run with --submit sends the form once; it is"
+                " never retried or replayed.",
+                soft_wrap=True,
+            )
         if data.get("same_page_as"):
             console.print(
                 f"  Same page as {escape(', '.join(data['same_page_as']))}: one action per"
@@ -683,12 +708,12 @@ def discover(
                 soft_wrap=True,
             )
         if data.get("candidates"):
-            console.print(f"  Not chosen (re-run with --{kind} <index, id or class>):")
+            console.print(f"  Not chosen (re-run with --{flag} <index, id or class>):")
         for other in data.get("candidates") or []:
             label = " ".join([f"#{other['id']}"] * bool(other["id"]) + other["classes"])
             holds = (
                 f"{other['fields']} fields"
-                if kind == "form"
+                if kind in ("form", "form_submit")
                 else f"{other['rows']} rows; columns: {escape(', '.join(other['columns']))}"
             )
             console.print(
@@ -1075,6 +1100,12 @@ def run(
         " change something (runs that only read are remembered without this); the next run"
         " replays them with no LLM judging the page",
     ),
+    submit: bool = typer.Option(
+        False,
+        "--submit",
+        help="Confirm a form-submit action (registered with discover --form-submit): send the"
+        " form, once. Without this such an action refuses before any request is made",
+    ),
     max_events: Optional[int] = typer.Option(
         None,
         "--max-events",
@@ -1095,6 +1126,14 @@ def run(
         raise typer.BadParameter(
             "not supported with --session (pages are fetched over direct HTTP)",
             param_hint="--all-pages",
+        )
+
+    if submit and session:
+        # ponytail: the daemon's execute has no confirmation to pass on, so a
+        # form-submit action always refuses there. Upgrade: carry it in the request.
+        raise typer.BadParameter(
+            "not supported with --session (a form is submitted over direct HTTP)",
+            param_hint="--submit",
         )
 
     if session and (max_events is not None or max_seconds is not None):
@@ -1160,6 +1199,8 @@ def run(
                 options = {"all_pages": True} if all_pages else {}
                 if cache_steps:
                     options["cache_steps"] = True
+                if submit:
+                    options["confirm_submit"] = True
                 result = _run_async(router.execute(domain, action, param_dict, **options))
             finally:
                 if recorder is not None:

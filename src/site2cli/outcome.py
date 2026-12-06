@@ -43,7 +43,10 @@ def is_replay_safe(endpoint: EndpointInfo) -> bool:
 
     The HTTP method decides, except for GraphQL (issue #8), where every
     operation is a POST: a ``query`` is a read, a ``mutation`` is a write.
+    A form submission is a write whatever the form's method.
     """
+    if endpoint.html_form_submit is not None:
+        return False
     if endpoint.graphql is not None:
         return endpoint.graphql.get("operation_type") == "query"
     return endpoint.method.upper() in SAFE_METHODS

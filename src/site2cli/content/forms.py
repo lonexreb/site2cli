@@ -2,12 +2,17 @@
 
 An edit page keeps a record's values in its form controls: a review's rating is
 the checked radio, a product's colour the selected ``<option>``. This reads a
-form's current values with the stdlib parser. It never builds or sends a
-submission, and never returns the value of a password or secret-named field.
+form's current values with the stdlib parser, and never returns the value of
+a password or secret-named field.
+
+For the opt-in submit action it also builds the name/value pairs a browser
+would send (:func:`submission`) and judges the page a submission ended on
+(:func:`submit_result`). Nothing here sends a request.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
@@ -19,6 +24,15 @@ from site2cli.outcome import Outcome, failure, is_challenge
 
 _BUTTONS = frozenset({"submit", "button", "image", "reset"})  # controls, not values
 _NO_TEXT = frozenset({"script", "style", "template"})
+_VOID = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"}
+)
+# ponytail: an error is an element whose class says so (error, errors, errorlist,
+# invalid-feedback, alert-danger, message-error...) and that holds text, or a
+# control with aria-invalid="true". A site that words its failure in a plain
+# paragraph is missed; one that always ships a filled error element (Bootstrap's
+# static invalid-feedback) is always refused. Upgrade: a per-action success marker.
+_ERROR_CLASS = re.compile(r"(?:^|[\s_-])(?:errors?|errorlist|invalid|danger)(?:$|[\s_-])", re.I)
 
 
 def _clean(parts: list[str]) -> str:
@@ -57,6 +71,7 @@ class HtmlForm:
     classes: tuple[str, ...] = ()
     action: str = ""
     method: str = "get"
+    enctype: str = ""
     controls: list[_Control] = field(default_factory=list)
     labels: dict[str, str] = field(default_factory=dict)  # control id -> label text
 
@@ -209,6 +224,7 @@ class _FormParser(HTMLParser):
                 classes=tuple(attr.get("class", "").split()),
                 action=attr.get("action", ""),
                 method=(attr.get("method") or "get").lower(),
+                enctype=attr.get("enctype", "").lower(),
             )
             self.forms.append(self._form)
         elif tag == "label":
@@ -342,6 +358,8 @@ def form_result(result: dict, spec: dict) -> dict:
             "forms_on_page": len(forms),
         },
     }
+    if form.enctype:
+        payload["form"]["enctype"] = form.enctype
     if discovering and not select:
         # Discovery only: what "auto" passed over, so the user can pick explicitly.
         payload["candidates"] = [
@@ -350,3 +368,149 @@ def form_result(result: dict, spec: dict) -> dict:
             if f is not form
         ]
     return {**result, "data": payload}
+
+
+# --- submission (opt-in: `discover --form-submit`, `run --submit`) ---
+
+
+def settable(item: dict) -> bool:
+    """Whether a field (an item of :meth:`HtmlForm.fields`) may be given as an argument."""
+    return not (item.get("redacted") or item.get("disabled") or item["type"] == "file")
+
+
+def secret_names(form: HtmlForm) -> set[str]:
+    return {c.name for c in form.controls if _secret(c)}
+
+
+def submission(form: HtmlForm, values: dict) -> tuple[list[tuple[str, str]], str]:
+    """The name/value pairs a browser would send for ``form``, with ``values``
+    in place of the page's own for the fields they name. Returns ``(pairs, error)``.
+
+    Everything not named is sent as the page holds it, hidden and secret fields
+    (a CSRF token, a form key) included. A secret, disabled or file field cannot
+    be named. A radio, checkbox or select only takes a value the page offers;
+    ``""`` unticks a checkbox.
+    """
+    # ponytail: the pressed button's own name=value is not sent (the parser
+    # does not read buttons), and a typed password cannot be supplied. Upgrade:
+    # a --submit-button choice, and reading a secret field from the keyring.
+    open_to = {
+        c.name: [o for o in form.controls if o.name == c.name]
+        for c in form.controls
+        if not (c.disabled or _secret(c) or c.type == "file")
+    }
+    missing = sorted(set(values) - set(open_to))
+    if missing:
+        return [], f"Field(s) not in the form now, or not settable: {', '.join(missing)}"
+    pairs: list[tuple[str, str]] = []
+    for c in form.controls:
+        if c.disabled or c.type == "file" or c.name in values:
+            continue
+        if c.type in ("checkbox", "radio"):
+            pairs += [(c.name, c.value)] * c.checked
+        elif c.type == "textarea":
+            text = "".join(c.parts)
+            pairs.append((c.name, text[1:] if text.startswith("\n") else text))
+        elif c.type.startswith("select"):
+            chosen = [o for o in c.options if o[2]]
+            if c.type == "select":
+                chosen = chosen[-1:] or c.options[:1]
+            pairs += [(c.name, o[0]) for o in chosen]
+        else:
+            pairs.append((c.name, c.value))
+    for name, value in values.items():
+        given = [str(v) for v in value] if isinstance(value, list) else [str(value)]
+        controls = open_to[name]
+        if all(c.type in ("checkbox", "radio") or c.type.startswith("select") for c in controls):
+            if all(c.type == "checkbox" for c in controls):
+                given = [v for v in given if v]
+            offered = {c.value for c in controls if not c.type.startswith("select")}
+            offered |= {o[0] for c in controls for o in c.options}
+            bad = [v for v in given if v not in offered]
+            if bad:
+                return [], (
+                    f"Invalid value for {name}: {bad[0]!r}. The form offers: "
+                    + ", ".join(sorted(offered))
+                )
+        pairs += [(name, v) for v in given]
+    return pairs, ""
+
+
+class _ErrorParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.messages: list[str] = []
+        self.invalid = False
+        self._depth = 0  # open elements inside the error element being read
+        self._parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = {k: v or "" for k, v in attrs}
+        if tag in _NO_TEXT:
+            self._skip += 1
+            return
+        if attr.get("aria-invalid") == "true":
+            self.invalid = True
+        if tag in _VOID:
+            return
+        if self._depth:
+            self._depth += 1
+        elif (
+            _ERROR_CLASS.search(attr.get("class", ""))
+            and "hidden" not in attr
+            and "display:none" not in attr.get("style", "").replace(" ", "")
+        ):
+            self._depth, self._parts = 1, []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _NO_TEXT:
+            self._skip = max(self._skip - 1, 0)
+        elif self._depth and tag not in _VOID:
+            self._depth -= 1
+            if not self._depth and _clean(self._parts):
+                self.messages.append(_clean(self._parts)[:200])
+
+    def handle_data(self, data: str) -> None:
+        if self._depth and not self._skip:
+            self._parts.append(data)
+
+
+def error_markers(html: str) -> list[str]:
+    """Text of the page's visible error elements (at most five)."""
+    parser = _ErrorParser()
+    parser.feed(html)
+    parser.close()
+    return parser.messages[:5] or ["a field is marked invalid"] * parser.invalid
+
+
+def submit_result(result: dict, spec: dict) -> dict:
+    """Judge the page a submission ended on (a successful HTML fetch).
+
+    An HTTP 200 proves little: a login page, or the form shown again with an
+    error, is also a 200. Neither is success. The page itself is never returned.
+    """
+    data = result.get("data")
+    html = data.get("text", "") if isinstance(data, dict) else ""
+    base = {**result, "data": None}
+    if is_challenge(httpx.Headers(result.get("headers") or {}), html):
+        return {**base, **failure(Outcome.CHALLENGE, "Bot challenge page returned")}
+    expected = set(spec.get("fields") or [])
+    returned = any(expected & f.names for f in parse_forms(html))
+    errors = error_markers(html)
+    if errors:
+        what = "The form came back with an error" if returned else "The page shows an error"
+        return {
+            **base,
+            **failure(Outcome.FAILED, f"{what}: {'; '.join(errors)}", requires_review=True),
+        }
+    if not returned and _PASSWORD_FIELD.search(html):
+        return {
+            **base,
+            **failure(
+                Outcome.AUTH_REQUIRED,
+                "Got a login page after submitting; check whether the change was made",
+                requires_review=True,
+            ),
+        }
+    return {**base, "outcome": Outcome.SUCCESS.value, "data": {"form_returned": returned}}

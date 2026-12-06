@@ -28,7 +28,7 @@ src/site2cli/
 │   ├── js_client_generator.py # Zero-dep ES-module JS client (.mjs)
 │   ├── coverage_report.py  # Dark-theme HTML coverage report with gap detection
 │   ├── trace.py        # Portable Trace JSON (save_trace / load_trace) for offline replay
-│   ├── table_actions.py # Register a server-rendered HTML table as a runnable action (`discover --table`)
+│   ├── table_actions.py # Register a server-rendered HTML table, page or form as a runnable action (`discover --table|--page|--form|--form-submit`)
 │   ├── spec_diff.py    # What a re-discovery changed, as plain records
 │   └── interactive.py  # `discover --interactive`: pick elements, see which API calls each step causes
 ├── browser/
@@ -50,7 +50,7 @@ src/site2cli/
 │   ├── chunker.py      # RAG chunking (fixed / sentence / heading strategies)
 │   ├── tables.py       # HTML table parsing and selection (stdlib html.parser)
 │   ├── pages.py        # Page action result: title, text, links
-│   ├── forms.py        # Form parsing for read-only form actions
+│   ├── forms.py        # Form parsing for form actions: read field values; build and judge an opt-in submission
 │   └── pdf.py          # PDF parsing via pdfplumber (text / markdown / page count)
 ├── search/
 │   └── engine.py       # DuckDuckGo search + chained scrape / extract
@@ -117,12 +117,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1147 unit/integration tests (no network)
+pytest                    # 1159 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1153 tests (1147 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1165 tests (1159 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -198,6 +198,7 @@ pytest -v                 # Verbose output
 - `test_page_actions.py` — `discover --page`: a table-less page as an action (HTML navigation, login page is not success)
 - `test_html_form_actions.py` — `discover --form`: read a form's field values, never submit; secrets redacted
 - `test_serve.py` — `serve`: loopback bind, bearer token, Host check, writes refused by default, unknown action/argument, credentials scrubbed (13 tests)
+- `test_form_submit_actions.py` — `discover --form-submit` / `run --submit`: a form submitted over HTTP only when confirmed, sent once, never retried or handed to another tier; login page or error after it is not success (12 tests)
 - `test_scrape_cookies.py` — `scrape` sends stored cookies (path-scoped, dropped on a redirect to another host or port); a login page exits 1 with a warning
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
