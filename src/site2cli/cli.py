@@ -1964,6 +1964,47 @@ def screenshot(
 
 
 @app.command()
+def serve(
+    site: str = typer.Argument(help="Site to serve", autocompletion=_complete_site),
+    port: int = typer.Option(8765, "--port", "-p", help="Port on 127.0.0.1 (0 picks a free one)"),
+    allow_writes: bool = typer.Option(
+        False, "--allow-writes", help="Also serve actions that may change data"
+    ),
+) -> None:
+    """Serve a site's discovered actions as a local HTTP API (127.0.0.1 only)."""
+    from site2cli.serve import ActionServer, is_write
+
+    registry = _get_registry()
+    entry = registry.get_site(site)
+    if entry is None:
+        console.print(f"[red]'{site}' is not a discovered site.[/red] See `site2cli sites list`.")
+        raise typer.Exit(1)
+    try:
+        server = ActionServer(registry, entry.domain, port=port, allow_writes=allow_writes)
+    except OSError as exc:
+        console.print(f"[red]Cannot listen on 127.0.0.1:{port}:[/red] {exc}")
+        raise typer.Exit(1)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    writes = sum(is_write(a) for a in entry.actions)
+    served = len(entry.actions) if allow_writes else len(entry.actions) - writes
+    console.print(f"[green]Serving {served} action(s) of {entry.domain} at[/green] {base}")
+    if writes and not allow_writes:
+        console.print(f"[dim]{writes} write action(s) refused; pass --allow-writes to serve[/dim]")
+    # The token is shown once, here, and kept only in memory.
+    console.print(f"Token: {server.token}", markup=False, highlight=False, soft_wrap=True)
+    console.print(
+        f'[dim]curl -H "Authorization: Bearer $TOKEN" {base}/        # list actions\n'
+        f'curl -H "Authorization: Bearer $TOKEN" "{base}/actions/<name>?arg=value"[/dim]'
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+@app.command()
 def stats(
     site: Optional[str] = typer.Argument(
         None,
