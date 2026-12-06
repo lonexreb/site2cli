@@ -10,13 +10,19 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers, get_config
-from site2cli.content.forms import form_result
+from site2cli.content.forms import (
+    form_result,
+    parse_forms,
+    secret_names,
+    submission,
+    submit_result,
+)
 from site2cli.content.pages import page_result
 from site2cli.content.tables import _PASSWORD_FIELD, table_result
 from site2cli.discovery.client_generator import _operation_id_to_method, _sanitize_name
@@ -38,6 +44,9 @@ from site2cli.registry import site_key
 from site2cli.streams import EVENT_STREAM, SSEParser, is_event_stream, parse_data
 from site2cli.tiers.pagination import fetch_all_pages
 
+# What a browser navigation asks for, rather than httpx's "*/*".
+_HTML_ACCEPT = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8"
+_SUBMIT_REDIRECTS = 5
 
 class DirectAPIExecutor:
     """Tier 3 executor: uses generated API clients or direct HTTP calls."""
@@ -60,6 +69,8 @@ class DirectAPIExecutor:
         site: SiteEntry,
         endpoint: EndpointInfo,
         params: dict,
+        *,
+        confirm_submit: bool = False,
     ) -> dict:
         """Execute a direct API call.
 
@@ -67,11 +78,16 @@ class DirectAPIExecutor:
             site: The site entry with base URL and auth info.
             endpoint: The endpoint to call.
             params: Parameters for the call.
+            confirm_submit: The caller's explicit go-ahead for a form-submit
+                action (`run --submit`); without it such an action sends nothing.
 
         Returns:
             Dict with the API response.
         """
         expects_json = _expects_json(endpoint)
+
+        if endpoint.html_form_submit is not None:
+            return await self._submit_form(site, endpoint, params, confirm_submit)
 
         if is_html_action(endpoint):
             # The answer is in the page's HTML: the generated client would call
@@ -252,6 +268,134 @@ class DirectAPIExecutor:
             }
             return result
 
+    async def _submit_form(
+        self, site: SiteEntry, endpoint: EndpointInfo, params: dict, confirmed: bool
+    ) -> dict:
+        """Submit an HTML form over HTTP as a browser would: read the page, then send.
+
+        The page is fetched first, every run, for the form's target, method and
+        hidden fields (a CSRF token or form key is only good fresh). Then one
+        request carries the form; it is never re-sent, on a 429 or otherwise.
+        Redirects after it are followed with GET, on the same origin only, to
+        see the page the submission ended on (:func:`submit_result`).
+        """
+        spec = endpoint.html_form_submit or {}
+        if not confirmed:
+            return {
+                **_invalid_arguments(
+                    "This action submits a form, which may change something on the site."
+                    " Nothing was sent. Re-run with --submit to send it."
+                ),
+                "confirmation_required": True,
+            }
+        unknown = sorted(set(params) - {p.name for p in endpoint.parameters})
+        if unknown:
+            known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
+            return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
+        fields = {
+            p.name: params[p.name]
+            for p in endpoint.parameters
+            if p.location == "body" and p.name in params
+        }
+        page = endpoint.model_copy(
+            update={
+                "method": "GET",
+                "html_form_submit": None,
+                "html_form": spec,
+                "parameters": [p for p in endpoint.parameters if p.location != "body"],
+            }
+        )
+        headers = self._headers(site, False)
+        headers.setdefault("Accept", _HTML_ACCEPT)
+        not_sent = {"submitted": False, **self._transport("http")}
+        # One client for the read and the submission: a cookie the page sets
+        # (a CSRF cookie paired with its hidden field) goes back with the form.
+        async with httpx.AsyncClient(**self._client_kwargs(site, headers)) as client:
+            got = await self._execute_http(
+                site, page, {k: v for k, v in params.items() if k not in fields}, client=client
+            )
+            read = got
+            if got.get("outcome") == Outcome.SUCCESS.value:
+                read = form_result(got, spec)  # a login page is auth_required here
+            if read.get("outcome") != Outcome.SUCCESS.value:
+                return {**read, **not_sent}
+            form = parse_forms(got["data"]["text"])[read["data"]["form"]["index"] - 1]
+            target = urljoin(got["url"], form.action).split("#")[0]
+            method = form.method.upper()
+            pairs, error = submission(form, fields)
+            if error:
+                return {**_invalid_arguments(error), **not_sent}
+            problem = ""
+            if method != endpoint.method.upper():
+                problem = f"The form's method is now {method}, not the {endpoint.method} registered"
+            elif "multipart" in form.enctype:
+                problem = "The form is multipart (file upload), which is not supported"
+            elif _origin(target) != _origin(got["url"]):
+                # Cookies and the form key must not follow the form to another site.
+                problem = f"The form posts to another origin ({_origin(target)})"
+            if problem:
+                return {**failure(Outcome.UNEXPECTED_RESPONSE, problem), **not_sent}
+
+            if self._har is not None:
+                self._har.secret_fields.update(secret_names(form))
+            # What a browser says with a form post; some CSRF checks read them.
+            given = {h.lower() for h in headers}  # --header wins here too
+            extra = {"Referer": got["url"], "Origin": _origin(target)}
+            request: dict = {"headers": {k: v for k, v in extra.items() if k.lower() not in given}}
+            if method == "GET":
+                target = urlsplit(target)._replace(query=urlencode(pairs)).geturl()
+            else:
+                request["content"] = urlencode(pairs).encode()
+                request["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
+            sent = {"submitted": True, **self._transport("http")}
+            try:
+                response = await client.request(method, target, **request)
+                for _ in range(_SUBMIT_REDIRECTS):
+                    # 307/308 would send the form again: left unfollowed.
+                    location = response.headers.get("location")
+                    if response.status_code not in (301, 302, 303) or not location:
+                        break
+                    landing = urljoin(str(response.url), location)
+                    if _origin(landing) != _origin(target):
+                        break
+                    response = await client.get(landing)
+            except httpx.HTTPError as exc:
+                return {**classify_exception(exc), **sent}
+            result = classify_response(response, expects_json=False)
+            if result.get("outcome") != Outcome.SUCCESS.value:
+                # The error page is not returned: it may echo what was sent.
+                return {**result, "data": None, **sent}
+            result = submit_result(result, spec)
+            if result.get("outcome") == Outcome.SUCCESS.value:
+                secret = secret_names(form)
+                result["data"] = {
+                    "submitted": {
+                        "method": method,
+                        "action": urlsplit(target).path,
+                        "fields": list(dict.fromkeys(n for n, _ in pairs if n not in secret)),
+                    },
+                    "landed": {
+                        "status_code": response.status_code,
+                        "path": response.url.path,
+                        **result["data"],
+                    },
+                }
+            return {**result, **sent}
+
+    def _client_kwargs(self, site: SiteEntry, headers: dict[str, str]) -> dict:
+        """How every raw HTTP request of this run is sent: cookies, proxy, HAR."""
+        kwargs: dict = {
+            "headers": headers,
+            "cookies": self._auth.get_httpx_cookies(site.domain),
+            "timeout": 30,
+        }
+        proxy_url = self._config.proxy.get_httpx_proxy()
+        if proxy_url:
+            kwargs["proxy"] = proxy_url
+        if self._har is not None:
+            kwargs["event_hooks"] = self._har.async_event_hooks()
+        return kwargs
+
     def _load_client_call(
         self, site: SiteEntry, endpoint: EndpointInfo, params: dict
     ) -> tuple[Any, Callable[..., Any], dict[str, Any]] | None:
@@ -350,8 +494,10 @@ class DirectAPIExecutor:
         endpoint: EndpointInfo,
         params: dict,
         expects_json: bool = False,
+        *,
+        client: httpx.AsyncClient | None = None,
     ) -> dict:
-        """Execute a direct HTTP request."""
+        """Execute a direct HTTP request, on ``client`` (and its headers) when given."""
         url = site.base_url.rstrip("/") + endpoint.path_pattern
 
         # Separate params by location
@@ -396,23 +542,16 @@ class DirectAPIExecutor:
         if is_html_action(endpoint):
             # An HTML action wants the page itself: ask for HTML as a browser
             # navigation does, rather than httpx's "*/*".
-            headers.setdefault("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+            headers.setdefault("Accept", _HTML_ACCEPT)
         if endpoint.stream is not None:
             headers.setdefault("Accept", EVENT_STREAM)
-        cookies = self._auth.get_httpx_cookies(site.domain)
 
-        client_kwargs: dict = {
-            "headers": headers,
-            "cookies": cookies,
-            "timeout": 30,
-        }
-        proxy_url = self._config.proxy.get_httpx_proxy()
-        if proxy_url:
-            client_kwargs["proxy"] = proxy_url
-        if self._har is not None:
-            client_kwargs["event_hooks"] = self._har.async_event_hooks()
-
-        async with httpx.AsyncClient(**client_kwargs) as client:
+        wants_url = endpoint.html_page is not None or client is not None
+        async with contextlib.AsyncExitStack() as stack:
+            if client is None:
+                client = await stack.enter_async_context(
+                    httpx.AsyncClient(**self._client_kwargs(site, headers))
+                )
 
             async def send() -> dict:
                 if endpoint.stream is not None:
@@ -437,7 +576,7 @@ class DirectAPIExecutor:
                     result = classify_response(
                         response, expects_json=expects_json, expected_keys=_expected_keys(endpoint)
                     )
-                if endpoint.html_page is not None:
+                if wants_url:
                     result = {**result, "url": str(response.url)}  # links resolve against it
                 return {**result, **self._transport("http")}
 
@@ -557,6 +696,11 @@ def _not_a_stream(response: httpx.Response) -> dict:
         **base,
         **failure(Outcome.UNEXPECTED_RESPONSE, f"Expected an event stream but got {got}"),
     }
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}".lower()
 
 
 def _invalid_arguments(error: str) -> dict:

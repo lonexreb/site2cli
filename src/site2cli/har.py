@@ -50,6 +50,9 @@ class HarRecorder:
         self._entries: list[dict[str, Any]] = []
         self._previous: list[dict[str, Any]] = []
         self._page_tasks: list[asyncio.Future[None]] = []
+        # Field names redacted whatever they are called: a submitted form's
+        # password-type inputs, which only the page's markup identifies.
+        self.secret_fields: set[str] = set()
         # Read now, so an unusable path fails before any request is sent.
         if self.path.exists() and self.path.stat().st_size:
             try:
@@ -307,7 +310,8 @@ class HarRecorder:
         }
 
     def _value(self, name: str, value: str) -> str:
-        return REDACTED if self._redact and _SECRET_NAME.search(name) else value
+        secret = _SECRET_NAME.search(name) or name in self.secret_fields
+        return REDACTED if self._redact and secret else value
 
     def _url(self, url: str) -> tuple[str, list[tuple[str, str]]]:
         """A URL as a page sent it, rewritten only if a query value is redacted."""
