@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import httpx
 
 
 def html_to_markdown(html: str) -> str:
@@ -181,7 +184,7 @@ def fetch_and_convert(
     output_format: str = "markdown",
     main_content_only: bool = True,
     headers: dict[str, str] | None = None,
-    cookies: dict[str, str] | None = None,
+    cookies: dict[str, str] | httpx.Cookies | None = None,
     proxy: str | None = None,
     timeout: int = 30,
     site_headers: dict[str, str] | None = None,
@@ -193,14 +196,16 @@ def fetch_and_convert(
         output_format: Output format (markdown, text, html).
         main_content_only: Extract main content only.
         headers: Additional HTTP headers.
-        cookies: Cookies to send.
+        cookies: Cookies to send; dropped when a redirect leaves this URL's
+            site (host and port).
         proxy: Proxy URL.
         timeout: Request timeout in seconds.
         site_headers: Headers stored for this URL's site. Unlike ``headers``,
             they are dropped when a redirect leaves that site (host and port).
 
     Returns:
-        Dict with content, url, status_code, and content_type.
+        Dict with content, url, status_code, content_type and, for HTML,
+        login_page (the page has a password field).
     """
     import httpx
 
@@ -211,17 +216,24 @@ def fetch_and_convert(
         client_kwargs["headers"] = headers
     if cookies:
         client_kwargs["cookies"] = cookies
-    if site_headers:
+    if site_headers or cookies:
         from site2cli.registry import site_key
 
         def scope_to_site(request: httpx.Request) -> None:
             # Runs for every hop; a redirect copies the previous hop's headers.
-            same_site = site_key(str(request.url)) == site_key(url)
-            for name, value in site_headers.items():
+            same_site = _same_site_hop(url, str(request.url), site_key)
+            for name, value in (site_headers or {}).items():
                 if same_site:
                     request.headers[name] = value
                 else:
                     request.headers.pop(name, None)
+            if cookies and not same_site:
+                # A cookie jar is scoped by host, not port: without this a redirect
+                # to another app on the same host would receive the site's cookies.
+                # ponytail: this also drops cookies the other site set earlier in
+                # the same redirect chain; keep a per-site jar if a login round
+                # trip through another host ever has to work in one scrape.
+                request.headers.pop("cookie", None)
 
         client_kwargs["event_hooks"] = {"request": [scope_to_site]}
 
@@ -240,11 +252,40 @@ def fetch_and_convert(
         }
 
     converted = convert_page(response.text, output_format, main_content_only)
-
     return {
+        # ponytail: any password field means "login page", as for page and table
+        # actions, so a public page with a sign-in box in its header is flagged
+        # too. Upgrade: require the field inside the main content.
+        "login_page": _has_password_input(response.text),
         "content": converted,
         "url": str(response.url),
         "status_code": response.status_code,
         "content_type": content_type.split(";")[0].strip(),
         "format": output_format,
     }
+
+
+def _same_site_hop(original: str, hop: str, site_key) -> bool:
+    """True when a redirect hop may still receive the site's cookies and headers."""
+    from urllib.parse import urlsplit
+
+    # An https -> http hop keeps the same site key (default ports are dropped) but
+    # would send the credentials in cleartext; http -> https is the normal upgrade.
+    downgrade = urlsplit(original).scheme == "https" and urlsplit(hop).scheme != "https"
+    return site_key(hop) == site_key(original) and not downgrade
+
+
+def _has_password_input(html: str) -> bool:
+    """True when the page has a real <input type=password>, not just the text of one."""
+    from html.parser import HTMLParser
+
+    class _Finder(HTMLParser):
+        found = False
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "input" and (dict(attrs).get("type") or "").lower() == "password":
+                self.found = True
+
+    finder = _Finder()  # comments and <script>/<style> bodies never reach handle_starttag
+    finder.feed(html)
+    return finder.found
