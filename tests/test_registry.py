@@ -140,3 +140,36 @@ def test_action_with_endpoint(registry, sample_site):
     assert search.endpoint.method == "GET"
     assert search.endpoint.path_pattern == "/api/search"
     assert len(search.endpoint.parameters) == 1
+
+
+def test_processes_starting_at_once_on_a_fresh_registry_all_open_it(tmp_path):
+    # Issue #133: four site2cli processes started together on a new data
+    # directory; some died with "OperationalError: database is locked".
+    import os
+    import subprocess
+    import sys
+
+    go = tmp_path / "go"
+    code = (
+        "import sys, time, pathlib\n"
+        "from site2cli.registry import SiteRegistry\n"
+        "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.001)\n"
+        "print(len(SiteRegistry(pathlib.Path(sys.argv[1])).list_sites()))\n"
+    )
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    env = {**os.environ, "PYTHONPATH": src}
+    for attempt in range(25):  # the race is a matter of timing: many fresh databases
+        db = tmp_path / f"fresh{attempt}.db"
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", code, str(db), str(go)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(8)
+        ]
+        go.write_text("")
+        results = [(p.communicate(timeout=60), p.returncode) for p in procs]
+        go.unlink()
+        assert [(code, out.strip()) for (out, _), code in results] == [(0, "0")] * 8, [
+            err.strip().splitlines()[-1] for (_, err), code in results if code
+        ]

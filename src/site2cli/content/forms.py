@@ -183,6 +183,7 @@ class _FormParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.forms: list[HtmlForm] = []
+        self.loose = HtmlForm(index=0)  # controls outside any <form> (issue #133)
         self._form: HtmlForm | None = None
         self._labels: list[_Label] = []  # open labels, innermost last
         self._textarea: _Control | None = None
@@ -198,7 +199,8 @@ class _FormParser(HTMLParser):
         self._option = None
 
     def _control(self, attr: dict[str, str], kind: str) -> _Control | None:
-        if self._form is None or not attr.get("name"):
+        # Outside a form, a control with form="id" is that form's, not a loose one.
+        if not attr.get("name") or (self._form is None and attr.get("form")):
             return None
         wrapper = next((lb for lb in reversed(self._labels) if not lb.target), None)
         control = _Control(
@@ -211,7 +213,7 @@ class _FormParser(HTMLParser):
             disabled="disabled" in attr,
             wrapped_by=wrapper,
         )
-        self._form.controls.append(control)
+        (self.loose if self._form is None else self._form).controls.append(control)
         return control
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -280,6 +282,15 @@ def parse_forms(html: str) -> list[HtmlForm]:
     parser.feed(html)
     parser.close()
     return parser.forms
+
+
+def loose_controls(html: str) -> HtmlForm:
+    """The named controls that are inside no ``<form>`` element, as one form-like
+    object: a block a script posts by fetch/XHR (an order's comment box)."""
+    parser = _FormParser()
+    parser.feed(html)
+    parser.close()
+    return parser.loose
 
 
 def rank_forms(forms: list[HtmlForm]) -> list[HtmlForm]:

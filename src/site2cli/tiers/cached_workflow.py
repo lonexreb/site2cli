@@ -11,7 +11,7 @@ from site2cli.config import get_config
 from site2cli.models import ParameterInfo, RecordedWorkflow, WorkflowStep
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page
+    from playwright.async_api import Locator, Page
 
     from site2cli.har import HarRecorder
 
@@ -312,8 +312,9 @@ class WorkflowPlayer:
             return {}
 
         elif step.action == "fill":
-            await page.fill(step.selector or "", value or "", timeout=5000)
-            return {"filled": value}
+            _, held = await fill_exactly(page, page.locator(step.selector or ""), value or "", 5000)
+            # The value itself is not repeated here: it may be one the page masks.
+            return {"filled": value, **({"differs": True} if held != (value or "") else {})}
 
         elif step.action == "select":
             await page.select_option(step.selector or "", value or "", timeout=5000)
@@ -362,3 +363,27 @@ def load_workflow(path: Path) -> RecordedWorkflow:
     """Load a recorded workflow from disk."""
     with open(path) as f:
         return RecordedWorkflow.model_validate_json(f.read())
+
+
+
+async def fill_exactly(page: Page, locator: Locator, text: str, timeout: int) -> tuple[bool, str]:
+    """Fill the box so that it holds exactly ``text``: ``(retyped, what it holds now)``.
+
+    A fill focuses the box, selects its text and inserts the new one. A page
+    script that writes the box on focus or on input (a SKU mirrored from the
+    name until it is edited) drops that selection, and the text lands after
+    what the script wrote (issue #133). So the value is read back, and when it
+    differs the text is selected and inserted once more, by key this time.
+    """
+    # ponytail: one retry; a script that rewrites every input (a mask, an
+    # upper-casing field) is reported by the caller, not fought. The LLM-driven
+    # tier's fills (browser_explorer) do not use this yet.
+    await locator.fill(text, timeout=timeout)
+    try:
+        if await locator.input_value(timeout=1000) == text:
+            return False, text
+    except Exception:
+        return False, text  # no value to read (a contenteditable): nothing to compare
+    await locator.press("ControlOrMeta+a", timeout=2000)
+    await page.keyboard.insert_text(text)
+    return True, await locator.input_value(timeout=1000)

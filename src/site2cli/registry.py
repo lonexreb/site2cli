@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
@@ -26,6 +27,8 @@ from site2cli.models import (
 
 # ``metrics.tier`` of a discover run's row; never a tier an action runs on.
 DISCOVERY_TIER = "discovery"
+# How long a statement waits for another process's write (SQLite's busy timeout).
+BUSY_SECONDS = 30.0
 
 
 def site_key(url: str) -> str:
@@ -50,12 +53,30 @@ class SiteRegistry:
     @property
     def conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = sqlite3.connect(str(self.db_path))
+            self._conn = sqlite3.connect(str(self.db_path), timeout=BUSY_SECONDS)
             self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._wal()
             self._create_tables()
             self._migrate()
         return self._conn
+
+    def _wal(self) -> None:
+        """Switch the database to WAL, waiting for another process doing the same.
+
+        SQLite does not apply the busy timeout to this switch: when several
+        connections open a fresh database at once, all but one get "database
+        is locked" at once (issue #133). Asked again, it answers once the other
+        is done; the mode is then already WAL and nothing needs a lock.
+        """
+        deadline = time.monotonic() + BUSY_SECONDS
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.02)
 
     def _create_tables(self) -> None:
         self.conn.executescript("""
@@ -231,8 +252,10 @@ class SiteRegistry:
                 "ALTER TABLE actions ADD COLUMN transport TEXT DEFAULT 'http_candidate'"
             )
             self.conn.commit()
-        except sqlite3.OperationalError:
-            pass  # column already exists
+        except sqlite3.OperationalError as exc:
+            # Already there, perhaps added by a process that started alongside.
+            if "duplicate column" not in str(exc):
+                raise
 
     def update_action_transport(
         self, domain: str, action_name: str, transport: Transport

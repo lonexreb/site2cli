@@ -439,6 +439,67 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   have switched it back). These clicks now return once dispatched (`no_wait_after`), the
   state is read with a short bound after any timeout, and a changed or unreadable state ends
   the step with what is known instead of another try.
+- A rule that protects a record has nothing to protect on a create form (#133). Since #128 a
+  field captured empty that the fresh page does not hold is left out, so an edit cannot blank
+  a value. On a "new cart price rule" form built by script that dropped ten fields the server
+  requires: HTTP 500, empty body, nothing created, and no word about why. The omission now
+  applies only when the step's page or target URL names a record: an id in the path (a
+  parameter, or the literal id of a single capture) or a numeric query value. With none, the
+  empty fields go as captured. And a 5xx (or an unexpected response) after fields were left
+  out now names them and says to pass `name=`.
+  Review found the hole in that: "no id in the URL" is not "no record". `/account/edit`
+  knows its record from the session, and the first rule would have sent its empties and
+  blanked stored values. Absence of evidence is the wrong side to act on when the act is a
+  write. The rule is now positive: the empties are sent only when the form's page path has
+  a segment that is exactly `new`, `create` or `add` (`/sales_rule/promo_quote/new/`);
+  everything else omits, as since #128. A create form under another word keeps the omission
+  and gets the hint, which now says how a create form is recognised, offers `name=` only
+  for fields that take an argument, and says a repeated name needs a new capture. The
+  create rule was confirmed on the admin before the review; the narrowed rule on fixtures.
+- Not every field lives in a form (#133). An order's comment block is inputs and a select
+  in a div, posted by XHR; the fresh-page read, scoped since #128 to the one form posting to
+  the target, found nothing, and another order was refused for `history[status]`. Now, for a
+  step sent with X-Requested-With that no form of the page posts, and only when run on
+  another record, the captured names are looked up among the controls outside every form
+  element, by exact name. A name those controls hold with different values stays refused,
+  and another form's field of the same name is never read. On the captured record the
+  captured values remain the defaults, as before. A bare `fetch()` without the header is
+  not covered (the stored flag is the header). Fixture only.
+  Review: "held with different values" was first filtered out, which made it look absent,
+  and an absent numbered name is swapped for the record's sibling. Unclear and absent are
+  now kept apart: an unclear name, or an unclear sibling, is refused. And a control outside
+  a form that names its owner (`form="id"`) is that form's, not a loose one.
+- "During a confirmed click" was wider than the click (#133). The watch stays on until the
+  page is quiet, so when the click navigated, the XHR form POSTs the next page sent while
+  loading were kept as posts of the click and offered as write actions. A fetch/XHR POST is
+  now kept only when the document that sent it is the one that was clicked on (fragment
+  aside); otherwise it is named and not offered. Whether this is how the configurations
+  wizard's loading call got offered on the admin is not known: a button that opens a wizard
+  is itself confirmed as a possible write, and a POST it sends from the same page cannot be
+  told from a save. So an offer made only of fetch/XHR posts now says it "may only load
+  data: register it only if this step saved something".
+  The first version compared addresses, so a save sent after `pushState` lost its offer:
+  an address is not a document. What marks a new document is the request for one: the
+  step now notes a main-frame navigation request, and only fetch/XHR posts after it are
+  refused. pushState requests nothing. Fixture with real Chromium.
+- A fill is focus, select, insert; a page can get in between (#133). The product page copies
+  the name into the SKU until the SKU is edited. Written on focus or on the first input,
+  that copy drops the selection, and the typed text lands after it: "site2cli capture
+  b2site2cli-capture-b2", reproduced exactly on a fixture with both kinds of script. `fill`
+  now reads the value back; when it differs, select-all and insert once more, then say what
+  the box holds if it still differs (a field that upper-cases its input is reported, not
+  fought; a secret's value is not shown). Fixture with real Chromium.
+  A fix made where the bug was seen is half a fix when a second path does the same job: a
+  saved workflow replayed the fill plainly. Both now call one function; the replayed step
+  says `differs` when the box ends up holding something else. The LLM-driven tier's fills
+  are unchanged.
+- SQLite's busy timeout does not cover the switch to WAL (#133). Python's default timeout
+  was already 5 s, yet eight processes opening a fresh registry failed in about one round in
+  five, always on `PRAGMA journal_mode=WAL`: SQLite answers "locked" at once there. The
+  pragma is now retried for up to 30 s (once another process has switched, it needs no lock),
+  the connection's timeout is 30 s, and the migration swallows only "duplicate column", no
+  longer every OperationalError (a lock there used to pass silently). Test: 25 rounds of
+  eight processes; without the fix it fails almost always, not always.
 
 ## Process notes
 

@@ -49,7 +49,7 @@ from site2cli.har import _SECRET_NAME
 from site2cli.models import CaptureStats, EndpointInfo, SiteAction, SiteEntry, Tier
 from site2cli.outcome import Outcome
 from site2cli.registry import site_key
-from site2cli.tiers.cached_workflow import WorkflowRecorder, save_workflow
+from site2cli.tiers.cached_workflow import WorkflowRecorder, fill_exactly, save_workflow
 from site2cli.tiers.step_cache import StepTrace, _click_may_write
 
 if TYPE_CHECKING:
@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from site2cli.discovery.capture import TrafficCapture
     from site2cli.registry import SiteRegistry
 
+_MAY_LOAD = "it may only load data: register it only if this step saved something"
 PAGE_SIZE = 20
 MASK = "********"
 HELP = (
@@ -86,6 +87,7 @@ class InteractiveSession:
     _multipart: list[str] = field(default_factory=list)  # paths of those with a file part
     _notices: list[str] = field(default_factory=list)  # POSTs seen but not offered, and why
     _confirmed_write: bool = False  # a click the user confirmed as a write is in progress
+    _navigated: bool = False  # the current step has requested a new document
     _options: dict[int, list[A11yNode]] = field(default_factory=dict)  # listbox index -> options
     _posts_reported: int = 0
     _steps: int = 0  # clicks confirmed as writes so far: a form POST belongs to the last one
@@ -197,6 +199,8 @@ class InteractiveSession:
         # write, so a page's background POSTs are not offered. A JSON body is an API
         # call, not a form: said, not offered. Upgrade: a JSON write action.
         try:
+            if request.is_navigation_request() and request.frame.parent_frame is None:
+                self._navigated = True  # the page asked for another document
             xhr = request.resource_type in ("fetch", "xhr")
             if request.method != "POST" or not (xhr or request.is_navigation_request()):
                 return
@@ -215,6 +219,19 @@ class InteractiveSession:
                     self._notices.append(
                         f"POST {path} was sent by fetch/XHR outside a confirmed click:"
                         " it is not offered as a write action."
+                    )
+                return
+            if xhr and self._navigated:
+                # Sent by the page the confirmed click opened, while it loaded,
+                # not by the click (issue #133): a page's own loading call. A
+                # script that only changes the address (pushState) requests no
+                # document, so its POST is still the click's.
+                # ponytail: a POST the old page sends after it has started to leave
+                # (in an unload handler) is refused too. Upgrade: the initiator.
+                if "x-www-form-urlencoded" in kind.lower() or "multipart" in kind.lower():
+                    self._notices.append(
+                        f"POST {path} was sent by fetch/XHR by the page the click opened,"
+                        " not by the click: it is not offered as a write action."
                     )
                 return
             multipart = "multipart" in kind.lower()
@@ -333,7 +350,22 @@ class InteractiveSession:
             self.typed_secrets.add(text)
         if self.scripted and verb == "fill":
             self._say(escape(f"site2cli> fill {number} {MASK if secret else text}"))
-        act = locator.fill if verb == "fill" else locator.select_option
+        told: list[str] = []
+
+        async def fill(value: str, timeout: int) -> None:
+            retyped, held = await fill_exactly(page, locator, value, timeout)
+            if retyped and held == value:
+                told.append(
+                    "The page's script changed the box while it was filled; its text was"
+                    " selected and typed again, and it now holds exactly the given text."
+                )
+            elif retyped:
+                told.append(
+                    "The box does not hold the given text: the page's script rewrites what is"
+                    " typed." + ("" if secret else f" It now holds {held!r}.")
+                )
+
+        act = fill if verb == "fill" else locator.select_option
         chosen: object = text
         several = False
         if verb == "select" and node.role == "listbox":
@@ -368,10 +400,13 @@ class InteractiveSession:
                 # For a password or credential field this records no value, only
                 # the reason the steps cannot be saved.
                 self.trace.add(verb, info=info, value=text, description=_label(node), resolve=True)
+            if told:
+                self._say(escape(told[0]))
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
 
     async def _perform(self, page: Page, act: Callable[[], Awaitable[object]]) -> bool:
         self._before = page.url
+        self._navigated = False
         try:
             await act()
         except Exception as exc:
@@ -449,7 +484,7 @@ class InteractiveSession:
                     " was seen and skipped: a pre-check of the form POST to"
                     f" {escape(urlsplit(real.url).path)}"
                     if real
-                    else ": offered as a write action at 'done'"
+                    else ": offered as a write action at 'done'" + f" ({_MAY_LOAD})" * post.xhr
                 )
                 + (
                     " (it was sent in an earlier step; the POST it checked for came later)"
@@ -899,9 +934,11 @@ async def offer_form_actions(
         target = session._clean(urlsplit(posts[0].url).path)
         for secret in session.trace.secrets:
             target = target.replace(secret, MASK).replace(quote(secret, safe=""), MASK)
+        # Nothing tells a fetch/XHR POST that saves from one that loads data (#133).
+        doubt = f" Sent by fetch/XHR, {_MAY_LOAD}." if all(post.xhr for post in posts) else ""
         answer = session.read_answer(
             f"Register the captured form POST {target} as a write action"
-            " (it runs only with --submit)? [y/N] "
+            f" (it runs only with --submit)?{doubt} [y/N] "
         )
         if (answer or "").strip().lower() not in ("y", "yes"):
             session._say("Not registered.")

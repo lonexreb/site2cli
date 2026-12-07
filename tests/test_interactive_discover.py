@@ -53,6 +53,17 @@ PRODUCT = """<html><head><title>Product</title></head><body>
     '[role=option][aria-selected=true]')].map(e => e.textContent).join('|');
 }</script></body></html>"""
 
+# The page fills the SKU from the name until the SKU is edited (issue #133), and
+# the code box upper-cases whatever is typed.
+SKU = """<html><head><title>New product</title></head><body>
+<input id="n" aria-label="Name" value="site2cli capture b2">
+<input id="s" aria-label="SKU"><input id="c" aria-label="Code">
+<button onclick="fetch('/api/search?q=' + encodeURIComponent(s.value + '|' + c.value))">
+Check</button><script>let edited = false;
+s.addEventListener('input', () => { if (!edited) { edited = true; s.value = n.value + s.value; } });
+c.addEventListener('input', () => { c.value = c.value.toUpperCase(); });
+</script></body></html>"""
+
 # Switches as a shop admin draws them (issue #127): the checkbox is there but cannot
 # be hit, and its styled label is what a person clicks.
 TOGGLES = """<html><head><title>Rule</title><style>
@@ -107,6 +118,8 @@ class _Site(BaseHTTPRequestHandler):
             self._send(TOGGLES, "text/html")
         elif url.path == "/product":
             self._send(PRODUCT, "text/html")
+        elif url.path == "/sku":
+            self._send(SKU, "text/html")
         else:
             self._send(PAGE, "text/html")
 
@@ -320,6 +333,31 @@ def test_multi_selects_are_listed_with_options_and_select_chooses_several(
     sent = parse_qs(_Site.posts[-1].split(" ", 1)[1])
     assert sent == {"websites[]": ["1", "3"], "groups": ["General|VIP"]}
     assert "select of several options" in out and _workflows() == []
+
+
+def test_fill_leaves_exactly_the_text_in_a_box_the_page_fills_itself(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [1] Name  [2] SKU  [3] Code  [4] Check. The SKU became
+    # "site2cli capture b2site2cli-capture-b2" on a real admin.
+    code, out = _session(
+        f"{base_url}/sku", data_dir,
+        "fill 2 site2cli-capture-b2", "fill 3 ab1", "4", "y", "done", "check-sku", "y",
+    )
+    assert code == 0, out
+    assert _Site.queries == ["site2cli-capture-b2|AB1"]
+    flat = " ".join(out.split())
+    assert "selected and typed again, and it now holds exactly the given text" in flat
+    # A box whose script rewrites every input is reported as it is, not hidden.
+    assert "The box does not hold the given text" in flat and "It now holds 'AB1'." in flat
+
+    # The saved workflow's fill does the same when replayed, and says what differs.
+    from site2cli.router import Router
+
+    result = asyncio.run(Router(_registry()).execute(site_key(base_url), "check-sku", {}))
+    assert result.get("transport") == "workflow", result
+    assert _Site.queries[1:] == ["site2cli-capture-b2|AB1"]
+    assert '"differs": true' in json.dumps(result)
 
 
 def test_switch_drawn_as_a_hidden_checkbox_under_its_label_is_toggled(

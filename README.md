@@ -629,7 +629,7 @@ Reproduce all experiments: `python experiments/run_all_experiments.py`
 | `test_orchestrator.py` | 12 | Pipeline execution, error policies, step result tracking |
 | `test_auth.py` | 11 | Keyring store/get, auth headers, cookie extraction |
 | `test_integration_pipeline.py` | 11 | Full pipeline with mock data |
-| `test_registry.py` | 10 | SQLite CRUD, tier updates, health tracking |
+| `test_registry.py` | 11 | SQLite CRUD, tier updates, health tracking |
 | `test_wait_conditions.py` | 10 | Rich wait conditions (network-idle, selector, stable) |
 | `test_detectors.py` | 10 | Auth/SSO/CAPTCHA page detection |
 | `test_session.py` | 10 | Named browser session persistence & reuse |

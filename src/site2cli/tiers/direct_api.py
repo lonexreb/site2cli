@@ -361,6 +361,7 @@ class DirectAPIExecutor:
             for p in endpoint.parameters
             if p.location == "body" and p.name in params
         }
+        fields_ok = {p.name for p in endpoint.parameters if p.location == "body"}
         page = endpoint.model_copy(
             update={
                 "method": "GET",
@@ -481,6 +482,10 @@ class DirectAPIExecutor:
             result = classify_response(response, expects_json=False)
             if result.get("outcome") != Outcome.SUCCESS.value:
                 # The error page is not returned: it may echo what was sent.
+                if response.status_code >= 500 or (
+                    result.get("outcome") == Outcome.UNEXPECTED_RESPONSE.value
+                ):
+                    result = _omitted_hint(result, omitted, fields_ok)
                 return {**result, "data": None, **sent}
             said = json_error(response.text) if captured else None
             if said:
@@ -535,6 +540,8 @@ class DirectAPIExecutor:
                         **result["data"],
                     },
                 }
+            elif result.get("outcome") == Outcome.UNEXPECTED_RESPONSE.value:
+                result = _omitted_hint(result, omitted, fields_ok)
             return {**result, **sent}
 
     def _client_kwargs(self, site: SiteEntry, headers: dict[str, str]) -> dict:
@@ -851,6 +858,29 @@ def _not_a_stream(response: httpx.Response) -> dict:
         **base,
         **failure(Outcome.UNEXPECTED_RESPONSE, f"Expected an event stream but got {got}"),
     }
+
+
+def _omitted_hint(result: dict, omitted: list[str], settable: set[str]) -> dict:
+    """A failed submission's result, saying which fields were left out (issue
+    #133): a server that requires one answers 500 with nothing to go on.
+    ``settable`` are the names the action takes as arguments."""
+    if not omitted:
+        return result
+    given = [name for name in omitted if name in settable]
+    fixed = [name for name in omitted if name not in settable]
+    hint = (
+        f" Field(s) {', '.join(omitted)} were captured empty and left out, and the server"
+        " may require them (they are sent as captured only when the form's page path has a"
+        " segment new, create or add)."
+    )
+    if given:
+        hint += " To send one, pass " + ", ".join(f"{n}= (or {n}=value)" for n in given) + "."
+    if fixed:
+        hint += (
+            f" {', '.join(fixed)} is posted more than once and cannot be given: capture the"
+            " step again with it filled in."
+        )
+    return {**result, "error": f"{result.get('error') or ''}{hint}".strip()}
 
 
 def _captured_page(got: dict) -> dict:
