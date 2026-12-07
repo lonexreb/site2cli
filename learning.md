@@ -733,6 +733,14 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   fields, so it shifts when a run omits or adds fields; a file the record already holds is
   kept or dropped as the server treats an empty part from a browser, which is the site's
   rule, not ours. Checked on a local fixture with real Chromium only.
+- "Could not check" is not "is a secret" (#148). A `fill` whose box cannot be inspected (the
+  page is leaving) still has its value hidden in the transcript and kept out of everything
+  saved, but it is recorded as uninspected, and the step says so. At registration a field is
+  refused for its own name or its password type only; one that merely posts an uninspected
+  value becomes a required argument with no stored value, and the note says why. Limits: the
+  value is matched as a substring, so a short one ("9") that also occurs in the path or a field
+  name refuses the action (with a message that says this); the inspection failure is forced in
+  the test, not raced; the step is also listed among those whose edited field is unclear.
 
 ## Process notes
 
