@@ -334,6 +334,30 @@ def literal_ids(captured: dict) -> str:
     return "; ".join(parts) or "none found"
 
 
+def id_fields(captured: dict) -> dict[str, str]:
+    """Body fields that carry the record id of the form page's URL (issue #126):
+    ``{field name: path parameter}``. Giving one is giving the other."""
+    # ponytail: a field is the id when its captured value is the page URL's id
+    # and it is named "id" or like the path segment before that id
+    # (/page_id/3/ and page_id=3). An id under another name is not recognised
+    # and stays a plain field. Upgrade: capture the step on a second record.
+    by_value = {
+        value: name
+        for name, value in (captured.get("defaults") or {}).items()
+        if "{" + name + "}" in captured["page"]
+    }
+    found: dict[str, str] = {}
+    for item in captured["fields"]:
+        param = by_value.get(item.get("value", ""))
+        words = _WORD.findall(item["name"])
+        if param is None or not words:
+            continue
+        before = captured["page"].split("{" + param + "}")[0].rstrip("/").rsplit("/", 1)[-1]
+        if words[-1].lower() in ("id", before.lower()):
+            found[item["name"]] = param
+    return found
+
+
 def argument_error(captured: dict, parameters: list[ParameterInfo], params: dict) -> str:
     """Why ``params`` cannot be sent, or ``""``. Checked before any request."""
     missing = [p.name for p in parameters if p.required and p.name not in params]
@@ -381,9 +405,9 @@ def replay_pairs(
     moved: bool = False,
     target: str = "",
     page: str = "",
-) -> tuple[list[tuple[str, str]], set[str], str, str]:
+) -> tuple[list[tuple[str, str]], set[str], str, str, list[str]]:
     """The pairs to send now: ``(pairs, names re-read from the page, error,
-    missing)``. Nothing may be sent when ``error`` or ``missing`` is set.
+    missing, omitted)``. Nothing may be sent when ``error`` or ``missing`` is set.
 
     ``html`` is the form's page as just fetched: every field stored as
     ``from: page`` takes the value of the hidden input of that name there,
@@ -391,10 +415,17 @@ def replay_pairs(
     ``page``). A name stored several times takes the page's values in order;
     a page that holds another number of them than was captured is an error.
 
+    A field that was not given takes the value the fresh page's own form
+    holds for it (issue #126): what was captured may be stale by now. One the
+    page does not hold takes the captured value, unless that is empty: the
+    browser sent an empty value for a control the page shows disabled or fills
+    by script, and sending it again would blank what the record holds. Such a
+    field is left out and named in ``omitted``. (An enabled, empty control of
+    the fresh form is held by the page, and is sent empty.)
+
     ``moved`` says a single capture is being run on another record than the
     captured one. The captured values are that other record's content, so none
-    is sent: a field that was not given takes the value the fresh page's own
-    form holds for it, and one the page does not hold is ``missing``.
+    is sent: a field the page does not hold is ``missing``.
     """
     # ponytail: only fields the captured request had are sent; a box ticked on
     # the target record but not on the captured one is left out, and a field the
@@ -403,11 +434,12 @@ def replay_pairs(
     names = [fill(item["name"], captured, params) for item in captured["fields"]]
     reads = [n for item, n in zip(captured["fields"], names) if item.get("from") == "page"]
     fresh = {n: list(v) for n, v in hidden.items() if v is not None and len(v) == reads.count(n)}
-    current = _current(html, set(names)) if moved else {}
+    current = _current(html, set(names))
     pairs: list[tuple[str, str]] = []
     reread: set[str] = set()
     gone: list[str] = []
     absent: list[str] = []
+    omitted: list[str] = []
     for item, name in zip(captured["fields"], names):
         if item.get("from") == "page":
             reread.add(name)
@@ -417,12 +449,14 @@ def replay_pairs(
                 gone.append(name)
         elif item["name"] in params:
             pairs.append((name, str(params[item["name"]])))
-        elif not moved:
-            pairs.append((name, fill(item.get("value", ""), captured, params)))
         elif current.get(name):
             pairs.append((name, current[name].pop(0)))
-        else:
+        elif moved:
             absent.append(name)
+        elif item.get("value"):
+            pairs.append((name, fill(item["value"], captured, params)))
+        else:
+            omitted.append(name)
     error = (
         f"The form's page does not hold hidden field(s) {', '.join(gone)} as captured"
         " (missing, or not the same number of them)"
@@ -436,4 +470,4 @@ def replay_pairs(
         if absent
         else ""
     )
-    return pairs, reread, error, missing
+    return pairs, reread, error, missing, omitted

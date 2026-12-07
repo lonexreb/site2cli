@@ -277,6 +277,30 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   (10) A HAR's `postData.text` is what consumers read: for a multipart body it is rebuilt
   from the redacted parts with the same boundary, beside `params`.
   These fixes were tested on the local fixture; they have not been re-run on that admin.
+- **A replayed request is a snapshot: of one record, of one moment, of one browser (#126).**
+  A 16-task write pass on the same admin wrote wrong data three ways. (1) The guard of (4)
+  watched the id in the URL path only. A CMS save carries its id in a body field (`page_id`),
+  which was a plain argument: `page_id=5` posted page 3's captured content to page 5. A body
+  field whose captured value is the page URL's id, and that is named `id` or like the path
+  segment before that id (`/page_id/3/`), now names the record together with the path id:
+  giving either reads that record's page, and its fields come from there or the run stops
+  before sending. Equality alone is still no binding (5); the name is the second witness.
+  (2) The browser posts `product[price]=''` for a control a configurable product shows
+  disabled; replaying that blanked the parent price. A field the caller did not pass now
+  takes the value the fresh page's form holds; if the page does not hold it, the captured
+  value is sent only when non-empty, and an empty one is left out and listed in
+  `omitted_fields`. An enabled empty control is held by the page, so it is still sent empty:
+  a required field is not dropped silently. The cost: on a form that is in the HTML, a
+  captured edit is no longer repeated unless passed as an argument.
+  (3) The #123 rule compared error text with the form's page, but an order address save
+  lands on the order page, whose static "This tab contains invalid data" tooltip the form's
+  page never had. When a redirect ends on a page with error elements, that page is fetched
+  once more by GET (never a write): error text that is there on any visit, or that the page
+  repeats in hidden or template content, is passed over, and only beside a success element.
+  A flash error is shown once, so it is not in the second GET and still fails the run.
+  Not done: a save the server accepts with an empty required price is still a success here;
+  an error a page shows on every visit beside a success message is taken for static.
+  Tested on the local fixture only.
 
 ## Process notes
 

@@ -21,10 +21,12 @@ from site2cli.content.captured_forms import (
     argument_error,
     encode_multipart,
     fill,
+    id_fields,
     replay_pairs,
 )
 from site2cli.content.converter import _same_site_hop
 from site2cli.content.forms import (
+    error_markers,
     form_result,
     parse_forms,
     secret_names,
@@ -311,6 +313,17 @@ class DirectAPIExecutor:
         if captured:
             # A literal id of a single capture, unless the caller gave another.
             defaults = captured.get("defaults") or {}
+            # A body field that is the page URL's record id names the record
+            # too (issue #126): its page is the one read, as for the path id.
+            for name, param in id_fields(captured).items():
+                given = {str(params[k]) for k in (name, param) if k in params}
+                if len(given) > 1:
+                    return _invalid_arguments(
+                        f"{name} and {param} name the same record but were given different values"
+                    )
+                if given:
+                    params = {**params, name: given.pop()}
+                    params[param] = params[name]
             moved = any(str(params.get(name, value)) != value for name, value in defaults.items())
             params = {**defaults, **params}
             error = argument_error(captured, endpoint.parameters, params)
@@ -367,7 +380,7 @@ class DirectAPIExecutor:
                     got["url"], fill(captured["target"], captured, params, encode=True)
                 )
                 method = endpoint.method.upper()
-                pairs, secret, problem, missing = replay_pairs(
+                pairs, secret, problem, missing, omitted = replay_pairs(
                     captured,
                     got["data"]["text"],
                     params,
@@ -378,6 +391,7 @@ class DirectAPIExecutor:
                 if missing:
                     return {**_invalid_arguments(missing), **not_sent}
             else:
+                omitted = []
                 form = parse_forms(got["data"]["text"])[read["data"]["form"]["index"] - 1]
                 target = urljoin(got["url"], form.action).split("#")[0]
                 method = form.method.upper()
@@ -411,6 +425,9 @@ class DirectAPIExecutor:
                 request["content"] = urlencode(pairs).encode()
                 request["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
             sent = {"submitted": True, **self._transport("http")}
+            if omitted:
+                # Captured empty and not offered by the page now: not sent.
+                sent["omitted_fields"] = omitted
             redirected = False
             try:
                 response = await client.request(method, target, **request)
@@ -434,10 +451,22 @@ class DirectAPIExecutor:
             # was not accepted) is not evidence that anything was saved.
             own = {urlsplit(u).path.rstrip("/") for u in (got["url"], target)}
             away = redirected and response.url.path.rstrip("/") not in own
+            regardless = ""
+            if redirected and error_markers(response.text):
+                # The landed page was reached by GET: one more GET of it, never
+                # a write, shows which error text is there on any visit.
+                # ponytail: an error the page shows on every visit (kept in the
+                # URL or the record) is taken for static too, but only beside a
+                # success message. Upgrade: a per-action success marker.
+                try:
+                    regardless = (await client.get(response.url)).text
+                except httpx.HTTPError:
+                    pass  # no comparison: the errors stand
             result = submit_result(
                 result,
                 spec,
                 before=got["data"]["text"],
+                regardless=regardless,
                 moved_away=response.url.path if away else "",
             )
             if result.get("outcome") == Outcome.SUCCESS.value:
