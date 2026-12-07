@@ -664,6 +664,15 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   so. No wait otherwise. A form POST or navigation that starts in that wait is credited to
   the click; a fetch/XHR that starts then is still outside the click's step and is not.
 
+  Review found three ways the evidence said more than was seen, each reproduced on a fixture.
+  Waiting for "the expected request" stops at the first match, so a click that sends the
+  same write twice passed on a first 200 and never looked at a second 422: every matching
+  request up to the page going quiet must now be answered and accepted. The headers of an
+  answer are not the answer: a JSON body that never finished fell through to "status only"
+  success, and is now a failure after the same bounded wait. And "nothing was sent" was
+  decided from the skipped click alone, while a later switch that saves itself had sent a
+  request: the sentence now requires that no value step changed and no request was seen.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.

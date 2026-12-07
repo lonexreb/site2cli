@@ -13,6 +13,7 @@ import secrets
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -97,12 +98,20 @@ BOTH = """<html><head><title>Both</title></head><body>
 ITEM = """<html><head><title>Item</title></head><body>
 <input name="title" aria-label="Title" value="%s"><button id="save" type="button">Save</button>
 <script>fetch('/api/attributes');
-document.getElementById('save').onclick = () => {
+document.getElementById('save').onclick = async () => {
   const title = document.querySelector('input').value;
-  if (title) fetch('/admin/item/save/id/%s', {method: 'PUT',
+  for (let n = 0; title && n < %s; n++) await fetch('/admin/item/save/id/%s', {method: 'PUT',
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title})});
 };
 </script></body></html>"""
+
+# A box and its Save, and a switch that saves itself when it changes.
+AUTO = """<html><head><title>Auto</title></head><body>
+<form method="post" action="/auto/save/id/%s"><input name="title" aria-label="Title" value="T">
+<button type="submit">Save</button></form>
+<input type="checkbox" name="on" aria-label="On"
+  onchange="fetch('/auto/toggle/id/%s', {method: 'POST', body: new URLSearchParams({on: '1'})})">
+</body></html>"""
 
 # A Save whose form is posted 2 s after the click.
 SLOW = """<html><head><title>Slow</title></head><body>
@@ -128,6 +137,8 @@ class _Shop(BaseHTTPRequestHandler):
     keyed = False  # the form's action ends in a key that is new on every load
     items: dict[str, str] = {}
     put_answer: tuple[int, str] = (200, "{}")
+    put_later: list[tuple[int, str]] = []  # the answers to the PUTs after the first
+    puts = 1  # PUTs one click on Save sends
 
     def _send(self, body: str, kind: str = "text/html") -> None:
         data = body.encode()
@@ -146,7 +157,9 @@ class _Shop(BaseHTTPRequestHandler):
         elif self.path == "/both":
             self._send(BOTH)
         elif self.path.startswith("/admin/item/edit/id/"):
-            self._send(ITEM % (self.items[parts[5]], parts[5]))
+            self._send(ITEM % (self.items[parts[5]], type(self).puts, parts[5]))
+        elif self.path.startswith("/auto/"):
+            self._send(AUTO % (parts[2], parts[2]))
         elif self.path.startswith("/slow/"):
             self._send(SLOW)
         elif self.path.startswith("/late/"):
@@ -167,6 +180,10 @@ class _Shop(BaseHTTPRequestHandler):
         parts = self.path.split("/")
         if self.path == "/both/save":
             type(self).saves.append("both")
+            self._send("{}", "text/json")
+            return
+        if parts[1] == "auto":
+            type(self).saves.append(f"auto {parts[2]}")
             self._send("{}", "text/json")
             return
         if parts[1] == "slow":
@@ -197,6 +214,19 @@ class _Shop(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:  # noqa: N802
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         status, answer = type(self).put_answer
+        if "put" in self.saves and self.put_later:
+            status, answer = type(self).put_later.pop(0)
+        if answer == "never ends":
+            # The headers and the start of a body that does not finish in time.
+            type(self).saves.append("put")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b'{"err')
+            self.wfile.flush()
+            time.sleep(6)
+            return
         if status == 200 and "error" not in answer:
             self.items[self.path.split("/")[-1]] = json.loads(body)["title"]
         type(self).saves.append("put")
@@ -220,6 +250,7 @@ def base_url() -> Iterator[str]:
     _Shop.rules = {"3": False, "4": True, "5": False}
     _Shop.saves, _Shop.validations, _Shop.pause, _Shop.keyed = [], [], 100, False
     _Shop.items, _Shop.put_answer = {"7": "Old", "8": "Other"}, (200, "{}")
+    _Shop.put_later, _Shop.puts = [], 1
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -796,3 +827,74 @@ def test_done_does_not_wait_when_the_confirmed_click_showed_its_effect(
 ) -> None:
     _, out = _record(base_url, data_dir)
     assert "waited for the page to become quiet" not in " ".join(out.split())
+
+
+def test_second_matching_save_of_one_click_that_is_refused_fails(
+    base_url: str, data_dir: Path, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    _rename(base_url, data_dir)
+    # One click now sends the save twice: the first is accepted, the second refused.
+    _Shop.puts, _Shop.put_later, _Shop.saves = 2, [(422, "{}")], []
+    monkeypatch.setattr(cached_workflow, "SAVE_WAIT_MS", 3000)
+    result = _renamed(base_url, "Newer")
+    assert _Shop.saves == ["put", "put"], result
+    assert result["outcome"] == "failed" and result["requires_review"] is True, result
+    assert "answered with 422" in result["error"]
+
+
+def test_json_save_whose_answer_never_finishes_fails_within_the_wait(
+    base_url: str, data_dir: Path, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    _rename(base_url, data_dir)
+    _Shop.put_answer = (200, "never ends")
+    monkeypatch.setattr(cached_workflow, "SAVE_WAIT_MS", 2000)
+    started = time.monotonic()
+    result = _renamed(base_url, "Newer")
+    assert result["outcome"] == "failed" and result["requires_review"] is True, result
+    assert "did not finish" in result["error"] and time.monotonic() - started < 6
+
+
+def test_skipped_save_followed_by_a_switch_that_saves_itself_is_not_nothing_sent(
+    base_url: str, chromium: None
+) -> None:
+    site = site_key(base_url)
+    workflow = RecordedWorkflow(
+        id="wf-auto",
+        site_domain=site,
+        action_name="set_price",
+        steps=[
+            WorkflowStep(action="navigate", value=f"{base_url}/auto/{{id}}"),
+            WorkflowStep(
+                action="fill", selector='input[name="title"]', value="{title}", parameterized=True
+            ),
+            WorkflowStep(
+                action="click",
+                selector="button",
+                may_write=True,
+                expect="POST /auto/save/id/{id}",
+            ),
+            WorkflowStep(
+                action="check",
+                selector='input[name="on"]',
+                value="{on}",
+                parameterized=True,
+                may_write=True,
+                expect="POST /auto/toggle/id/{id}",
+            ),
+        ],
+        parameters=[
+            ParameterInfo(name=name, location="body", required=True)
+            for name in ("id", "title", "on")
+        ],
+        may_write=True,
+    )
+    save_workflow(workflow, get_config().workflows_dir)
+    action = SiteAction(name="set_price", tier=Tier.WORKFLOW, workflow_id=workflow.id)
+    _registry().add_site(SiteEntry(domain=site, base_url=base_url, actions=[action]))
+
+    result = _run(site, {"id": "5", "title": "T", "on": "true"}, confirm_submit=True)
+
+    assert _Shop.saves == ["auto toggle"], result  # Save skipped, the switch sent its own
+    assert (result["outcome"], result["submitted"]) == ("success", True), result
+    assert "nothing was sent" not in result["evidence"] and "nothing_sent" not in result
+    assert "POST /auto/toggle/id/5 (200)" in result["evidence"]
