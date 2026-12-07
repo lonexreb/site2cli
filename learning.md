@@ -225,6 +225,18 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   success element, or the run is `unexpected_response` with `requires_review`; hidden ancestors
   hide their error elements; and an error element the form page already showed word for word
   is passed over only beside a success element. The write is still sent once.
+- **A form built by script is replayed from the request, not from the page (#122).** Static
+  HTML cannot give the fields, options or button a script adds, so `discover --interactive`
+  keeps the urlencoded POST a step made and offers it as a write action. Stored: page and
+  target paths, field names, and the values of fields that are neither secret nor held by the
+  page as a hidden input. A hidden input's value (form key, CSRF token) is read from a fresh
+  page on every run, on the same client, so its cookie goes with it. Ids stay literal after one
+  capture; the same step on a second record in the same session turns every differing path
+  segment and number in a field name into an argument (the same pair of values is the same
+  argument). Limits: only a navigating POST (not fetch/XHR), no multipart, no typed password,
+  a token kept only in a script variable or `<meta>` is not found, a page with a password input
+  is taken for a login page, and a per-session key in the URL path is stored as captured.
+  Tested on a local fixture only, never on the admin site that raised the issue.
 
 ## Process notes
 

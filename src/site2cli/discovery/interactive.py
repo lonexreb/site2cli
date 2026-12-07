@@ -21,7 +21,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from urllib.parse import quote, quote_plus, unquote, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urljoin, urlsplit
 
 from rich.markup import escape
 
@@ -32,8 +32,12 @@ from site2cli.browser.a11y import (
     locator_for_node,
 )
 from site2cli.config import get_config
+from site2cli.content.captured_forms import FormPost, _relative, build, group_posts, hidden_inputs
+from site2cli.content.tables import _PASSWORD_FIELD
+from site2cli.discovery.spec_generator import make_unique_operation_ids
 from site2cli.har import _SECRET_NAME
-from site2cli.models import CaptureStats, SiteAction, Tier
+from site2cli.models import CaptureStats, EndpointInfo, SiteAction, SiteEntry, Tier
+from site2cli.outcome import Outcome
 from site2cli.registry import site_key
 from site2cli.tiers.cached_workflow import WorkflowRecorder, save_workflow
 from site2cli.tiers.step_cache import StepTrace, _click_may_write
@@ -68,6 +72,11 @@ class InteractiveSession:
     trace: StepTrace = field(default_factory=StepTrace)
     typed_secrets: set[str] = field(default_factory=set)
     final_path: str | None = None
+    form_posts: list[FormPost] = field(default_factory=list)  # urlencoded form POSTs seen
+    _multipart: list[str] = field(default_factory=list)  # paths of multipart ones
+    _posts_reported: int = 0
+    _before: str = ""  # the page the current step was performed on
+    _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
     _offset: int = 0
     _reported: int = 0
@@ -118,6 +127,8 @@ class InteractiveSession:
         # The capture loaded the start page, so this step has succeeded. The
         # router replays from the site's base URL, hence the explicit step.
         self.trace.add("navigate", value=self.start_url)
+        self._before = page.url
+        page.on("request", self._note_form_post)
         self._say(HELP)
         await self._report(page, "Loading the page")
         await self._list(page)
@@ -155,6 +166,31 @@ class InteractiveSession:
                 await self._type(page, verb, rest)
             else:
                 self._say(HELP)
+
+    def _note_form_post(self, request: object) -> None:
+        """Keep a form POST the page sends (issue #122): the request itself, since
+        a form built by script cannot be rebuilt from the page's HTML."""
+        # ponytail: only a POST that navigates (a submitted form). One sent with
+        # fetch/XHR is an API call, and is discovered as one when it answers JSON.
+        try:
+            if request.method != "POST" or not request.is_navigation_request():
+                return
+            if site_key(request.url) != site_key(self.start_url):
+                return
+            kind = (request.headers.get("content-type") or "").lower()
+            if "multipart" in kind:
+                self._multipart.append(urlsplit(request.url).path)
+            elif "x-www-form-urlencoded" in kind:
+                self.form_posts.append(
+                    FormPost(
+                        page=self._before,
+                        url=request.url,
+                        pairs=parse_qsl(request.post_data or "", keep_blank_values=True),
+                        password_names=set(self._password_names),
+                    )
+                )
+        except Exception:
+            self.trace.problems.append("a form POST could not be read")
 
     async def _go(self, page: Page, where: str) -> None:
         target = urljoin(page.url, where)
@@ -230,6 +266,7 @@ class InteractiveSession:
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
 
     async def _perform(self, page: Page, act: Callable[[], Awaitable[object]]) -> bool:
+        self._before = page.url
         try:
             await act()
         except Exception as exc:
@@ -267,6 +304,18 @@ class InteractiveSession:
         self._say(f"{escape(what)} caused {len(new)} API call(s)" + (":" if new else "."))
         for key, count in calls.items():
             self._say(f"  [bold]{escape(key)}[/bold]" + (f" x{count}" if count > 1 else ""))
+        for post in self.form_posts[self._posts_reported :]:
+            self._say(
+                f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"
+                f" ({len(post.pairs)} fields): offered as a write action at 'done'"
+            )
+        self._posts_reported = len(self.form_posts)
+        for path in self._multipart:
+            self._say(
+                f"  [yellow]Form POST {escape(path)} is multipart (file upload):[/yellow]"
+                " it cannot be registered as a write action; only urlencoded forms are replayed."
+            )
+        self._multipart.clear()
         if site_key(page.url) != site_key(self.start_url):
             self._say(
                 f"[yellow]Now on {escape(site_key(page.url))}: only {site_key(self.start_url)}"
@@ -283,6 +332,15 @@ class InteractiveSession:
             n for n in nodes if n.index is not None and n.role != "option" and not n.disabled
         ]
         self._offset = 0
+        try:
+            # The names of this page's password inputs, for a form POST made from it.
+            self._password_names = set(
+                await page.evaluate(
+                    "() => [...document.querySelectorAll('input[type=password]')].map(e => e.name)"
+                )
+            )
+        except Exception:
+            self._password_names = set()
         try:
             title = await page.title()
         except Exception:
@@ -400,3 +458,137 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
         + (" [yellow](may write)[/yellow]" if workflow.may_write else "")
         + f"  [dim]run: site2cli run {escape(domain)} {escape(name)}[/dim]"
     )
+
+
+async def register_form_post(
+    registry: SiteRegistry, domain: str, base_url: str, posts: list[FormPost], secrets: set[str]
+) -> tuple[SiteAction | None, str]:
+    """Register one captured step (one or two posts of it) as a write action.
+
+    The form's page is fetched once over HTTP, the way a run will read it (a
+    GET; nothing is submitted), to learn which posted fields it holds as hidden
+    inputs. Returns the action and a note, or ``None`` and why not.
+    """
+    from site2cli.tiers.direct_api import DirectAPIExecutor
+
+    site = registry.get_site(domain)
+    if site is None or site.domain != domain:  # a bare host may resolve to another port's site
+        site = SiteEntry(
+            domain=domain, base_url=base_url, description=f"Auto-discovered API for {domain}"
+        )
+    reads = EndpointInfo(
+        method="GET",
+        path_pattern=_relative(posts[0].page),
+        response_content_type="text/html",
+        html_page={},
+    )
+    got = await DirectAPIExecutor()._execute_http(site, reads, {})
+    if got.get("outcome") != Outcome.SUCCESS.value:
+        return None, (
+            "Not registered: the form's page could not be read over HTTP"
+            f" ({got.get('outcome')}: {got.get('error')})"
+        )
+    html = got["data"]["text"]
+    if _PASSWORD_FIELD.search(html):
+        # ponytail: a form page that itself has a password input is refused too.
+        return None, (
+            "Not registered: over HTTP the form's page has a password field, so it looks like"
+            " a login page (are this site's cookies stored? see: site2cli auth)"
+        )
+    captured, parameters, error = build(posts, hidden_inputs(html), secrets)
+    if error:
+        return None, f"Not registered: {error}."
+    path = captured["page"].split("?")[0]
+    spec = {
+        "select": "",
+        "fields": [f["name"] for f in captured["fields"] if f.get("from") != "page"],
+        "captured": captured,
+    }
+    endpoint = EndpointInfo(
+        method="POST",
+        path_pattern=path,
+        parameters=parameters,
+        description=f"submit {path}",
+        response_content_type="text/html",
+        html_form_submit=spec,
+    )
+    if any(secret and secret in endpoint.model_dump_json() for secret in secrets):
+        return None, "Not registered: the request carries a value typed or stored as a secret."
+    here = [
+        a
+        for a in site.actions
+        if a.endpoint and (a.endpoint.method.upper(), a.endpoint.path_pattern) == ("POST", path)
+    ]
+    existing = next((a for a in here if (a.endpoint.html_form_submit or {}).get("captured")), None)
+    if existing is None and here:
+        # ponytail: one write action per page; a static --form-submit action or an
+        # API endpoint on the same path is not replaced. Upgrade: a kind suffix.
+        return None, f"Not registered: POST {path} is already registered as '{here[0].name}'"
+    if existing is not None:
+        action = existing.model_copy(update={"endpoint": endpoint})
+    else:
+        known = [a.endpoint for a in site.actions if a.endpoint]
+        name = make_unique_operation_ids([*known, endpoint])[-1]
+        if any(a.name == name for a in site.actions):
+            return None, f"Not registered: action name '{name}' is already taken on {domain}"
+        action = SiteAction(
+            name=name,
+            description=(
+                f"Submits the form captured at {path} (POST; a write: runs only with --submit)"
+            ),
+            tier=Tier.API,
+            endpoint=endpoint,
+        )
+    others = [a for a in site.actions if a is not existing]
+    registry.add_site(site.model_copy(update={"actions": [*others, action]}))
+    # ponytail: ids become arguments only from two captures in one session; a
+    # capture in a later session replaces the action instead of merging into it.
+    if captured["captures"] == 2:
+        note = (
+            f"captured for 2 records: {', '.join(captured['params']) or 'no id'} differed and"
+            " became required arguments"
+        )
+    else:
+        note = (
+            "captured once: ids in the URL and in field names stay literal, so it writes to"
+            " this record only. Perform the same step on a second record in one session to"
+            " turn them into arguments"
+        )
+    return action, note
+
+
+async def offer_form_actions(
+    session: InteractiveSession, registry: SiteRegistry, domain: str, base_url: str
+) -> list[str]:
+    """After `done`: offer each captured form POST as a write action. Returns the names."""
+    names: list[str] = []
+    secrets = session.typed_secrets | session.trace.secrets
+    for posts in group_posts(session.form_posts):
+        target = urlsplit(posts[0].url).path
+        answer = session.read_answer(
+            f"Register the captured form POST {target} as a write action"
+            " (it runs only with --submit)? [y/N] "
+        )
+        if (answer or "").strip().lower() not in ("y", "yes"):
+            session._say("Not registered.")
+            continue
+        action, note = await register_form_post(registry, domain, base_url, posts, secrets)
+        if action is None:
+            session._say(f"[yellow]{escape(note)}[/yellow]")
+            continue
+        names.append(action.name)
+        given = "".join(f"{p.name}=<value> " for p in action.endpoint.parameters if p.required)
+        settable = ", ".join(p.name for p in action.endpoint.parameters if not p.required)
+        session._say(
+            f"[bold green]Registered write action for {escape(domain)}:[/bold green]"
+            f" {escape(action.name)} ({escape(note)})"
+        )
+        session._say(
+            f"  run: site2cli run {escape(domain)} {escape(action.name)} {escape(given)}--submit"
+            + (f"  [dim]optional: {escape(settable)}[/dim]" if settable else "")
+        )
+        session._say(
+            "  Session fields (a form key, a CSRF token) are read from the page on every run;"
+            " each run sends the form once and is never retried."
+        )
+    return names

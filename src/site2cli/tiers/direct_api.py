@@ -17,6 +17,7 @@ import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers, get_config
+from site2cli.content.captured_forms import argument_error, fill, replay_pairs
 from site2cli.content.converter import _same_site_hop
 from site2cli.content.forms import (
     form_result,
@@ -37,6 +38,7 @@ from site2cli.outcome import (
     classify_exception,
     classify_response,
     failure,
+    is_challenge,
     is_replay_safe,
     parse_rate_limit_headers,
     parse_retry_after,
@@ -280,8 +282,14 @@ class DirectAPIExecutor:
         request carries the form; it is never re-sent, on a 429 or otherwise.
         Redirects after it are followed with GET, on the same origin only, to
         see the page the submission ended on (:func:`submit_result`).
+
+        A step captured in `discover --interactive` (issue #122, ``captured`` in
+        the spec) differs in one thing: the request is the one the browser sent
+        then, with its per-session fields taken from the fresh page, since a form
+        built by script is not in the page's HTML to be rebuilt from.
         """
         spec = endpoint.html_form_submit or {}
+        captured = spec.get("captured")
         if not confirmed:
             return {
                 **_invalid_arguments(
@@ -294,6 +302,8 @@ class DirectAPIExecutor:
         if unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
             return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
+        if captured and argument_error(captured, endpoint.parameters, params):
+            return _invalid_arguments(argument_error(captured, endpoint.parameters, params))
         fields = {
             p.name: params[p.name]
             for p in endpoint.parameters
@@ -303,7 +313,9 @@ class DirectAPIExecutor:
             update={
                 "method": "GET",
                 "html_form_submit": None,
-                "html_form": spec,
+                "html_form": None if captured else spec,
+                # A captured step's page may carry a query string, sent as it was.
+                "path_pattern": captured["page"] if captured else endpoint.path_pattern,
                 "parameters": [p for p in endpoint.parameters if p.location != "body"],
             }
         )
@@ -331,29 +343,41 @@ class DirectAPIExecutor:
                 site, page, {k: v for k, v in params.items() if k not in fields}, client=client
             )
             read = got
-            if got.get("outcome") == Outcome.SUCCESS.value:
+            if got.get("outcome") == Outcome.SUCCESS.value and captured:
+                read = _captured_page(got)  # a login page is auth_required here
+            elif got.get("outcome") == Outcome.SUCCESS.value:
                 read = form_result(got, spec)  # a login page is auth_required here
             if read.get("outcome") != Outcome.SUCCESS.value:
                 return {**read, **not_sent}
-            form = parse_forms(got["data"]["text"])[read["data"]["form"]["index"] - 1]
-            target = urljoin(got["url"], form.action).split("#")[0]
-            method = form.method.upper()
-            pairs, error = submission(form, fields)
-            if error:
-                return {**_invalid_arguments(error), **not_sent}
             problem = ""
-            if method != endpoint.method.upper():
-                problem = f"The form's method is now {method}, not the {endpoint.method} registered"
-            elif "multipart" in form.enctype:
-                problem = "The form is multipart (file upload), which is not supported"
-            elif _origin(target) != _origin(got["url"]):
+            if captured:
+                target = urljoin(
+                    got["url"], fill(captured["target"], captured, params, encode=True)
+                )
+                method = endpoint.method.upper()
+                pairs, secret, problem = replay_pairs(captured, got["data"]["text"], params)
+            else:
+                form = parse_forms(got["data"]["text"])[read["data"]["form"]["index"] - 1]
+                target = urljoin(got["url"], form.action).split("#")[0]
+                method = form.method.upper()
+                pairs, error = submission(form, fields)
+                if error:
+                    return {**_invalid_arguments(error), **not_sent}
+                secret = secret_names(form)
+                if method != endpoint.method.upper():
+                    problem = (
+                        f"The form's method is now {method}, not the {endpoint.method} registered"
+                    )
+                elif "multipart" in form.enctype:
+                    problem = "The form is multipart (file upload), which is not supported"
+            if not problem and _origin(target) != _origin(got["url"]):
                 # Cookies and the form key must not follow the form to another site.
                 problem = f"The form posts to another origin ({_origin(target)})"
             if problem:
                 return {**failure(Outcome.UNEXPECTED_RESPONSE, problem), **not_sent}
 
             if self._har is not None:
-                self._har.secret_fields.update(secret_names(form))
+                self._har.secret_fields.update(secret)
             # What a browser says with a form post; some CSRF checks read them.
             given = {h.lower() for h in headers}  # --header wins here too
             extra = {"Referer": got["url"], "Origin": _origin(target)}
@@ -394,7 +418,6 @@ class DirectAPIExecutor:
                 moved_away=response.url.path if away else "",
             )
             if result.get("outcome") == Outcome.SUCCESS.value:
-                secret = secret_names(form)
                 result["data"] = {
                     "submitted": {
                         "method": method,
@@ -723,6 +746,23 @@ def _not_a_stream(response: httpx.Response) -> dict:
         **base,
         **failure(Outcome.UNEXPECTED_RESPONSE, f"Expected an event stream but got {got}"),
     }
+
+
+def _captured_page(got: dict) -> dict:
+    """Whether a fetched page can be the page of a captured form (issue #122)."""
+    # ponytail: the form is built by script, so the HTML has no field to
+    # recognise it by; a password input is taken for a login page (discovery
+    # refuses to register a page that has one). Upgrade: a per-action page marker.
+    html = got["data"]["text"]
+    base = {**got, "data": None}
+    if is_challenge(httpx.Headers(got.get("headers") or {}), html):
+        return {**base, **failure(Outcome.CHALLENGE, "Bot challenge page returned")}
+    if _PASSWORD_FIELD.search(html):
+        return {
+            **base,
+            **failure(Outcome.AUTH_REQUIRED, "Got a login page instead of the form's page"),
+        }
+    return got
 
 
 def _own_cookie_hooks(
