@@ -704,6 +704,22 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   that was not asked or did not answer. Numbering, the `[@N]` text of the LLM tier and saved
   selectors are unchanged. A native `<select>` always reports "collapsed", so a closed
   dropdown says nothing.
+- **A token in a meta tag is matched by value, in the browser's own document** (#133). Many
+  sites keep the CSRF token in `<meta name="csrf-token">` and a script copies it into a posted
+  field (`authenticity_token`, `_token`) or an `X-CSRF-Token` header; neither is a hidden
+  input, so the field was refused as a secret (or kept as a literal under a plain name) and
+  the header was never sent. Now a posted value that is token-like (16 characters or more, no
+  whitespace) and is the content of exactly one meta name is stored as `from: page` plus the
+  meta name, and a captured fetch/XHR header whose name holds `csrf` or `xsrf` likewise
+  (`meta_headers`: the only captured header a run replays besides `X-Requested-With`). The
+  comparison uses the meta tags read in the browser just before the confirmed click, not the
+  HTTP copy read for registration: a server that hands out another token per page load gives
+  the two reads different tokens, and the first fixture showed exactly that. A run reads the
+  meta tag from the page read it already makes and refuses before sending when the tag is
+  missing or there with different contents. Checked on local fixtures only: the benchmark
+  admin uses a hidden input. A token in a script variable, one the script transforms, and a
+  CSRF header filled from a cookie or a hidden input are still not re-read; registration says
+  when a captured CSRF header will not be sent.
 
 ## Process notes
 

@@ -23,6 +23,7 @@ from site2cli.content.captured_forms import (
     fill,
     id_fields,
     json_error,
+    replay_headers,
     replay_pairs,
     siblings,
 )
@@ -426,6 +427,9 @@ class DirectAPIExecutor:
                 )
                 if missing:
                     return {**_invalid_arguments(missing), **not_sent}
+                # A CSRF header the page's script filled from a meta tag (#133).
+                from_meta, lost = replay_headers(captured, got["data"]["text"])
+                problem = problem or lost
             else:
                 omitted, record_fields = [], []
                 form = parse_forms(got["data"]["text"])[read["data"]["form"]["index"] - 1]
@@ -454,6 +458,10 @@ class DirectAPIExecutor:
             extra = {"Referer": got["url"], "Origin": _origin(target)}
             if captured and captured.get("xhr"):  # as the page's script sent it (#127)
                 extra["X-Requested-With"] = "XMLHttpRequest"
+            if captured:
+                extra.update(from_meta)
+                if self._har is not None:
+                    self._har.secret_fields.update(from_meta)
             request: dict = {"headers": {k: v for k, v in extra.items() if k.lower() not in given}}
             if method == "GET":
                 target = urlsplit(target)._replace(query=urlencode(pairs)).geturl()

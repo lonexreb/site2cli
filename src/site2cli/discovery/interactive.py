@@ -37,6 +37,7 @@ from site2cli.browser.a11y import (
 from site2cli.config import get_config
 from site2cli.content.captured_forms import (
     _SLASH,
+    CSRF_HEADER,
     FormPost,
     _relative,
     _short,
@@ -46,6 +47,7 @@ from site2cli.content.captured_forms import (
     hidden_inputs,
     id_name,
     literal_ids,
+    meta_sources,
     multi_select_edits,
     parse_multipart,
     prechecks,
@@ -188,6 +190,7 @@ class InteractiveSession:
     _moving: bool = False  # the step in progress is a `go`, a `back` or a click
     _before: str = ""  # the page the current step was performed on
     _page_html: str | None = None  # ... as read over HTTP before a confirmed click
+    _metas: list[tuple[str, str]] | None = None  # ... its meta tags in the browser then (#133)
     _edited: set[str] = field(default_factory=set)  # control names set in this document (#127)
     _unnamed: list[str] = field(default_factory=list)  # ... controls set that have no name
     _clicks: list[str] = field(default_factory=list)  # ... confirmed clicks made in it
@@ -425,6 +428,12 @@ class InteractiveSession:
                     page_html=self._page_html,
                     edited=edited,
                     unclear=unclear,
+                    metas=self._metas,
+                    headers={
+                        k.lower(): v
+                        for k, v in request.headers.items()
+                        if xhr and CSRF_HEADER.search(k)
+                    },
                 )
             )
         except Exception:
@@ -505,6 +514,17 @@ class InteractiveSession:
         # Read before the step: a form that can be submitted once (ship an order)
         # is gone from its page afterwards, and registration needs that page (#127).
         self._page_html = await _read_before(page.url) if may_write else None
+        self._metas = None
+        if may_write:
+            try:
+                # A token the page keeps in a meta tag, as its script will read it.
+                found = await page.evaluate(
+                    "() => [...document.querySelectorAll('meta[name]')]"
+                    ".map(e => [e.name, e.content])"
+                )
+                self._metas = [(str(name), str(content)) for name, content in found]
+            except Exception:
+                pass  # judged by the page as read over HTTP instead
         self._confirmed_write = may_write
         self._steps += may_write
         if may_write:
@@ -1286,9 +1306,13 @@ async def register_form_post(
             " a login page (are this site's cookies stored? see: site2cli auth)"
         )
     held = hidden_inputs(html if before is None else before, posts[0].url, posts[0].page)
-    captured, parameters, error = build(posts, held, secrets)
+    meta_fields, meta_headers = meta_sources(posts, html)
+    captured, parameters, error = build(posts, held, secrets, meta_fields)
     if error:
         return None, f"Not registered: {error}."
+    if meta_headers:
+        # The one request header a captured action replays from the page (#133).
+        captured["meta_headers"] = meta_headers
     if posts[0].requested_with:
         captured["xhr"] = True  # sent with X-Requested-With, and so it is at run time
     path = captured["target"].split("?")[0]
@@ -1380,7 +1404,42 @@ async def register_form_post(
             " sent only when passed, or when the record's own page form holds them: "
             f"{', '.join(partial)}"
         )
+    note += _meta_note(posts, captured, meta_fields)
     return action, note + _edits_note(posts, captured) + _changes_note(posts, html) + replaced
+
+
+def _meta_note(posts: list[FormPost], captured: dict, matched: dict[str, str]) -> str:
+    """Which field or request header is re-read from which meta tag (issue #133).
+    ``matched``: the posted names :func:`meta_sources` found a meta tag for."""
+    sources = captured.get("meta_headers") or {}
+    read = [
+        f'field {f["name"]} from <meta name="{f["meta"]}">'
+        for f in captured["fields"]
+        if f.get("meta")
+    ] + [f'request header {name} from <meta name="{meta}">' for name, meta in sources.items()]
+    note = ""
+    if read:
+        note = f". Re-read from the form's page on every run, never stored: {'; '.join(read)}"
+    # A name as the captures line fields up: any number or {parameter} alike.
+    held = {
+        re.sub(r"\d+|\{[^{}]+\}", "0", f["name"]) for f in captured["fields"] if f.get("meta")
+    }
+    skipped = sorted(name for name in matched if re.sub(r"\d+", "0", name) not in held)
+    if skipped:
+        note += (
+            f". {', '.join(skipped)} held a meta tag's content, but is not re-read from the"
+            " page: not the same meta tag in every capture, or the field is posted more than"
+            " once or not in every capture"
+        )
+    unsent = sorted({name for post in posts for name in post.headers} - set(sources))
+    if unsent:
+        # ponytail: a CSRF header filled from a script variable, a cookie or a
+        # hidden input is not replayed. Upgrade: those sources, one at a time.
+        note += (
+            f". The POST carried request header(s) {', '.join(unsent)}, whose value is not the"
+            " content of one meta tag of the page: a run does not send it"
+        )
+    return note
 
 
 def _edits_note(posts: list[FormPost], captured: dict) -> str:

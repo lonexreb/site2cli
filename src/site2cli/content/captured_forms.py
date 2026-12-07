@@ -8,8 +8,10 @@ action stores, and :func:`replay_pairs` rebuilds the request at run time.
 What is stored: where the page and the POST live, the field names, and the
 value of each field that is neither secret nor per-session. A field the page
 holds as a hidden input (a form key, a CSRF token) is stored as a name only
-and read from a fresh copy of the page on every run. Nothing here sends a
-request.
+and read from a fresh copy of the page on every run. So is a field or a CSRF
+request header whose value is the content of one ``<meta name=...>`` tag of
+the page (issue #133): the meta tag's name is stored, never the value. Nothing
+here sends a request.
 """
 
 from __future__ import annotations
@@ -61,6 +63,12 @@ class FormPost:
     # Steps that may have edited a field the session cannot name: a control with
     # no name, or an earlier confirmed click in that document. Their labels.
     unclear: list[str] = field(default_factory=list, compare=False)
+    # Request headers of a fetch/XHR POST whose name holds "csrf" or "xsrf" (issue
+    # #133), lower-case names. Values are per-session: compared, never stored.
+    headers: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+    # The (name, content) of the meta tags in the browser's document just before
+    # the confirmed click, when they could be read. Compared, never stored.
+    metas: list[tuple[str, str]] | None = field(default=None, repr=False, compare=False)
 
 
 def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
@@ -368,6 +376,110 @@ class _Hidden(HTMLParser):
             self.values.setdefault(attr["name"], set()).add(attr.get("value", ""))
 
 
+class _Meta(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.contents: dict[str, set[str]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = {k: v or "" for k, v in attrs}
+        if tag == "meta" and attr.get("name"):
+            self.contents.setdefault(attr["name"], set()).add(attr.get("content", ""))
+
+
+CSRF_HEADER = re.compile(r"csrf|xsrf", re.I)
+TOKEN_LENGTH = 16  # a meta content shorter than this is no token
+
+
+def meta_contents(html: str) -> dict[str, set[str]]:
+    """The page's ``<meta name=...>`` tags: ``{name: the contents it has}``."""
+    parser = _Meta()
+    parser.feed(html)
+    parser.close()
+    return parser.contents
+
+
+def meta_value(html: str, name: str) -> str | None:
+    """The content of the page's one ``<meta name=name>`` tag; ``None`` when it is
+    missing, empty, or there with different contents."""
+    contents = meta_contents(html).get(name, set())
+    return next(iter(contents)) if len(contents) == 1 and "" not in contents else None
+
+
+def _meta_of(value: str, contents: dict[str, set[str]]) -> str | None:
+    if len(value) < TOKEN_LENGTH or any(c.isspace() for c in value):
+        return None
+    names = [name for name, held in contents.items() if held == {value}]
+    return names[0] if len(names) == 1 else None
+
+
+def meta_sources(posts: list[FormPost], html: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Posted fields and CSRF request headers whose value is a token the page
+    keeps in a meta tag (issue #133): ``({field: meta name}, {header: meta name})``.
+
+    A value counts when it is token-like (at least ``TOKEN_LENGTH`` characters,
+    no whitespace) and is the content of exactly one meta name of the page that
+    sent it: the browser's document just before the step (``FormPost.metas``: a
+    site may hand out another token with every page load, so the copy read over
+    HTTP holds another), else that HTTP copy, else ``html``, the page as read at
+    registration. The page as read over HTTP must hold exactly one meta tag of
+    that name too, since a run reads it there. Every capture that carries the
+    field or header must agree on the meta name. A header counts only under a
+    name that holds ``csrf`` or ``xsrf``.
+    """
+    # ponytail: by equal value only, so a meta tag that happens to repeat a long
+    # one-word field value (an application name) makes that field page-sourced
+    # too; a token the script transforms (masks, prefixes) or keeps in a script
+    # variable is not found. Upgrade: named JS variables, read in the browser.
+    fields: dict[str, set[str | None]] = {}
+    headers: dict[str, set[str | None]] = {}
+    for post in posts:
+        http = post.page_html if post.page_html is not None else html
+        contents = meta_contents(http)
+        if post.metas is not None:
+            contents = {}
+            for name, content in post.metas:
+                contents.setdefault(name, set()).add(content)
+
+        def source(value: str, contents: dict = contents, http: str = http) -> str | None:
+            # Unique among all the meta tags the sender held first; only then
+            # whether a run can read that one over HTTP.
+            name = _meta_of(value, contents)
+            return name if name and meta_value(http, name) is not None else None
+
+        for name, value in post.pairs:
+            fields.setdefault(name, set()).add(source(value))
+        for name, value in post.headers.items():
+            if CSRF_HEADER.search(name):
+                headers.setdefault(name, set()).add(source(value))
+
+    def agreed(found: dict[str, set[str | None]]) -> dict[str, str]:
+        one = {name: next(iter(metas)) for name, metas in found.items() if len(metas) == 1}
+        return {name: meta for name, meta in one.items() if meta}
+
+    return agreed(fields), agreed(headers)
+
+
+def meta_error(metas: Iterable[str], what: str) -> str:
+    tags = ", ".join(f'<meta name="{name}">' for name in dict.fromkeys(metas))
+    return (
+        f"The form's page does not hold exactly one {tags} tag with a content (missing, or"
+        f" several with different contents), so {what} cannot be re-read. Nothing was sent."
+    )
+
+
+def replay_headers(captured: dict, html: str) -> tuple[dict[str, str], str]:
+    """The request headers a run takes from the page's meta tags: ``(headers, error)``."""
+    sources = captured.get("meta_headers") or {}
+    headers = {name: meta_value(html, meta) for name, meta in sources.items()}
+    lost = [name for name, value in headers.items() if value is None]
+    if lost:
+        return {}, meta_error(
+            [sources[name] for name in lost], f"request header(s) {', '.join(lost)}"
+        )
+    return {name: value for name, value in headers.items() if value is not None}, ""
+
+
 def _posting(html: str, target: str, page: str) -> list[HtmlForm]:
     """The forms in the HTML that post to ``target`` (actions resolved against ``page``)."""
     wanted = urlsplit(target).path.rstrip("/")
@@ -394,8 +506,8 @@ def hidden_inputs(html: str, target: str = "", page: str = "") -> dict[str, list
     ``[value]``, and a name the page holds with different values is ``None``:
     it is there, but which one the form sends is not known.
     """
-    # ponytail: a token kept only in a script variable or a <meta> tag is not
-    # found. Upgrade: read meta[name=csrf-token] and named JS variables.
+    # ponytail: a token kept only in a script variable is not found (one in a
+    # <meta> tag is: meta_sources). Upgrade: named JS variables.
     posting = _posting(html, target, page)
     if len(posting) == 1:
         own: dict[str, list[str]] = {}
@@ -421,7 +533,10 @@ def id_name(before: str) -> str:
 
 
 def build(
-    posts: list[FormPost], hidden: dict[str, list[str] | None], secrets: Iterable[str] = ()
+    posts: list[FormPost],
+    hidden: dict[str, list[str] | None],
+    secrets: Iterable[str] = (),
+    metas: dict[str, str] | None = None,
 ) -> tuple[dict, list[ParameterInfo], str]:
     """What an action stores for a captured step: ``(captured, parameters, error)``.
 
@@ -445,6 +560,8 @@ def build(
     is never an argument: a caller's old value must not replace the fresh one.
     ``secrets`` are values typed as secrets or stored as credentials. A secret
     field the page does not hold cannot be supplied at run time: an error.
+    ``metas`` (:func:`meta_sources`) are fields the page holds in a meta tag
+    instead: stored as the field's and the meta tag's names, and no argument.
     """
     # ponytail: a typed password cannot be supplied later. Upgrade: an argument
     # read from the keyring.
@@ -521,6 +638,16 @@ def build(
             from_page = a == hidden[raw][0] and name not in fixed
         if from_page:
             fields.append({"name": name, "from": "page"})
+            fixed.add(name)
+        elif (
+            raw in (metas or {})
+            and not repeated
+            and not partial
+            # Captures line up fields whose names differ in a number: one meta
+            # tag for all of them, or the field is not re-read.
+            and len({(metas or {}).get(r) for r in raws}) == 1
+        ):
+            fields.append({"name": name, "from": "page", "meta": (metas or {})[raw]})
             fixed.add(name)
         elif secret:
             # The name is the page's own; a value is never part of the message.
@@ -767,7 +894,9 @@ def replay_pairs(
     ``html`` is the form's page as just fetched: every field stored as
     ``from: page`` takes the value of the hidden input of that name there,
     whatever the caller gave (see :func:`hidden_inputs` for ``target`` and
-    ``page``). A name stored several times takes the page's values in order;
+    ``page``); one stored with ``meta`` takes the content of the page's one meta
+    tag of that name, and a page without exactly one is an error. A name stored
+    several times takes the page's values in order;
     a page that holds another number of them than was captured is an error.
 
     A field that was not given takes the value the submitted form (the one
@@ -814,7 +943,11 @@ def replay_pairs(
     # target leaves unticked is reported missing. Upgrade: a second capture.
     hidden = hidden_inputs(html, target, page)
     names = [fill(item["name"], captured, params) for item in captured["fields"]]
-    reads = [n for item, n in zip(captured["fields"], names) if item.get("from") == "page"]
+    reads = [
+        n
+        for item, n in zip(captured["fields"], names)
+        if item.get("from") == "page" and not item.get("meta")
+    ]
     fresh = {n: list(v) for n, v in hidden.items() if v is not None and len(v) == reads.count(n)}
     # ponytail: only on another record, where no captured value may be sent; on
     # the captured record the captured values stay the defaults, as they were.
@@ -837,7 +970,16 @@ def replay_pairs(
     own = own or {}
     swapped: list[str] = [] if record_fields is None else record_fields
     foreign: list[str] = []
+    lost: list[str] = []  # fields whose meta tag the page does not hold (issue #133)
     for item, name in zip(captured["fields"], names):
+        if item.get("meta"):
+            reread.add(name)
+            token = meta_value(html, item["meta"])
+            if token is None:
+                lost.append(name)
+            else:
+                pairs.append((name, token))
+            continue
         family = (
             siblings(name, current)
             if moved and item.get("from") != "page" and name not in current
@@ -892,6 +1034,9 @@ def replay_pairs(
         if gone
         else ""
     )
+    if lost:
+        metas = [item["meta"] for item in captured["fields"] if item.get("meta")]
+        error = meta_error(metas, f"field(s) {', '.join(lost)}")
     missing = (
         "This action was captured on another record, and its captured values are that"
         f" record's. The page of this record does not hold field(s) {', '.join(absent)}:"
