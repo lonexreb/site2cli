@@ -110,6 +110,33 @@ for (const id of ['dv', 'an', 'li'])
   document.getElementById(id).addEventListener('click', () => hit(id));
 </script></body></html>"""
 
+# A bulk "Update attributes" page as a shop admin draws it (issue #133): one row per
+# attribute, its input disabled until the row's own "Change" box is ticked. Every
+# box has the same label; what differs is its name, its id or only the row header.
+_ATTRIBUTES = ["Price", "Sale", "Tax Class"] + [f"Attribute {n}" for n in range(4, 43)]
+
+
+def _bulk_row(label: str) -> str:
+    key = label.lower().replace(" ", "_")
+    field, box = f'name="{key}"', f'name="toggle_{key}"'
+    if label == "Sale":
+        box = 'id="toggle_sale"'  # no name: a stable id
+    elif label == "Tax Class":
+        field, box = "", 'id="F0O998T"'  # no name and a generated id: the row header
+    toggle = "this.closest('tr').querySelector('input[type=text]').disabled = !this.checked"
+    return (
+        f'<tr><th>{label}</th><td><input type="text" {field} disabled></td>'
+        f'<td><label><input type="checkbox" {box} onclick="{toggle}"> Change</label></td></tr>'
+    )
+
+
+BULK = (
+    "<html><head><title>Update attributes</title></head><body><table>"
+    + "".join(_bulk_row(label) for label in _ATTRIBUTES)
+    + """</table><button onclick="fetch('/api/search?q='
+  + document.querySelector('[name=price]').value)">Check</button></body></html>"""
+)
+
 
 class _Site(BaseHTTPRequestHandler):
     queries: list[str] = []
@@ -141,6 +168,8 @@ class _Site(BaseHTTPRequestHandler):
             self._send(TOGGLES, "text/html")
         elif url.path == "/product":
             self._send(PRODUCT, "text/html")
+        elif url.path == "/bulk":
+            self._send(BULK, "text/html")
         elif url.path == "/menu":
             self._send(MENU, "text/html")
         elif url.path == "/sku":
@@ -482,6 +511,61 @@ def test_find_reads_the_page_again_and_sees_controls_drawn_after_the_step(
     assert code == 0, out
     assert "these numbers are new" in out and '[4] button "Next step"' in out, out
     assert _Site.queries == ["wizard"], out
+
+
+def test_controls_with_the_same_label_are_told_apart_and_found_by_the_hint(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #133: 42 checkboxes all listed as `checkbox "Change"`; `find sale` found nothing.
+    code, out = _session(
+        f"{base_url}/bulk", data_dir,
+        "find toggle_price", "find sale", "find tax", "find change", *["more"] * 4, "quit",
+    )
+    assert code == 0, out
+    assert '[2] checkbox "Change" (toggle_price)' in out, out  # its name
+    assert '[4] checkbox "Change" (toggle_sale)' in out, out  # no name: its id
+    assert '[6] checkbox "Change" (Tax Class)' in out, out  # a generated id: the row header
+    assert '[5] textbox "" (Tax Class) (disabled)' in out, out
+    assert "20 of 42 shown" in out, out  # `find change`: every box and nothing else
+    # Over the whole list (each "more" is its next 20), each of the 42 boxes has a hint of its own.
+    hints = {line.split("(")[1] for line in out.splitlines() if 'checkbox "Change" (' in line}
+    assert len(hints) == 42, out
+    assert '[85] button "Check"\n' in out, out  # a name nothing shares gets no hint
+
+
+def test_disabled_input_is_listed_refuses_and_is_filled_once_its_box_is_ticked(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #133: the inputs the boxes enable were not listed, so the task stopped.
+    code, out = _session(
+        f"{base_url}/bulk", data_dir,
+        "fill 1 9.99",  # refused: disabled, and the row's box is named
+        "2", "y",  # tick the row's box
+        "fill 1 9.99",
+        "85", "y", "done", "n", "n",
+    )
+    assert code == 0, out
+    assert '[1] textbox "" (price) (disabled)' in out, out
+    refusal = next(line for line in out.splitlines() if "is disabled" in line)
+    assert 'textbox "" (price) is disabled' in refusal, out
+    assert '[2] checkbox "Change" (toggle_price)' in refusal and "likely" in refusal, out
+    # Once ticked, the same number is the enabled input; the other rows stay disabled.
+    assert '[1] textbox "" (price)\n' in out, out
+    assert '[3] textbox "" (sale) (disabled)' in out, out
+    assert _Site.queries == ["9.99"], out  # the refused fill typed nothing; the second did
+
+
+def test_page_without_duplicates_or_disabled_controls_is_listed_as_before(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(base_url, data_dir, "quit")
+    assert code == 0, out
+    listed = [line.strip() for line in out.splitlines() if line.lstrip().startswith("[")]
+    assert listed == [
+        '[1] button "Load items"', '[2] textbox "Query"', '[3] button "Search"',
+        '[4] textbox "Note"', '[5] button "Send"', '[6] textbox "PIN"', '[7] button "Log in"',
+        '[8] textbox "Code"', '[9] button "Enter"', '[10] button "Slow"',
+    ], out
 
 
 def test_prompt_is_read_on_a_daemon_thread() -> None:

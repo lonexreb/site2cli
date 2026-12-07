@@ -18,6 +18,7 @@ import asyncio
 import json
 import re
 import threading
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -29,6 +30,7 @@ from site2cli.browser.a11y import (
     A11yNode,
     A11yUnavailableError,
     Revealed,
+    ask_nodes,
     extract_a11y_tree,
     locator_for_node,
 )
@@ -65,7 +67,7 @@ from site2cli.models import (
 from site2cli.outcome import Outcome
 from site2cli.registry import site_key
 from site2cli.tiers.cached_workflow import WorkflowRecorder, fill_exactly, save_workflow
-from site2cli.tiers.step_cache import StepTrace, _click_may_write
+from site2cli.tiers.step_cache import STABLE_ID_JS, StepTrace, _click_may_write
 
 if TYPE_CHECKING:
     from playwright.async_api import Locator, Page
@@ -79,6 +81,61 @@ if TYPE_CHECKING:
 _SESSION_KEY = re.compile(r"[0-9A-Fa-f]{16,}")
 _MAY_LOAD = "it may only load data: register it only if this step saved something"
 PAGE_SIZE = 20
+# Issue #133: a bulk-edit page lists 42 checkboxes all named "Change", each next to
+# an input that is disabled until its box is ticked.
+# A disabled control of these roles is listed, marked "(disabled)"; a disabled
+# button or link still is not.
+_FORM_ROLES = frozenset({
+    "textbox", "searchbox", "spinbutton", "combobox", "listbox", "checkbox", "radio",
+    "switch", "slider",
+})
+MAX_HINTS = 300
+# What tells apart elements that share a role and a name: the control's `name`,
+# else its id unless it looks generated, else the text of the nearest label,
+# legend, heading or row header before it.
+# ponytail: that text is looked for in at most 5 ancestors, stopping at the row,
+# fieldset or form; in a row without one, the row's first cell is taken. A label
+# laid out after the control, or in another row (a column header), is not found,
+# and two elements may still get the same hint. Asked for at most MAX_HINTS
+# elements per read. Upgrade: aria-describedby, column headers.
+_HINT_JS = "function(own) {" + STABLE_ID_JS + r"""
+  const el = this;
+  const name = el.getAttribute('name');
+  if (name) return name;
+  if (stableId(el.id)) return el.id;
+  const text = (e) => (e.innerText ?? e.textContent ?? '').replace(/\s+/g, ' ').trim();
+  const mine = new Set(el.labels || []);
+  let scope = el.parentElement;
+  for (let up = 0; scope && up < 5; up++, scope = scope.parentElement) {
+    const before = [...scope.querySelectorAll(
+      'label, legend, h1, h2, h3, h4, h5, h6, th, [role=rowheader], [role=heading]'
+    )].filter((c) => !mine.has(c) && !c.contains(el) && (c.compareDocumentPosition(el) & 4)
+      && text(c) && text(c) !== own);
+    if (before.length) return text(before[before.length - 1]);
+    if (scope.matches('tr')) {
+      const cell = scope.cells[0];
+      return cell && !cell.contains(el) ? text(cell) : '';
+    }
+    if (scope.matches('fieldset, [role=row], form, body')) break;
+  }
+  return '';
+}"""
+# The one enabled checkbox, radio or switch nearest a disabled control: in its
+# row, fieldset or one of 5 ancestors.
+# ponytail: a guess from position, said as "likely"; nothing is named when the
+# nearest ancestor holding one holds several, or when the enabler is a select, a
+# button or outside the row or fieldset.
+_ENABLER_JS = """function() {
+  let scope = this.parentElement;
+  for (let up = 0; scope && up < 5; up++, scope = scope.parentElement) {
+    const found = [...scope.querySelectorAll(
+      'input[type=checkbox], input[type=radio], [role=checkbox], [role=switch]'
+    )].filter((c) => c !== this && !c.disabled);
+    if (found.length) return found.length === 1 ? found[0] : null;
+    if (scope.matches('tr, fieldset, [role=row], form, body')) break;
+  }
+  return null;
+}"""
 MASK = "********"
 HELP = (
     "Commands: N (click element N) | fill N TEXT | select N VALUE[,VALUE...] | go URL | back |"
@@ -122,6 +179,7 @@ class InteractiveSession:
     _clicks: list[str] = field(default_factory=list)  # ... confirmed clicks made in it
     _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
+    _hints: dict[int, str] = field(default_factory=dict)  # DOM node -> what tells it apart
     _revealed: Revealed = field(default_factory=Revealed)  # what each page showed at first
     _offset: int = 0
     _reported: int = 0
@@ -394,11 +452,31 @@ class InteractiveSession:
             return None
         return node, locator, info
 
+    async def _disabled(self, page: Page, node: A11yNode, locator: Locator) -> bool:
+        """Refuse a step on a control that is disabled now, naming what likely enables it."""
+        try:
+            if not await locator.is_disabled(timeout=1000):
+                return False
+            enabler = (await ask_nodes(page, [node], _ENABLER_JS, element=True))[0]
+        except Exception:
+            return False  # not readable: the step itself reports what is wrong
+        text = f"[red]Not performed:[/red] {escape(self._named(node, mark=False))} is disabled."
+        for at, item in enumerate(self._items, 1):
+            if enabler is not None and item.backend_node_id == enabler:
+                text += (
+                    f" [{at}] {escape(self._named(item))} in the same row or group is likely"
+                    " what enables it: click that first."
+                )
+        self._say(text)
+        return True
+
     async def _click(self, page: Page, number: str) -> None:
         target = await self._target(page, number)
         if not target:
             return
         node, locator, info = target
+        if await self._disabled(page, node, locator):
+            return
         # An element that could not be inspected is no evidence of a read.
         may_write = info is None or _click_may_write(info)
         if may_write and not await self._confirm(
@@ -467,6 +545,8 @@ class InteractiveSession:
         if not target:
             return
         node, locator, info = target
+        if await self._disabled(page, node, locator):
+            return
         secret = info is None or info["type"] == "password" or bool(
             _SECRET_NAME.search(info["names"])
         )
@@ -681,9 +761,28 @@ class InteractiveSession:
         except A11yUnavailableError as exc:
             nodes = []
             self._say(f"[red]The page's elements could not be read:[/red] {escape(str(exc))}")
+        # In page order, so a row's disabled input sits next to the box that enables
+        # it and keeps its number once enabled.
         self._items = [
-            n for n in nodes if n.index is not None and n.role != "option" and not n.disabled
+            n
+            for n in nodes
+            if n.index is not None
+            and n.role != "option"
+            and (not n.disabled or n.role in _FORM_ROLES)
         ]
+        shared = Counter((n.role, n.name) for n in self._items)
+        same = [
+            n
+            for n in self._items
+            if shared[(n.role, n.name)] > 1 and n.backend_node_id is not None
+        ][:MAX_HINTS]
+        self._hints = {}
+        if same:
+            try:
+                hints = await ask_nodes(page, same, _HINT_JS)
+            except Exception:
+                hints = []  # the page is moving on: listed without hints
+            self._hints = {n.backend_node_id: _clean(h) for n, h in zip(same, hints) if h}
         self._offset = 0
         self._options = {}
         for at, node in enumerate(nodes):
@@ -715,15 +814,24 @@ class InteractiveSession:
                 f"  {len(items)} of {total} shown: 'more' for the next, 'find TEXT' to filter"
             )
 
+    def _named(self, node: A11yNode, *, mark: bool = True) -> str:
+        """The element's label, with its hint when others share its role and name."""
+        hint = self._hints.get(node.backend_node_id or 0)
+        return (
+            _label(node)
+            + (f" ({hint})" if hint else "")
+            + (" (disabled)" if mark and node.disabled else "")
+        )
+
     def _describe(self, node: A11yNode) -> str:
         """The element as listed: a list of options also names them (* = chosen)."""
         if node.role != "listbox":
-            return _label(node)
+            return self._named(node)
         # ponytail: the first 30 options; a longer list is cut with "...".
         options = self._options.get(node.index, [])
         names = [("*" if o.selected else "") + _clean(o.name) for o in options[:30]]
         return (
-            f"{_label(node)} (options: {', '.join(names)}{', ...' * (len(options) > 30)};"
+            f"{self._named(node)} (options: {', '.join(names)}{', ...' * (len(options) > 30)};"
             " 'select N A,B' chooses exactly A and B)"
         )
 

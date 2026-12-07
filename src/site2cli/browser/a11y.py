@@ -343,3 +343,41 @@ async def locator_for_node(page: Page, node: A11yNode) -> Locator:
     finally:
         await session.detach()
     return page.locator(f'[{_NODE_ATTR}="{node.backend_node_id}"]')
+
+
+async def ask_nodes(
+    page: Page, nodes: list[A11yNode], function: str, *, element: bool = False
+) -> list:
+    """Call ``function`` (a JS function declaration: ``this`` is the element, its one
+    argument the node's name) on the DOM element of each node, in one CDP session.
+
+    Returns, per node, the function's value; with ``element`` the function returns
+    an element and the answer is that element's backend node id. ``None`` for a
+    node that is gone or whose call failed."""
+    answers: list = []
+    session = await page.context.new_cdp_session(page)
+    try:
+        for node in nodes:
+            try:
+                resolved = await session.send(
+                    "DOM.resolveNode", {"backendNodeId": node.backend_node_id}
+                )
+                call = {
+                    "objectId": resolved["object"]["objectId"],
+                    "functionDeclaration": function,
+                    "arguments": [{"value": node.name}],
+                    "returnByValue": not element,
+                }
+                result = (await session.send("Runtime.callFunctionOn", call))["result"]
+                if element:
+                    described = await session.send(
+                        "DOM.describeNode", {"objectId": result["objectId"]}
+                    )
+                    answers.append(described["node"]["backendNodeId"])
+                else:
+                    answers.append(result.get("value"))
+            except Exception:
+                answers.append(None)
+    finally:
+        await session.detach()
+    return answers
