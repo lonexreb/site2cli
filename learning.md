@@ -521,6 +521,19 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   are not compared. A form built by script has no values in the HTML: the note says the
   comparison could not be made. It never blocks registration.
 
+- **A fix is not finished until the real site has said so, and "the browser's form" is not "what the page posts" (#135, closed unmerged).**
+  An opt-in `run --read-with-browser` passed every fixture test: it opened the record's page
+  headlessly, read `new FormData(form)` without submitting, and used that as the record's current
+  values. On the real admin it changed nothing that mattered: a one-field edit on an uncaptured
+  product was refused for 94 missing fields without the flag and 81 with it, because the page keeps
+  most of a record in a script data model and renders only some controls into the DOM. The fixture
+  had been written from my idea of a script-built form, not from that page. The read itself was
+  safe (no write, `updated_at` unchanged) and cost about 2 s. A read that would work has to take
+  the body the page itself builds for its save, stopped before it leaves the browser; that is a
+  different design and was not started. Review of the closed PR also found holes in its
+  read-only policy (scheme downgrade, popup redirects, WebSockets), which is a second reason not
+  to keep a half-useful browser path around.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.
