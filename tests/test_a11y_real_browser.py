@@ -232,3 +232,23 @@ async def test_ask_nodes_answers_from_the_element_each_node_was_read_from(page: 
     assert ids == [saves[1].backend_node_id, saves[0].backend_node_id]
     # The indexes the LLM explorer uses are untouched by listing disabled controls (#133).
     assert [n.index for n in saves] == [0, 1]
+
+
+STATE_HTML = """<html><body><input type="checkbox" id="a" aria-label="All">
+<input type="checkbox" aria-label="Row" checked><input aria-label="Comment" value="hello">
+<select aria-label="Status"><option>Pending</option><option selected>Shipped</option></select>
+<button aria-expanded="true">Filters</button><button>Plain</button>
+<script>a.indeterminate = true;</script></body></html>"""
+
+
+async def test_tree_carries_the_state_of_controls(page: object) -> None:
+    # Issue #133: checked/mixed, value and expanded all come from the one tree read.
+    await page.set_content(STATE_HTML)
+    nodes = {n.name: n for n in await extract_a11y_tree(page, max_depth=50) if n.name}
+    assert (nodes["All"].checked, nodes["All"].mixed) == (False, True)
+    assert (nodes["Row"].checked, nodes["Row"].mixed) == (True, False)
+    assert nodes["Comment"].value == "hello" and nodes["Status"].value == "Shipped"
+    assert (nodes["Filters"].expanded, nodes["Plain"].expanded) == (True, None)
+    # The numbering and the text given to the LLM tier are as before.
+    assert [n.index for n in nodes.values() if n.role in ("checkbox", "textbox")] == [0, 1, 2]
+    assert "expanded" not in format_a11y_for_llm(list(nodes.values()))

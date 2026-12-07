@@ -162,3 +162,14 @@ async def test_graceful_fallback_on_error():
     page.context.new_cdp_session = AsyncMock(side_effect=Exception("fail"))
     result = await get_a11y_hash(page)
     assert result == ""
+
+
+def test_llm_text_does_not_gain_the_state_the_interactive_list_shows() -> None:
+    # Issue #133: expanded and mixed are read for `discover --interactive` only.
+    nodes = [
+        A11yNode(role="button", name="Filters", index=0, expanded=False),
+        A11yNode(role="checkbox", name="All", index=1, checked=False, mixed=True),
+    ]
+    assert format_a11y_for_llm(nodes) == (
+        '[@0] [button] "Filters"\n[@1] [checkbox] "All" checked=False'
+    )

@@ -156,6 +156,10 @@ def _convert_ax_node(
         prop_value = (prop.get("value") or {}).get("value")
         if prop["name"] == "checked":
             node["checked"] = prop_value in (True, "true")
+            if prop_value == "mixed":
+                node["mixed"] = True
+        elif prop["name"] == "expanded":
+            node["expanded"] = prop_value in (True, "true")
         elif prop["name"] == "disabled" and prop_value in (True, "true"):
             node["disabled"] = True
         elif prop["name"] == "selected" and role == "option":
@@ -184,6 +188,8 @@ class A11yNode:
     name: str
     level: int = 0
     checked: bool | None = None
+    mixed: bool = False  # a checkbox that is neither on nor off
+    expanded: bool | None = None  # None: the element does not open or close
     disabled: bool = False
     selected: bool | None = None  # an option: whether it is chosen
     value: str = ""
@@ -246,6 +252,8 @@ def _walk_tree(
                 name=name,
                 level=depth,
                 checked=node.get("checked"),
+                mixed=node.get("mixed", False),
+                expanded=node.get("expanded"),
                 disabled=node.get("disabled", False),
                 selected=node.get("selected"),
                 value=node.get("value", ""),
@@ -262,6 +270,8 @@ def format_a11y_for_llm(nodes: list[A11yNode], max_items: int = 150) -> str:
     """Format accessibility nodes as concise text for LLM context.
 
     Interactive elements are prefixed with [@N] for indexed interaction.
+    `mixed` and `expanded` are not part of this text: they are shown by
+    `discover --interactive` only (issue #133).
 
     Args:
         nodes: List of A11yNode objects.
