@@ -136,6 +136,16 @@ _ENABLER_JS = """function() {
   }
   return null;
 }"""
+# Issue #133: the list shows what a control holds. Boxes whose value is shown, and
+# what is asked of each one that has a value, to apply the rule `fill` hides by.
+_VALUE_ROLES = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
+_TYPED_ROLES = _VALUE_ROLES - {"combobox"}
+_SECRET_JS = """function() {
+  return (this.getAttribute('type') || '').toLowerCase() + '\\n'
+    + [this.getAttribute('name'), this.id, this.getAttribute('autocomplete')]
+      .filter(Boolean).join(' ');
+}"""
+MAX_VALUE = 40
 MASK = "********"
 HELP = (
     "Commands: N (click element N) | fill N TEXT | select N VALUE[,VALUE...] | go URL | back |"
@@ -180,6 +190,7 @@ class InteractiveSession:
     _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
     _hints: dict[int, str] = field(default_factory=dict)  # DOM node -> what tells it apart
+    _shown: set[int] = field(default_factory=set)  # DOM nodes of boxes whose value may be listed
     _revealed: Revealed = field(default_factory=Revealed)  # what each page showed at first
     _offset: int = 0
     _reported: int = 0
@@ -786,6 +797,29 @@ class InteractiveSession:
             except Exception:
                 hints = []  # the page is moving on: listed without hints
             self._hints = {n.backend_node_id: _clean(h) for n, h in zip(same, hints) if h}
+        # ponytail: checked, value and expanded come from the tree just read. The
+        # tree does not say a box is a password or what it is named, so the boxes
+        # that hold a value are asked for type and names in one batch (one CDP
+        # session, at most MAX_HINTS boxes); one not asked or not answered is
+        # listed as "(hidden)". A dropdown's value is its chosen option's text and
+        # is shown without asking, also for an editable combobox with a secret name.
+        # Upgrade: ask comboboxes that are inputs too.
+        filled = [
+            n
+            for n in self._items
+            if n.role in _TYPED_ROLES and n.value and n.backend_node_id is not None
+        ][:MAX_HINTS]
+        self._shown = set()
+        if filled:
+            try:
+                kinds = await ask_nodes(page, filled, _SECRET_JS)
+            except Exception:
+                kinds = []  # the page is moving on: values stay hidden
+            for node, kind in zip(filled, kinds):
+                if isinstance(kind, str):
+                    kind, _, names = kind.partition("\n")
+                    if kind != "password" and not _SECRET_NAME.search(names):
+                        self._shown.add(node.backend_node_id)
         self._offset = 0
         self._options = {}
         for at, node in enumerate(nodes):
@@ -827,9 +861,10 @@ class InteractiveSession:
         )
 
     def _describe(self, node: A11yNode) -> str:
-        """The element as listed: a list of options also names them (* = chosen)."""
+        """The element as listed, with its state: a list of options also names
+        them (* = chosen)."""
         if node.role != "listbox":
-            return self._named(node)
+            return self._named(node) + self._state(node)
         # ponytail: the first 30 options; a longer list is cut with "...".
         options = self._options.get(node.index, [])
         names = [("*" if o.selected else "") + _clean(o.name) for o in options[:30]]
@@ -837,6 +872,24 @@ class InteractiveSession:
             f"{self._named(node)} (options: {', '.join(names)}{', ...' * (len(options) > 30)};"
             " 'select N A,B' chooses exactly A and B)"
         )
+
+    def _state(self, node: A11yNode) -> str:
+        """What the control holds now, where it holds anything (issue #133)."""
+        state = ""
+        if node.role in ("checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"):
+            if node.mixed or node.checked is not None:
+                state += " [-]" if node.mixed else " [x]" if node.checked else " [ ]"
+        elif node.role in _VALUE_ROLES and node.value:
+            if node.role in _TYPED_ROLES and node.backend_node_id not in self._shown:
+                state += " = (hidden)"
+            else:
+                value = "".join(ch for ch in node.value if ch.isprintable())
+                cut = "\u2026" if len(value) > MAX_VALUE else ""
+                state += f' = "{value[:MAX_VALUE]}{cut}"'
+        # ponytail: a closed dropdown is the usual case and says nothing.
+        if node.expanded or (node.expanded is False and node.role != "combobox"):
+            state += " (expanded)" if node.expanded else " (collapsed)"
+        return state
 
     def _clean(self, text: object) -> object:
         # ponytail: finds the value as typed, URL-encoded or JSON-escaped; one the

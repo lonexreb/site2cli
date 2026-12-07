@@ -691,6 +691,18 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   decided from the skipped click alone, while a later switch that saves itself had sent a
   request: the sentence now requires that no value step changed and no request was seen.
 
+- **A list of controls says what each one holds, or a step cannot be confirmed** (#133). The
+  interactive list named a grid's row checkboxes without saying which were ticked, and a box
+  just filled was listed with no value. Now a checkbox, radio or switch shows `[x]`, `[ ]` or
+  `[-]`, a text box `= "value"` (40 characters), a dropdown its chosen option, and an element
+  that opens `(expanded)` / `(collapsed)`. All of it comes from the accessibility tree read
+  the list is already built from. The tree does not say a box is a password or what it is
+  named, so the boxes that hold a value are asked for type and names in one batch and the
+  `fill` rule is applied: a password or secret-named box shows `= (hidden)`, as does any box
+  that was not asked or did not answer. Numbering, the `[@N]` text of the LLM tier and saved
+  selectors are unchanged. A native `<select>` always reports "collapsed", so a closed
+  dropdown says nothing.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.

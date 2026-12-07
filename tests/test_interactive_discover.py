@@ -115,6 +115,21 @@ for (const id of ['dv', 'an', 'li'])
 # box has the same label; what differs is its name, its id or only the row header.
 _ATTRIBUTES = ["Price", "Sale", "Tax Class"] + [f"Attribute {n}" for n in range(4, 43)]
 
+# Controls that hold a state (issue #133): a grid's row checkboxes, boxes with a
+# value, a password box and a secret-named box, a dropdown and a collapsible.
+STATE = """<html><head><title>State</title></head><body>
+<input type="checkbox" aria-label="Row 1"><input type="checkbox" aria-label="Row 2" checked>
+<input type="checkbox" id="all" aria-label="All rows">
+<input type="radio" name="r" aria-label="Asc" checked>
+<input type="radio" name="r" aria-label="Desc">
+<input aria-label="Comment"><textarea aria-label="Notes"></textarea>
+<input type="number" aria-label="Qty" value="3">
+<input type="password" aria-label="PIN" value="pin-Va1ue-77">
+<input name="api_token" aria-label="Key" value="tok-Zz81-xy">
+<select aria-label="Status"><option>Pending</option><option selected>Shipped</option></select>
+<button aria-expanded="false" onclick="this.setAttribute('aria-expanded', 'true')">Filters</button>
+<script>document.getElementById('all').indeterminate = true;</script></body></html>"""
+
 
 def _bulk_row(label: str) -> str:
     key = label.lower().replace(" ", "_")
@@ -184,6 +199,8 @@ class _Site(BaseHTTPRequestHandler):
             self._send(LABELS, "text/html")
         elif url.path == "/menu":
             self._send(MENU, "text/html")
+        elif url.path == "/state":
+            self._send(STATE, "text/html")
         elif url.path == "/sku":
             self._send(SKU, "text/html")
         else:
@@ -609,6 +626,59 @@ def test_page_without_duplicates_or_disabled_controls_is_listed_as_before(
         '[1] button "Load items"', '[2] textbox "Query"', '[3] button "Search"',
         '[4] textbox "Note"', '[5] button "Send"', '[6] textbox "PIN"', '[7] button "Log in"',
         '[8] textbox "Code"', '[9] button "Enter"', '[10] button "Slow"',
+    ], out
+
+
+def _listed(out: str) -> list[str]:
+    return [line.strip() for line in out.splitlines() if line.lstrip().startswith("[")]
+
+
+def test_list_shows_the_state_of_controls_and_never_a_secret_value(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #133: the list did not say which boxes were ticked or what a box held.
+    long = "a comment that is longer than forty characters in all"
+    code, out = _session(
+        f"{base_url}/state", data_dir,
+        "1", "y", f"fill 6 {long}", "fill 7 short", "fill 9 typed-Pw-123",
+        "select 11 Pending", "12", "y", "list", "find shipped", "quit",
+    )
+    assert code == 0, out
+    lists = out.split("State  http")
+    assert _listed(lists[1])[:12] == [
+        '[1] checkbox "Row 1" [ ]', '[2] checkbox "Row 2" [x]', '[3] checkbox "All rows" [-]',
+        '[4] radio "Asc" [x]', '[5] radio "Desc" [ ]',
+        '[6] textbox "Comment"', '[7] textbox "Notes"', '[8] spinbutton "Qty" = "3"',
+        '[9] textbox "PIN" = (hidden)', '[10] textbox "Key" = (hidden)',
+        '[11] combobox "Status" = "Shipped"', '[12] button "Filters" (collapsed)',
+    ], out
+    assert _listed(lists[-1])[:12] == [
+        '[1] checkbox "Row 1" [x]', '[2] checkbox "Row 2" [x]', '[3] checkbox "All rows" [-]',
+        '[4] radio "Asc" [x]', '[5] radio "Desc" [ ]',
+        f'[6] textbox "Comment" = "{long[:40]}…"', '[7] textbox "Notes" = "short"',
+        '[8] spinbutton "Qty" = "3"',
+        '[9] textbox "PIN" = (hidden)', '[10] textbox "Key" = (hidden)',
+        '[11] combobox "Status" = "Pending"', '[12] button "Filters" (expanded)',
+    ], out
+    for secret in ("pin-Va1ue-77", "tok-Zz81-xy", "typed-Pw-123"):
+        assert secret not in out
+    # `find` matches what is listed: the option no longer chosen is not found.
+    assert "(no elements)" in lists[-1]
+
+
+def test_state_display_leaves_the_numbering_as_it_was(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # The numbers and labels main gave for these fixtures, whatever state follows them.
+    code, out = _session(f"{base_url}/toggles", data_dir, "quit")
+    assert code == 0, out
+    assert [line.split(" [")[0] for line in _listed(out)] == [
+        '[1] checkbox "Active"', '[2] checkbox "Stop"', '[3] checkbox "Lone"', '[4] button "Save"',
+    ], out
+    assert '[1] checkbox "Active" [ ]' in out and '[2] checkbox "Stop" [x]' in out
+    code, out = _session(f"{base_url}/product", data_dir, "quit")
+    assert [line.split(" (options")[0] for line in _listed(out)] == [
+        '[1] listbox "Websites"', '[2] listbox "Groups"', '[3] button "Save"',
     ], out
 
 

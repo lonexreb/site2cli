@@ -118,12 +118,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1320 unit/integration tests (no network)
+pytest                    # 1324 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1326 tests (1320 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1330 tests (1324 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -141,7 +141,7 @@ pytest -v                 # Verbose output
 - `test_health.py` — Health check with mock httpx (8 tests)
 - `test_generated_code.py` — compile() validation (8 tests)
 - `test_retry.py` — Async retry utility (8 tests)
-- `test_a11y.py` — Accessibility tree extraction (8 tests)
+- `test_a11y.py` — Accessibility tree extraction; the LLM text does not gain the interactive list's state (9 tests)
 - `test_output_filter.py` — Output filtering (grep, limit, keys-only) (8 tests)
 - `test_agent_config.py` — Agent config generation (8 tests)
 - `test_spec_generator.py` — OpenAPI spec generation (6 tests)
@@ -192,10 +192,10 @@ pytest -v                 # Verbose output
 - `test_response_shape.py` — Response shape recorded for large and body-less captures (real Chromium, skips if absent)
 - `test_string_path_params.py` — String path parameters inferred from one capture; sibling resources stay separate
 - `test_quiet_wait.py` — Capture stops when the network is quiet (real Chromium, skips if absent)
-- `test_a11y_real_browser.py` — Accessibility tree and indexed actions against a real page; `ask_nodes` answers from each node's own DOM element (#133)
+- `test_a11y_real_browser.py` — Accessibility tree and indexed actions against a real page; `ask_nodes` answers from each node's own DOM element (#133); checked/mixed, value and expanded are read from the tree (#133)
 - `test_webmcp_discovery.py` — Listing tools a page declares via WebMCP (`discover --webmcp`)
 - `test_step_cache.py` — Saving and replaying LLM-driven browser steps; writes and secrets never saved by default
-- `test_interactive_discover.py` — `discover --interactive` with scripted commands; confirmation before writes, typed secrets scrubbed; multi-selects listed with their options, `select N A,B` (#127); controls sharing a role and name get a hint (name, stable id, row header) that `find` matches, and a disabled form control is listed, refuses a step and names its likely enabler (#133)
+- `test_interactive_discover.py` — `discover --interactive` with scripted commands; confirmation before writes, typed secrets scrubbed; multi-selects listed with their options, `select N A,B` (#127); controls sharing a role and name get a hint (name, stable id, row header) that `find` matches, and a disabled form control is listed, refuses a step and names its likely enabler (#133); the list shows each control's state (`[x]`, `= "value"`, chosen option, expanded) and `= (hidden)` for a password or secret-named box (#133)
 - `test_interactive_workflow_replay.py` — A workflow saved by `discover --interactive` runs on another record (#138): a unique `name` before a per-load id, typed values and URL ids saved as arguments with the session's values as defaults, unknown or missing arguments refused, the replay waits for the save the session saw and fails with `requires_review` without it, a workflow that may write runs only with `run --submit` (router, pipelines and CLI) and takes no value from the session (every argument required), a successful write says which save request was answered, a switch is saved as a state and not flipped when already there; a request is credited to the last confirmed click of the document that sent it (late navigations too), an ambiguous one is asked about, a per-session hex key in the expected path is a wildcard; #127 leftovers: a run whose value steps change nothing does not click the save (`submitted: false`), a save sent as JSON by fetch is expected and awaited (4xx or a JSON error flag fails), and `done` waits for a quiet page when the last confirmed click has shown no effect; every matching save of one click must be accepted, an answer whose body never finishes fails, and a skipped save followed by a switch that saves itself is not "nothing sent" (29 tests; real Chromium, skips if absent)
 - `test_page_actions.py` — `discover --page`: a table-less page as an action (HTML navigation, login page is not success)
 - `test_html_form_actions.py` — `discover --form`: read a form's field values, never submit; secrets redacted
