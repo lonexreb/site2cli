@@ -599,6 +599,31 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   LLM-driven run keep their own rules; the switch step, the required-argument rule and the
   review fixes were checked on local fixtures only, not on the real site.
 
+- **A value edited during the capture is not a default of the action** (#127). The same
+  hazard as the workflow default, in the captured form action: a session on product 237
+  toggled its status and saved; later `run ... "product[price]=62.10" --submit` on that
+  product also disabled it, because on a form built by script an unpassed field is sent
+  with the captured POST's value, and that POST held the session's edit. A captured POST
+  mixes two kinds of value, the record's and the session's, and only the first is a
+  default. At registration the fields the session's own `fill`, `select` and switch steps
+  set (matched to posted names by the control's `name`), and fields the page as read
+  before the step holds statically with another value than was posted, are marked: each
+  is a required argument with no stored value (the captured value appears only in the
+  registration note). The note lists them; a run without one is refused by name. Every
+  run result of a captured action now has `captured_values_sent`: the fields sent with
+  the capture's value rather than a passed or page value, also for actions registered
+  before (which have no marks and run as they did). With merged captures a field edited
+  in any capture is required; a field only some captures posted stays optional, since no
+  value was kept for it anyway. A marked field with a number in brackets still gives way
+  to the other record's own fields when the action is run on another record.
+
+  Not covered: an edit through a control with no name (a switch drawn as a div) cannot be
+  matched to a field; registration says which steps it could not attribute and the value
+  stays a captured one. A repeated name (a multi-select) cannot be an argument, so its
+  edit stays captured too, and is said. On a static form a value the page's own script
+  rewrote before the save counts as an edit. Checked on a local script-built fixture in
+  real Chromium only, not on the real site.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.

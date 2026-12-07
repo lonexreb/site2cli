@@ -111,6 +111,7 @@ const describe = (el) => {
     tag: ctag,
     type,
     field: el.getAttribute('name') || (stableId(el.id) ? el.id : ''),
+    name: el.getAttribute('name') || '',
     names: [ctl.getAttribute('name'), ctl.id, ctl.getAttribute('autocomplete')]
       .filter(Boolean).join(' '),
     in_form: !!form,
