@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import shutil
 import tempfile
 import threading
@@ -48,7 +49,7 @@ const rid = () => 'F0O' + Array.from({length: 3},
   () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join('') + '8T';
 const form = document.createElement('form');
 form.method = 'post';
-form.action = `/admin/product/save/id/${rec.id}/set/${rec.set}/back/edit`;
+form.action = `/admin/product/save/id/${rec.id}/set/${rec.set}/back/edit` + rec.key;
 for (const [field, label] of [['name', 'Name'], ['price', 'Price']]) {
   const input = document.createElement('input');
   input.id = rid(); input.name = `product[${field}]`; input.value = rec[field];
@@ -79,6 +80,19 @@ RULE = """<html><head><title>Rule</title><style>
 <button type="submit">Save</button></form>
 <script>fetch('/api/attributes');</script></body></html>"""
 
+# A button whose script leaves the page well after the network has gone quiet.
+LATE = """<html><head><title>Late</title></head><body>
+<input name="note" aria-label="Note"><button %s>Archive</button>
+<script>fetch('/api/attributes');</script></body></html>"""
+LATE_CLICK = "onclick=\"setTimeout(() => { location.href = '/late/done/id/7/'; }, 900)\""
+
+# Two script buttons on one page: only the second sends the form.
+BOTH = """<html><head><title>Both</title></head><body>
+<button onclick="window.ready = true">Prepare</button>
+<button onclick="fetch('/both/save', {method: 'POST',
+  body: new URLSearchParams({a: '1'})})">Send</button>
+<script>fetch('/api/attributes');</script></body></html>"""
+
 # Two boxes share a name and have generated ids; the third has nothing a replay could use.
 TWINS = """<html><body>
 <input id="A1B2C3" name="qty" aria-label="First quantity">
@@ -93,6 +107,7 @@ class _Shop(BaseHTTPRequestHandler):
     saves: list[str] = []
     validations: list[str] = []
     pause = 100  # ms between the answered check and the form POST
+    keyed = False  # the form's action ends in a key that is new on every load
 
     def _send(self, body: str, kind: str = "text/html") -> None:
         data = body.encode()
@@ -108,10 +123,16 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(TWINS)
         elif self.path == "/api/attributes":
             self._send(json.dumps({"attributes": [{"code": "price"}]}), "application/json")
+        elif self.path == "/both":
+            self._send(BOTH)
+        elif self.path.startswith("/late/"):
+            self._send(LATE % (LATE_CLICK if parts[2] == "id" else ""))
         elif self.path.startswith("/admin/rule/edit/id/"):
             self._send(RULE % (parts[5], " checked" * self.rules[parts[5]]))
         elif self.path.startswith("/admin/product/edit/id/") and parts[5] in self.products:
-            record = {"id": parts[5], "pause": type(self).pause, **self.products[parts[5]]}
+            key = f"/key/{secrets.token_hex(16)}/" if type(self).keyed else ""
+            record = {"id": parts[5], "pause": type(self).pause, "key": key}
+            record.update(self.products[parts[5]])
             self._send(EDIT % json.dumps(record))
         else:
             self._send("<html><body>Shop</body></html>")
@@ -120,6 +141,10 @@ class _Shop(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         fields = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
         parts = self.path.split("/")
+        if self.path == "/both/save":
+            type(self).saves.append("both")
+            self._send("{}", "text/json")
+            return
         if parts[3] == "validate":
             type(self).validations.append(parts[5])
             price = fields.get("product[price]", "")
@@ -152,7 +177,7 @@ def base_url() -> Iterator[str]:
         "872": {"set": "10", "name": "Yoga Pant", "price": "45.00"},
     }
     _Shop.rules = {"3": False, "4": True, "5": False}
-    _Shop.saves, _Shop.validations, _Shop.pause = [], [], 100
+    _Shop.saves, _Shop.validations, _Shop.pause, _Shop.keyed = [], [], 100, False
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -206,9 +231,21 @@ def _record(base_url: str, data_dir: Path) -> tuple[RecordedWorkflow, str]:
     return load_workflow(files[0]), result.output
 
 
-def _saved_by_hand(base_url: str, *, expect: bool = True, may_write: bool = True) -> str:
+def _saved_by_hand(
+    base_url: str,
+    *,
+    expect: bool = True,
+    may_write: bool = True,
+    step_write: bool | None = None,
+    record: str = "{id}",
+    price: str = "62.10",
+) -> str:
     """The workflow as a fixed session saves it, registered without a browser."""
-    click = WorkflowStep(action="click", selector="#save-button", may_write=may_write)
+    click = WorkflowStep(
+        action="click",
+        selector="#save-button",
+        may_write=may_write if step_write is None else step_write,
+    )
     if expect:
         click.expect = "POST /admin/product/save/id/{id}/set/{}/back/edit"
     workflow = RecordedWorkflow(
@@ -216,7 +253,9 @@ def _saved_by_hand(base_url: str, *, expect: bool = True, may_write: bool = True
         site_domain=site_key(base_url),
         action_name="set_price",
         steps=[
-            WorkflowStep(action="navigate", value=base_url + "/admin/product/edit/id/{id}/"),
+            WorkflowStep(
+                action="navigate", value=f"{base_url}/admin/product/edit/id/{record}/"
+            ),
             WorkflowStep(
                 action="fill",
                 selector='input[name="product[price]"]',
@@ -227,8 +266,8 @@ def _saved_by_hand(base_url: str, *, expect: bool = True, may_write: bool = True
         ],
         parameters=[
             ParameterInfo(name="id", location="body", example="237", required=may_write),
-            ParameterInfo(name="price", location="body", example="62.10", required=may_write),
-        ],
+            ParameterInfo(name="price", location="body", example=price, required=may_write),
+        ][record != "{id}" :],
         may_write=may_write,
     )
     save_workflow(workflow, get_config().workflows_dir)
@@ -399,6 +438,104 @@ def test_click_without_its_save_fails_and_is_not_retried(
     assert "fallbacks" not in result  # one attempt: no other tier, no second click
 
 
+def test_expected_save_that_never_comes_fails_whatever_the_step_flag_says(
+    base_url: str, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    # Edited by hand: the workflow may write, the click's own flag was left off.
+    site = _saved_by_hand(base_url, step_write=False)
+    monkeypatch.setattr(cached_workflow, "SAVE_WAIT_MS", 2000)
+    result = _run(site, {"id": "872", "price": "free"}, confirm_submit=True)
+    assert _Shop.saves == [] and result["outcome"] == "failed", result
+    assert result["requires_review"] is True
+
+
+def test_per_session_key_in_the_save_path_is_not_expected_literally(
+    base_url: str, data_dir: Path, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    _Shop.keyed = True
+    workflow, out = _record(base_url, data_dir)
+    assert workflow.steps[2].expect == (
+        "POST /admin/product/save/id/{id}/set/{}/back/edit/key/{}/"
+    ), out
+    monkeypatch.setattr(cached_workflow, "SAVE_WAIT_MS", 3000)
+    result = _run(site_key(base_url), {"id": "872", "price": "51.00"}, confirm_submit=True)
+    assert result["outcome"] == "success" and _Shop.products["872"]["price"] == "51.00", result
+
+
+def test_navigation_that_starts_after_the_step_was_reported_is_still_expected(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    script = data_dir / "commands.txt"
+    # [1] Note, [2] Archive: the page leaves 0.9 s after the click, while the
+    # person goes on typing; nothing is posted.
+    typing = "".join(f"fill 1 note{n}\n" for n in range(12))
+    script.write_text(f"2\ny\n{typing}done\narchive\ny\n")
+    done = CliRunner().invoke(
+        app,
+        ["discover", f"{base_url}/late/id/7/", "--interactive", "--commands", str(script),
+         "--no-enhance"],
+    )
+    assert done.exit_code == 0, done.output
+    workflow = load_workflow(next(get_config().workflows_dir.glob("*.json")))
+    click = next(step for step in workflow.steps if step.action == "click")
+    assert click.expect == "GET /late/done/id/{id}/", done.output
+
+
+@pytest.mark.parametrize("answer", ["n", "y"])
+def test_post_that_either_of_two_clicks_could_have_sent_is_asked_about_not_guessed(
+    base_url: str, data_dir: Path, chromium: None, answer: str
+) -> None:
+    script = data_dir / "commands.txt"
+    # [1] Prepare, [2] Send, both script buttons on one page; no write action;
+    # the workflow's name; save it; then: was the POST sent by Send?
+    script.write_text(f"1\ny\n2\ny\ndone\nn\nboth\ny\n{answer}\n")
+    done = CliRunner().invoke(
+        app, ["discover", f"{base_url}/both", "--interactive", "--commands", str(script),
+              "--no-enhance"],
+    )
+    assert done.exit_code == 0 and _Shop.saves == ["both"], done.output
+    flat = " ".join(done.output.split())
+    assert 'Was it sent by button "Send"' in flat, done.output
+    files = list(get_config().workflows_dir.glob("*.json"))
+    if answer == "n":
+        assert files == [] and "Steps not saved as a workflow" in flat, done.output
+        assert "could have been sent by" in flat
+    else:
+        steps = load_workflow(files[0]).steps
+        assert [step.expect for step in steps] == [None, None, "POST /both/save"]
+
+
+def test_empty_default_and_empty_argument_are_values(
+    base_url: str, chromium: None
+) -> None:
+    # A read keeps a declared default even when it is the empty string.
+    site = _saved_by_hand(base_url, expect=False, may_write=False, price="")
+    read = _run(site, {"id": "872"})
+    assert read.get("arguments") == {"id": "872", "price": ""}, read
+    # A write must be given every argument, and "" is one.
+    _saved_by_hand(base_url, expect=False)
+    wrote = _run(site, {"id": "872", "price": ""}, confirm_submit=True)
+    assert wrote.get("arguments") == {"id": "872", "price": ""}, wrote
+
+
+def test_argument_named_only_in_the_expected_request_is_accepted_and_checked(
+    base_url: str, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    # Edited by hand: the record is fixed in the URL, "{id}" is only in `expect`.
+    site = _saved_by_hand(base_url, record="872")
+    with monkeypatch.context() as patched:
+        _no_browser(patched)
+        assert "Missing argument(s): id" in _run(site, {"price": "5.00"}, confirm_submit=True)[
+            "error"
+        ]
+    result = _run(site, {"id": "872", "price": "5.00"}, confirm_submit=True)
+    assert result["outcome"] == "success" and _Shop.products["872"]["price"] == "5.00", result
+    # The matcher uses it: a save for another record than the one named is not the save.
+    monkeypatch.setattr(cached_workflow, "SAVE_WAIT_MS", 2000)
+    other = _run(site, {"id": "237", "price": "6.00"}, confirm_submit=True)
+    assert other["outcome"] == "failed" and other["requires_review"], other
+
+
 # --- 4. one write rule ----------------------------------------------------------
 
 
@@ -411,6 +548,7 @@ def test_workflow_that_may_write_runs_only_with_submit(
     # The MCP server and `serve` call the router exactly like this.
     refused = _run(site, {"id": "872", "price": "51.00"})
     assert refused["confirmation_required"] and "--submit" in refused["error"]
+    assert "invalid_arguments" not in refused  # the arguments were fine: a go-ahead is missing
     # Key for key what a captured form action answers without --submit.
     form = EndpointInfo(method="POST", path_pattern="/save", html_form_submit={})
     entry = SiteEntry(domain=site, base_url=base_url)

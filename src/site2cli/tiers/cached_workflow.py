@@ -203,7 +203,7 @@ class WorkflowPlayer:
             elif (
                 results
                 and results[-1]["success"] is False
-                and any(step.may_write for step in workflow.steps[: len(results)])
+                and any(s.may_write or s.expect for s in workflow.steps[: len(results)])
             ):
                 # A step that may write was reached and the run did not finish
                 # (issue #138): what was saved is unknown, so nothing repeats it.
@@ -497,6 +497,8 @@ def slots(workflow: RecordedWorkflow) -> set[str]:
             found.update(_SLOT.findall(step.url or step.value or ""))
         elif step.parameterized:
             found.update(_SLOT.findall(step.value or ""))
+        # An argument may be named only in what a click is expected to cause.
+        found.update(_SLOT.findall(step.expect or ""))
     return found
 
 

@@ -49,6 +49,9 @@ class FormPost:
     xhr: bool = False  # sent by fetch/XHR rather than by a navigating form (issue #127)
     requested_with: bool = False  # ... with an X-Requested-With header
     step: int = 0  # the confirmed click it followed: the session's count of them so far
+    # The last confirmed click made in the document that sent it, 0 for none (#138):
+    # what a replay may expect of that click. `step` also counts later documents.
+    owner: int = field(default=0, compare=False)
     # The page as read over HTTP just before that click, when it could be (issue
     # #127): after the step a one-shot form's page may no longer serve the form.
     page_html: str | None = field(default=None, repr=False, compare=False)

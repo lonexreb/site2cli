@@ -145,7 +145,7 @@ class Router:
                     requires_review=True,
                 )
 
-            if result.get("invalid_arguments"):
+            if result.get("invalid_arguments") or result.get("confirmation_required"):
                 # A caller error says nothing about the action and must not be
                 # retried on a tier that would act on the same arguments.
                 if failures:
@@ -209,7 +209,7 @@ class Router:
                     defaults = {
                         p.name: p.example
                         for p in workflow.parameters
-                        if p.example and not workflow.may_write
+                        if p.example is not None and not workflow.may_write
                     }
                     used = {**defaults, **{k: str(v) for k, v in params.items()}}
                 result = await self._workflow_player.replay(
@@ -374,19 +374,19 @@ def _workflow_refusal(workflow: RecordedWorkflow, params: dict, confirmed: bool)
     takes = {"known_arguments": known}
     if workflow.may_write and not confirmed:
         # The very dict a captured form action answers with when --submit is
-        # missing (direct_api._submit_form): its keys are what callers test.
+        # missing (direct_api._submit_form). Not `invalid_arguments`: the
+        # arguments were not looked at, a go-ahead is what is missing.
         return {
             **failure(
                 Outcome.FAILED,
                 "This workflow's steps may submit or change something on the site. Nothing"
                 " was opened. Re-run with --submit to replay them.",
                 dispatched=False,
-                invalid_arguments=True,
             ),
             "confirmation_required": True,
         }
     unknown = sorted(set(params) - set(known))
-    examples = {p.name: p.example for p in workflow.parameters if p.example}
+    examples = {p.name: p.example for p in workflow.parameters if p.example is not None}
     if workflow.may_write:
         # Every argument must be given: one left out would be written with the
         # value of the recording session, on whatever record was asked for.

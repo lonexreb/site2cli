@@ -72,6 +72,9 @@ if TYPE_CHECKING:
     from site2cli.discovery.capture import TrafficCapture
     from site2cli.registry import SiteRegistry
 
+# ponytail: a per-session key in a path is recognised as 16+ hex digits (a form
+# key, a URL secret); one in another alphabet stays literal in `expect`.
+_SESSION_KEY = re.compile(r"[0-9A-Fa-f]{16,}")
 _MAY_LOAD = "it may only load data: register it only if this step saved something"
 PAGE_SIZE = 20
 MASK = "********"
@@ -106,6 +109,9 @@ class InteractiveSession:
     _steps: int = 0  # clicks confirmed as writes so far: a form POST belongs to the last one
     _write_clicks: dict[int, WorkflowStep] = field(default_factory=dict)  # ... -> its saved step
     _landed: dict[int, str] = field(default_factory=dict)  # ... -> the path it navigated to
+    _click_doc: dict[int, int] = field(default_factory=dict)  # ... -> the document it was made in
+    _doc: int = 0  # documents the page has asked for so far
+    _moving: bool = False  # the step in progress is a `go`, a `back` or a click
     _before: str = ""  # the page the current step was performed on
     _page_html: str | None = None  # ... as read over HTTP before a confirmed click
     _password_names: set[str] = field(default_factory=set)
@@ -203,7 +209,9 @@ class InteractiveSession:
             elif verb == "list":
                 await self._list(page)
             elif verb == "back":
-                if await self._perform(page, lambda: page.go_back(wait_until="domcontentloaded")):
+                if await self._perform(
+                    page, lambda: page.go_back(wait_until="domcontentloaded"), moving=True
+                ):
                     self.trace.unsupported("back")
                     await self._after(page, "Going back")
             elif verb == "go" and rest:
@@ -224,8 +232,22 @@ class InteractiveSession:
         # write, so a page's background POSTs are not offered. A JSON body is an API
         # call, not a form: said, not offered. Upgrade: a JSON write action.
         try:
+            # What a request is evidence of belongs to the last confirmed click made
+            # in the document that sent it (issue #138), not to the last click of
+            # the session: the page a click opened sends requests of its own.
+            owner = max((n for n, doc in self._click_doc.items() if doc == self._doc), default=0)
             if request.is_navigation_request() and request.frame.parent_frame is None:
                 self._navigated = True  # the page asked for another document
+                # Also when the page leaves long after the click's step was reported
+                # (a script on a timer), unless another step is doing the moving.
+                if (
+                    request.method == "GET"
+                    and owner
+                    and (self._confirmed_write or not self._moving)
+                    and site_key(request.url) == site_key(self.start_url)
+                ):
+                    self._landed.setdefault(owner, unquote(urlsplit(request.url).path))
+                self._doc += 1
             xhr = request.resource_type in ("fetch", "xhr")
             if request.method != "POST" or not (xhr or request.is_navigation_request()):
                 return
@@ -283,6 +305,7 @@ class InteractiveSession:
                     xhr=xhr,
                     requested_with=xhr and "x-requested-with" in request.headers,
                     step=self._steps,
+                    owner=owner,
                     page_html=self._page_html,
                 )
             )
@@ -301,7 +324,9 @@ class InteractiveSession:
             return
         timeout = get_config().browser.timeout_ms
         if await self._perform(
-            page, lambda: page.goto(target, wait_until="domcontentloaded", timeout=timeout)
+            page,
+            lambda: page.goto(target, wait_until="domcontentloaded", timeout=timeout),
+            moving=True,
         ):
             self.trace.add("navigate", value=target)
             await self._after(page, f"Opening {target}")
@@ -341,13 +366,15 @@ class InteractiveSession:
         self._page_html = await _read_before(page.url) if may_write else None
         self._confirmed_write = may_write
         self._steps += may_write
+        if may_write:
+            self._click_doc[self._steps] = self._doc
         said: list[str] = []
 
         async def act() -> None:
             said.append(await _click(locator, info))
 
         try:
-            if await self._perform(page, act):
+            if await self._perform(page, act, moving=True):
                 recorded = len(self.trace.steps)
                 if said[0]:
                     self._say(said[0])
@@ -375,8 +402,6 @@ class InteractiveSession:
                 if may_write and len(self.trace.steps) > recorded:
                     self._write_clicks[self._steps] = self.trace.steps[-1]
                 await self._after(page, f"Clicking {_label(node)}")
-                if may_write and self._navigated:
-                    self._landed[self._steps] = unquote(urlsplit(page.url).path)
         finally:
             self._confirmed_write = False
 
@@ -452,9 +477,12 @@ class InteractiveSession:
                 self._say(escape(told[0]))
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
 
-    async def _perform(self, page: Page, act: Callable[[], Awaitable[object]]) -> bool:
+    async def _perform(
+        self, page: Page, act: Callable[[], Awaitable[object]], *, moving: bool = False
+    ) -> bool:
         self._before = page.url
         self._navigated = False
+        self._moving = moving
         try:
             await act()
         except Exception as exc:
@@ -467,6 +495,7 @@ class InteractiveSession:
     async def _after(self, page: Page, what: str) -> None:
         await self._report(page, what)
         await self._list(page)
+        self._moving = False
 
     async def _report(self, page: Page, what: str, *, final: bool = False) -> None:
         """Say which API-like exchanges were captured since the previous report
@@ -755,7 +784,11 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
         recorder.add_step(step)
     workflow = recorder.build(domain, name)
     workflow.may_write = any(step.may_write for step in workflow.steps)
-    workflow.parameters, path = _parameterize(session)
+    try:
+        workflow.parameters, path = _parameterize(session)
+    except ValueError as unclear:
+        say(f"Steps not saved as a workflow: {escape(str(unclear))}.")
+        return
     for parameter in workflow.parameters:
         # A write must be told every value: none is taken from this session.
         parameter.required = workflow.may_write
@@ -840,6 +873,8 @@ def _parameterize(
         out = list(parts)
         for i, part in enumerate(parts):
             if _normalize_path(f"/{part}") != "/{id}":
+                if not new and _SESSION_KEY.fullmatch(part):
+                    out[i] = "{}"  # new on every load: a replay posts to another one
                 continue
             key = (id_name("".join(parts[:i])), part)
             if key not in ids and new:
@@ -862,12 +897,41 @@ def _parameterize(
                 parameters[-1].param_type = "boolean"
     checks = prechecks(session.form_posts)
     posts = [p for i, p in enumerate(session.form_posts) if i not in checks]
+    docs = session._click_doc
     for number, step in session._write_clicks.items():
-        mine = [p for p in posts if p.step == number]
+        mine = [p for p in posts if p.owner == number]
         if mine:
-            step.expect = "POST " + path(unquote(urlsplit(mine[-1].url).path))
+            seen = "POST " + unquote(urlsplit(mine[-1].url).path)
         elif number in session._landed:
-            step.expect = "GET " + path(session._landed[number])
+            seen = "GET " + session._landed[number]
+        else:
+            continue
+        # A script may send its request long after its click. An earlier confirmed
+        # click in the same document that showed no effect of its own may be the
+        # sender, unless this one submitted the form natively. Nothing on the page
+        # tells the two apart, so the person is asked, and "no" saves nothing.
+        quiet = [
+            session._write_clicks[n].description
+            for n in docs
+            if n < number
+            and docs[n] == docs[number]
+            and n in session._write_clicks
+            and n not in session._landed
+            and not any(p.owner == n for p in session.form_posts)
+        ]
+        native = any(step is s for s in trace.certain_writes) and any(not p.xhr for p in mine)
+        if quiet and not native:
+            answer = session.read_answer(
+                f"{seen} followed both {', '.join(quiet)} and {step.description} on the same"
+                f" page. Was it sent by {step.description}? [y/N] "
+            )
+            if (answer or "").strip().lower() not in ("y", "yes"):
+                raise ValueError(
+                    f"{seen} could have been sent by {' or '.join([*quiet, step.description])},"
+                    " clicked on the same page, so a replay could not tell which click saved"
+                )
+        method, _, where = seen.partition(" ")
+        step.expect = f"{method} {path(where)}"
     return parameters, path
 
 

@@ -579,10 +579,25 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   argument found by the checkbox's `name`), so a replay on a record already in that state
   does not flip it; before, a session that toggled a switch was not saved at all.
 
+  Review then found what "the session knows which request the click caused" had assumed.
+  A request was credited to the last confirmed click of the session; it is now credited to
+  the last confirmed click made in the document that sent it, and a page that leaves on a
+  timer after the step was reported is still credited (the navigation request is watched,
+  not the address after the step). When an earlier confirmed click on the same page showed
+  no effect of its own, nothing on the page says which of the two sent a later request (a
+  script may send it seconds after its click), so the person is asked and "no" saves
+  nothing; a native form submit is not asked about. Refusing every such session outright
+  would have refused "open a section, then Save", which is how most fields are reached. A
+  16+ hex-digit segment in an expected path (a form key) is a wildcard like any id the run
+  was not given; a name used only in `expect` is an argument; an empty string is a value,
+  as a default and as an argument; an unmet `expect` fails the run whatever the step's own
+  flag says. The refusal for a missing `--submit` no longer says `invalid_arguments`, for
+  form actions and workflows alike: `confirmation_required` is its label.
+
   Not covered: a save sent as JSON or with a file upload gets no `expect` (said at save
   time); ids in a query string and `select` values stay literal; steps remembered from an
-  LLM-driven run keep their own rules; the switch step and the required-argument rule were
-  checked on local fixtures only, not on the real site.
+  LLM-driven run keep their own rules; the switch step, the required-argument rule and the
+  review fixes were checked on local fixtures only, not on the real site.
 
 ## Process notes
 
