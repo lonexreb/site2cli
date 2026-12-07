@@ -388,6 +388,31 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   with the value the record's own page form holds (a browser would post that), else left
   out. A refusal that explains itself must tell "never posted" from "posted but not yours
   to give" (a page-held key, a field bound to the id, a repeated name).
+- A number inside a field name can be a record's own id, and a single capture cannot know it
+  (#127). A "new shipment" form captured on order 298 posts `shipment[items][1561]` and
+  `[1563]`, the order's line-item ids; on order 299 the run was refused for those names, though
+  299's page holds the same family under its own numbers. Now, when a single capture runs on
+  another record and a captured name of the shape `prefix[digits]suffix` is absent from that
+  record's freshly read form while the form holds names differing only in that number, the
+  captured name is dropped and the record's own fields are sent with their own current values;
+  the result lists them in `record_fields`. One of the record's own names may be passed to set
+  its value. A captured number is never sent to another record, even when passed; a number
+  that is no field of the record is refused, and when the fresh form holds no member of the
+  family the old refusal stands. Limits: the family is read only from a form in the page's
+  HTML that posts to the target (a script-built form still refuses); only a whole bracketed
+  number counts; all of the record's members are sent, as a browser would post them, so
+  shipping one line item of several means passing 0 for the others. Local fixture only, not
+  re-run on the admin.
+- A switch is a checkbox nobody can click (#127). The admin draws "Active" as a checkbox that
+  is clipped or moved off-screen, with a styled label on top; the accessibility tree lists the
+  checkbox, and a click on it waits until it times out: the label intercepts the pointer, or
+  the box "is outside of the viewport" and cannot be scrolled in (both read from Playwright's
+  call log on a fixture). The click now does what a person does: for a checkbox or radio that
+  cannot be clicked within 2 s, its label is clicked; only with no clickable label is the
+  input's own click run from script. No other element gets either. The step says which was
+  done and whether the state changed, and such a step is not saved as a replayable workflow.
+  A switch built without any input (a div with a click handler) was never affected. Fixture
+  with real Chromium only.
 
 ## Process notes
 

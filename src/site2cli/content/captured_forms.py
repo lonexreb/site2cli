@@ -30,6 +30,7 @@ from site2cli.har import _SECRET_NAME
 from site2cli.models import ParameterInfo
 
 _NUMBER = re.compile(r"(\d+)")
+_SEGMENT = re.compile(r"\[\d+\]")
 _SLASH = re.compile(r"(/)")
 _WORD = re.compile(r"[A-Za-z][A-Za-z_]*")
 _SLOT = re.compile(r"\{([^{}]+)\}")
@@ -544,6 +545,23 @@ def _current(html: str, target: str, page: str) -> dict[str, list[str]]:
     return values
 
 
+def siblings(name: str, names: Iterable[str]) -> list[str]:
+    """The ``names`` that differ from ``name`` only in the number of one bracketed
+    segment: ``shipment[items][1561]`` and ``shipment[items][1565]`` (issue #127)."""
+    # ponytail: only a whole bracketed segment of digits counts (items[1561]); a
+    # number elsewhere in a name (item_1561_qty) is no family. Upgrade: capture
+    # the step on a second record, which makes the number a parameter.
+    names = list(names)
+    for match in _SEGMENT.finditer(name):
+        shape = re.compile(
+            re.escape(name[: match.start()]) + r"\[\d+\]" + re.escape(name[match.end() :])
+        )
+        found = [other for other in names if other != name and shape.fullmatch(other)]
+        if found:
+            return found
+    return []
+
+
 def replay_pairs(
     captured: dict,
     html: str,
@@ -552,6 +570,8 @@ def replay_pairs(
     moved: bool = False,
     target: str = "",
     page: str = "",
+    own: dict | None = None,
+    record_fields: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], set[str], str, str, list[str]]:
     """The pairs to send now: ``(pairs, names re-read from the page, error,
     missing, omitted)``. Nothing may be sent when ``error`` or ``missing`` is set.
@@ -575,7 +595,15 @@ def replay_pairs(
 
     ``moved`` says a single capture is being run on another record than the
     captured one. The captured values are that other record's content, so none
-    is sent: a field the page does not hold is ``missing``.
+    is sent: a field the page does not hold is ``missing``. One exception
+    (issue #127): a captured name with a number in brackets
+    (``shipment[items][1561]``, a line-item id) that this record's form does
+    not hold, while it holds names differing only in that number. The captured
+    name is then dropped and the record's own such fields are sent with their
+    own values, or with the value given for them in ``own`` (arguments named
+    like the record's fields). They are appended to ``record_fields``. A
+    captured number is never sent to another record, given or not, and a name
+    in ``own`` that is not such a field of this record is ``missing`` too.
     """
     # ponytail: only fields the captured request had are sent; a box ticked on
     # the target record but not on the captured one is left out, and a field the
@@ -597,13 +625,31 @@ def replay_pairs(
     gone: list[str] = []
     absent: list[str] = []
     omitted: list[str] = []
+    own = own or {}
+    swapped: list[str] = [] if record_fields is None else record_fields
+    foreign: list[str] = []
     for item, name in zip(captured["fields"], names):
+        family = (
+            [n for n in siblings(name, current) if n not in names]
+            if moved and item.get("from") != "page" and name not in current
+            else []
+        )
         if item.get("from") == "page":
             reread.add(name)
             if name in fresh:
                 pairs.append((name, fresh[name].pop(0)))
             elif name not in gone:
                 gone.append(name)
+        elif family:
+            # The captured number is the captured record's: this record's own
+            # members of the family go in its place, once for the family.
+            if item["name"] in params:
+                foreign.append(name)
+            for member in family:
+                if member not in swapped:
+                    swapped.append(member)
+                    values = [str(own[member])] if member in own else current[member]
+                    pairs += [(member, value) for value in values]
         elif item["name"] in params:
             pairs.append((name, str(params[item["name"]])))
         elif name in grouped:
@@ -630,4 +676,11 @@ def replay_pairs(
         if absent
         else ""
     )
+    foreign += [name for name in own if name not in swapped]
+    if foreign:
+        missing = (
+            f"{', '.join(foreign)} is no field of this record's form"
+            + (f" (its own: {', '.join(swapped)})" if swapped else "")
+            + ": a number inside a field name belongs to one record. Nothing was sent."
+        )
     return pairs, reread, error, missing, omitted

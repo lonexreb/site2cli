@@ -53,7 +53,7 @@ from site2cli.tiers.cached_workflow import WorkflowRecorder, save_workflow
 from site2cli.tiers.step_cache import StepTrace, _click_may_write
 
 if TYPE_CHECKING:
-    from playwright.async_api import Page
+    from playwright.async_api import Locator, Page
     from rich.console import Console
 
     from site2cli.discovery.capture import TrafficCapture
@@ -292,9 +292,20 @@ class InteractiveSession:
             return
         self._confirmed_write = may_write
         self._steps += may_write
+        said: list[str] = []
+
+        async def act() -> None:
+            said.append(await _click(locator, info))
+
         try:
-            if await self._perform(page, lambda: locator.click(timeout=5000)):
-                self.trace.add("click", info=info, description=_label(node), resolve=True)
+            if await self._perform(page, act):
+                if said[0]:
+                    self._say(said[0])
+                    # ponytail: a replayed click on the checkbox would time out as
+                    # this one did. Upgrade: record the label's selector instead.
+                    self.trace.unsupported("a switch toggled through its label")
+                else:
+                    self.trace.add("click", info=info, description=_label(node), resolve=True)
                 await self._after(page, f"Clicking {_label(node)}")
         finally:
             self._confirmed_write = False
@@ -550,6 +561,48 @@ class InteractiveSession:
 
 def _clean(text: str) -> str:
     return "".join(ch for ch in text if ch.isprintable())[:80]
+
+
+async def _click(locator: Locator, info: dict | None) -> str:
+    """Click the element. Returns ``""``, or what was done in place of the click.
+
+    A switch is often a checkbox the page hides (clipped, transparent or moved
+    off-screen) under a styled label (issue #127): a click on the checkbox never
+    lands, because the label takes it or the box cannot be scrolled into view.
+    A person clicks the label, so that is done; only a checkbox or radio with
+    no label that can be clicked gets its own click action from script. No
+    other element is ever clicked this way.
+    """
+    if not info or info["tag"] != "input" or info["type"] not in ("checkbox", "radio"):
+        await locator.click(timeout=5000)
+        return ""
+    from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+    before = await locator.is_checked()
+    try:
+        # ponytail: 2 s, not 5: a slow but clickable box then takes the label path,
+        # which does the same thing.
+        await locator.click(timeout=2000)
+        return ""
+    except PlaywrightTimeout:
+        if await locator.is_checked() != before:
+            return ""
+    labels = await locator.evaluate_handle("el => [...(el.labels || [])]")
+    done = ""
+    for handle in (await labels.get_properties()).values():
+        label = handle.as_element()
+        try:
+            await label.click(timeout=2000)
+        except PlaywrightTimeout:
+            continue
+        done = "Clicked its label: the box itself is hidden or covered."
+        break
+    if not done:
+        await locator.evaluate("el => el.click()")
+        done = "Set directly: the box is hidden or covered and has no label to click."
+    now = await locator.is_checked()
+    state = "on" if now else "off"
+    return f"{done} Now {state}." if now != before else f"{done} Its state did not change."
 
 
 def _label(node: A11yNode) -> str:

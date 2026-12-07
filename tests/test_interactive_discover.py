@@ -53,6 +53,24 @@ PRODUCT = """<html><head><title>Product</title></head><body>
     '[role=option][aria-selected=true]')].map(e => e.textContent).join('|');
 }</script></body></html>"""
 
+# Switches as a shop admin draws them (issue #127): the checkbox is there but cannot
+# be hit, and its styled label is what a person clicks.
+TOGGLES = """<html><head><title>Rule</title><style>
+.sw { position: relative; display: block; height: 30px; }
+.sw label { position: relative; display: inline-block; width: 60px; height: 24px;
+  background: #ccc; }
+#a { position: absolute; opacity: 0; width: 60px; height: 24px; margin: 0;
+  clip: rect(0, 0, 0, 0); overflow: hidden; }
+#b { position: absolute; left: -9999px; }
+#c { position: absolute; left: -9999px; }
+</style></head><body><form action="/rule/save" method="post">
+<div class="sw"><input type="checkbox" id="a" name="active" value="1" aria-label="Active">
+<label for="a"></label></div>
+<div class="sw"><input type="checkbox" id="b" name="stop" value="1" aria-label="Stop" checked>
+<label for="b"></label></div>
+<div class="sw"><input type="checkbox" id="c" name="lone" value="1" aria-label="Lone"></div>
+<button type="submit">Save</button></form></body></html>"""
+
 
 class _Site(BaseHTTPRequestHandler):
     queries: list[str] = []
@@ -73,6 +91,8 @@ class _Site(BaseHTTPRequestHandler):
             self._send(json.dumps({"results": [{"name": "widget"}]}), "application/json")
         elif url.path == "/api/items":
             self._send(json.dumps({"items": [{"id": 1}]}), "application/json")
+        elif url.path == "/toggles":
+            self._send(TOGGLES, "text/html")
         elif url.path == "/product":
             self._send(PRODUCT, "text/html")
         else:
@@ -288,6 +308,25 @@ def test_multi_selects_are_listed_with_options_and_select_chooses_several(
     sent = parse_qs(_Site.posts[-1].split(" ", 1)[1])
     assert sent == {"websites[]": ["1", "3"], "groups": ["General|VIP"]}
     assert "select of several options" in out and _workflows() == []
+
+
+def test_switch_drawn_as_a_hidden_checkbox_under_its_label_is_toggled(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #127. [1] Active (clipped, under its label)  [2] Stop (off-screen, with a
+    # label)  [3] Lone (off-screen, no label)  [4] Save.
+    code, out = _session(
+        f"{base_url}/toggles", data_dir,
+        "1", "y", "2", "y", "3", "y", "4", "y", "done", "n", "n",
+    )
+    assert code == 0, out
+    assert "Not performed" not in out, out
+    # On, off, on: each is what a click on the switch does.
+    assert parse_qs(_Site.posts[-1].split(" ", 1)[1]) == {"active": ["1"], "lone": ["1"]}
+    # The step says what was done in place of a click on the element itself.
+    assert out.count("Clicked its label") == 2 and out.count("Set directly") == 1, out
+    assert out.count("Now on.") == 2 and out.count("Now off.") == 1, out
+    assert "a switch toggled through its label" in out  # not saved as replayable steps
 
 
 def test_prompt_is_read_on_a_daemon_thread() -> None:

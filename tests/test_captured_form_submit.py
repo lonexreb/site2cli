@@ -112,6 +112,25 @@ def _review_page(review: int, key: str, record: dict) -> str:
 <select name="status_id">{options}</select></form>{search}</body></html>"""
 
 
+# Order -> its line-item ids and the quantity each still has to ship (issue #127).
+LINE_ITEMS = {298: {1561: "1", 1563: "1"}, 299: {1565: "2", 1566: "3"}, 300: {}}
+
+
+def _shipment_page(order: int) -> str:
+    """A "new shipment" form in the page's HTML: one quantity field per line item of
+    the order, named by the item's id. Tracking fields are added by script on the
+    real page, so they are not here."""
+    items = "".join(
+        f'<input name="shipment[items][{item}]" value="{qty}">'
+        for item, qty in LINE_ITEMS[order].items()
+    )
+    return (
+        f'<html><body><form method="post" action="/shipments/{order}/save">'
+        f'<input type="hidden" name="form_key" value="fk-ship">{items}'
+        '<textarea name="shipment[comment_text]"></textarea></form></body></html>'
+    )
+
+
 QTY = "product[quantity_and_stock_status][qty]"
 SPECIAL = "product[special_price]"
 ATTRIBUTE_SET = {237: 9, 721: 4, 1573: 9}
@@ -218,6 +237,8 @@ class _Shop(BaseHTTPRequestHandler):
                 f'<textarea name="content">{page["content"]}</textarea></form>'
             )
             self._send(200, f"<html><body>{form * (self.mode == 'cms_html')}</body></html>")
+        elif parts[0] == "shipments":
+            self._send(200, _shipment_page(int(parts[1])))
         elif parts[0] == "product":
             price = {
                 "enabled": '<input name="product[price]" value="">',
@@ -1677,3 +1698,83 @@ def test_unknown_argument_hint_tells_a_posted_field_from_one_never_posted(base_u
     )["error"]
     assert "captured step never posted nope" in error and "form_key was posted" in error, error
     assert _Shop.requests == []
+
+
+# --- record-specific numbers inside field names (issue #127) -----------------
+
+
+def _shipment(base_url: str):
+    from site2cli.content.captured_forms import FormPost
+
+    action, _ = _register(
+        base_url,
+        FormPost(
+            page=f"{base_url}/shipments/298/new",
+            url=f"{base_url}/shipments/298/save",
+            pairs=[
+                ("form_key", BROWSER_KEY),
+                ("shipment[items][1561]", "1"),
+                ("shipment[items][1563]", "1"),
+                ("shipment[comment_text]", ""),
+                ("tracking[1][carrier_code]", "ups"),
+                ("tracking[1][number]", "TRK-298"),
+            ],
+        ),
+    )
+    return action
+
+
+TRACKING = ("tracking[1][carrier_code]=fedex", "tracking[1][number]=TRK-299")
+
+
+def test_another_record_sends_its_own_numbered_fields_never_the_captured_ones(
+    base_url: str,
+) -> None:
+    action = _shipment(base_url)
+    result = _run(base_url, action.name, "shipments_id=299", *TRACKING, "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["path"] == "/shipments/299/save"
+    # Order 299's own line items with its own quantities; 1561 and 1563 are order 298's.
+    assert _Shop.posts[-1]["fields"] == {
+        "form_key": "fk-ship",
+        "shipment[items][1565]": "2",
+        "shipment[items][1566]": "3",
+        "shipment[comment_text]": "",
+        "tracking[1][carrier_code]": "fedex",
+        "tracking[1][number]": "TRK-299",
+    }
+    assert result["record_fields"] == ["shipment[items][1565]", "shipment[items][1566]"]
+
+    # One of the record's own members may be given; the other keeps the page's value.
+    result = _run(
+        base_url, action.name, "shipments_id=299", *TRACKING, "shipment[items][1566]=1",
+        "--submit",
+    )
+    assert result["outcome"] == "success", result
+    sent = _Shop.posts[-1]["fields"]
+    assert (sent["shipment[items][1565]"], sent["shipment[items][1566]"]) == ("2", "1")
+
+    # On the captured record nothing is substituted: the capture is replayed.
+    result = _run(base_url, action.name, "--submit")
+    assert result["outcome"] == "success" and "record_fields" not in result, result
+    assert _Shop.posts[-1]["path"] == "/shipments/298/save"
+    assert {"shipment[items][1561]", "shipment[items][1563]"} <= set(_Shop.posts[-1]["fields"])
+
+
+def test_numbered_field_of_another_record_is_refused_and_nothing_is_sent(base_url: str) -> None:
+    action = _shipment(base_url)
+    sent = len(_Shop.posts)
+    for args, said in (
+        # Order 300's page holds no field of the family: the refusal of before.
+        (("shipments_id=300", *TRACKING), "shipment[items][1561], shipment[items][1563]"),
+        # A captured number given for another record, and a number that is nobody's.
+        (("shipments_id=299", *TRACKING, "shipment[items][1561]=1"), "shipment[items][1561]"),
+        (("shipments_id=299", *TRACKING, "shipment[items][7]=1"), "shipment[items][7]"),
+        # On the captured record only the captured names are arguments.
+        ((*TRACKING, "shipment[items][1565]=1"), "shipment[items][1565]"),
+        (("shipments_id=299", *TRACKING, "shipment[other][1565]=1"), "Unknown argument"),
+    ):
+        result = _run(base_url, action.name, *args, "--submit")
+        assert result["invalid_arguments"] and said in result["error"], (args, result)
+        assert result.get("submitted") is not True, (args, result)
+    assert len(_Shop.posts) == sent
