@@ -357,9 +357,10 @@ async def test_index_steps_are_resolved_to_selectors(
     # The per-page-load tag that located the exact node is never the selector.
     assert "data-site2cli-node" not in _files()[0].read_text()
     steps = load_workflow(_files()[0]).steps
-    # id first; the button has neither id nor name, so role and accessible name.
+    # name first (issue #138); the button has neither id nor name, so role and
+    # accessible name.
     assert [(s.action, s.selector) for s in steps] == [
-        ("fill", "#q"),
+        ("fill", 'input[name="q"]'),
         ("click", 'role=button[name="Search"]'),
     ]
     llm = _llm(monkeypatch)

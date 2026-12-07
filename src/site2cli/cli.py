@@ -1118,7 +1118,8 @@ def run(
         False,
         "--submit",
         help="Confirm a form-submit action (registered with discover --form-submit): send the"
-        " form, once. Without this such an action refuses before any request is made",
+        " form, once. Also confirms a workflow saved by discover --interactive whose steps may"
+        " write. Without this such an action refuses before any request is made",
     ),
     max_events: Optional[int] = typer.Option(
         None,

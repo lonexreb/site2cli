@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +16,11 @@ if TYPE_CHECKING:
     from playwright.async_api import Locator, Page
 
     from site2cli.har import HarRecorder
+
+_SLOT = re.compile(r"\{([^{}]+)\}")
+# ponytail: one fixed bound on how long a confirmed click's save may take to be
+# sent and answered. Upgrade: a config value, or the time the session measured.
+SAVE_WAIT_MS = 15000
 
 
 class WorkflowRecorder:
@@ -192,6 +199,21 @@ class WorkflowPlayer:
             outcome: dict = {}
             if cached:
                 outcome = await self._check_cached(page, workflow, params, results)
+            elif (
+                results
+                and results[-1]["success"] is False
+                and any(step.may_write for step in workflow.steps[: len(results)])
+            ):
+                # A step that may write was reached and the run did not finish
+                # (issue #138): what was saved is unknown, so nothing repeats it.
+                from site2cli.outcome import Outcome, failure
+
+                outcome = failure(
+                    Outcome.FAILED,
+                    f"Step {len(results) - 1} ({results[-1]['action']}) failed after a step"
+                    f" that may write was reached: {str(results[-1]['error'])[:300]}",
+                    requires_review=True,
+                )
 
         return {
             "steps_executed": len(results),
@@ -287,17 +309,16 @@ class WorkflowPlayer:
         # Substitute parameters in value
         value = step.value
         if value and step.parameterized:
-            for param_name, param_value in params.items():
-                value = value.replace(f"{{{param_name}}}", str(param_value))
+            value = _substitute(value, params)
 
         if step.action == "navigate":
-            url = step.url or value or ""
-            for param_name, param_value in params.items():
-                url = url.replace(f"{{{param_name}}}", param_value)
+            url = _substitute(step.url or step.value or "", params)
             await page.goto(url, wait_until="networkidle", timeout=10000)
             return {"url": page.url}
 
         elif step.action == "click":
+            if step.expect:
+                return await self._click_and_see(page, step, params, lenient)
             await page.click(step.selector or "", timeout=5000)
             await self._settle(page, lenient)
             return {}
@@ -341,6 +362,58 @@ class WorkflowPlayer:
         else:
             return {"warning": f"Unknown action: {step.action}"}
 
+    async def _click_and_see(
+        self, page: Page, step: WorkflowStep, params: dict[str, str], lenient: bool
+    ) -> dict:
+        """Click, then wait for the request the recording session saw this click
+        cause (issue #138): a page may validate first and send its form later
+        than the network takes to go quiet, and a replay that returned then
+        reported a save that was never sent. Without that request the step fails.
+        """
+        from urllib.parse import unquote, urlsplit
+
+        method, _, template = (step.expect or "").partition(" ")
+        # "{name}" is the run's argument, "{}" (or an argument not given) any one segment.
+        wanted = re.compile(
+            "".join(
+                re.escape(part)
+                if i % 2 == 0
+                else (re.escape(str(params[part])) if part in params else "[^/]+")
+                for i, part in enumerate(re.split(r"\{([^{}]*)\}", template))
+            )
+        )
+        site = urlsplit(page.url).netloc
+
+        def seen(request: object) -> bool:
+            url = urlsplit(request.url)
+            return (
+                request.method == method
+                and url.netloc == site
+                and wanted.fullmatch(unquote(url.path)) is not None
+                and (method == "POST" or request.is_navigation_request())
+            )
+
+        try:
+            async with page.expect_request(seen, timeout=SAVE_WAIT_MS) as waiting:
+                await page.click(step.selector or "", timeout=5000)
+            request = await waiting.value
+            response = await asyncio.wait_for(request.response(), SAVE_WAIT_MS / 1000)
+        except Exception as exc:
+            first = (str(exc).splitlines() or [""])[0][:200]
+            raise RuntimeError(
+                f"the click was not followed within {SAVE_WAIT_MS // 1000} s by {method}"
+                f" {_substitute(template, params)} with an answer, which this step caused"
+                f" when it was recorded: nothing shows it saved ({type(exc).__name__}: {first})"
+            ) from exc
+        status = response.status if response else None
+        if status is None or status >= 400:
+            raise RuntimeError(f"{method} {urlsplit(request.url).path} was answered with {status}")
+        try:
+            await self._settle(page, lenient)
+        except Exception:
+            pass  # the save was sent and answered; a page that stays busy is not a failure
+        return {"saw": f"{method} {unquote(urlsplit(request.url).path)}", "status": status}
+
     @staticmethod
     async def _settle(page: Page, lenient: bool) -> None:
         try:
@@ -348,6 +421,23 @@ class WorkflowPlayer:
         except Exception:
             if not lenient:
                 raise
+
+
+def _substitute(text: str, params: dict[str, str]) -> str:
+    """Put arguments into ``{name}`` slots, in one pass: a value that itself
+    contains braces is never read as another slot. An unknown slot stays."""
+    return _SLOT.sub(lambda m: str(params.get(m[1], m[0])), text)
+
+
+def slots(workflow: RecordedWorkflow) -> set[str]:
+    """The ``{name}`` slots a replay fills: in navigated URLs and parameterized values."""
+    found: set[str] = set()
+    for step in workflow.steps:
+        if step.action == "navigate":
+            found.update(_SLOT.findall(step.url or step.value or ""))
+        elif step.parameterized:
+            found.update(_SLOT.findall(step.value or ""))
+    return found
 
 
 def save_workflow(workflow: RecordedWorkflow, output_dir: Path) -> Path:

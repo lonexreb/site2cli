@@ -534,6 +534,40 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   read-only policy (scheme downgrade, popup redirects, WebSockets), which is a second reason not
   to keep a half-useful browser path around.
 
+- **For a script-built form, the recorded-workflow tier is what edits one field on another record, not the HTTP tier (#138).**
+  On the shop admin a hand-edited workflow (open the record, fill one box, click Save) changed
+  only the price of products 237, 872 and 418 and only the title of CMS page 5, in 3 to 5 s
+  each, with no LLM: the page itself builds the 96-field body, which is exactly what the HTTP
+  form action could not do for an uncaptured record (#135). The file `discover --interactive`
+  saved could not do it, for four reasons, each now fixed at save or run time:
+  - *Selector.* The fill was saved as `#F0O998T`, an id the page makes up on every load. A
+    unique `name` now comes before an id (`input[name="product[price]"]`), and an id counts as
+    generated when it has 4+ digits in a row, or an upper-case letter and a digit and no
+    `-_:.` separator. It is a guess from one read: a lower-case generated id still passes.
+  - *Arguments.* The typed value and the record id were literals and `parameters` was empty,
+    so `run ... id=872 price=51.00` ignored both and opened product 237. A typed value is now
+    an argument named after its field (`product[price]` -> `price`), an id segment of a
+    navigated path one named after the word before it (`/edit/id/237/` -> `id`, the naming
+    captured form actions use), each with the session's value as default. An argument the
+    steps have no slot for, or a slot with no value, is refused before a browser opens, and
+    the result carries `arguments`: the record and values used.
+  - *False success.* With those fixed by hand every step "succeeded" in 3.4 s and the price was
+    unchanged: Save validates by fetch first and posts the form afterwards, and the replay
+    returned when the network went quiet in between. The session already knows which form
+    POST a confirmed click caused, so it is stored with the step (`expect`: `POST
+    /.../save/id/{id}/.../set/{}/back/edit`; `{}` is an id that differs per record, here the
+    attribute set) and the replay waits up to 15 s for that request and its answer. Without
+    it the step and the run fail with `requires_review`, and nothing else is tried. "The
+    network is idle" is not evidence that a write was sent.
+  - *Write rule.* The workflow was marked "may write" and a plain `run` replayed it. It now
+    needs `run --submit`, like a captured form action; the MCP server, `serve`, pipelines and
+    `--session` have no way to give that, so there it is refused.
+
+  Not covered: a save sent as JSON or with a file upload gets no `expect` (said at save
+  time); ids in a query string and `select` values stay literal; steps remembered from an
+  LLM-driven run keep their own rules; the fixes were checked on local fixtures written from
+  the real site's saved and hand-edited files, not run against the real site again.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.

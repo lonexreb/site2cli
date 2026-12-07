@@ -34,21 +34,32 @@ from site2cli.browser.a11y import (
 )
 from site2cli.config import get_config
 from site2cli.content.captured_forms import (
+    _SLASH,
     FormPost,
     _relative,
     build,
     cleared_fields,
     group_posts,
     hidden_inputs,
+    id_name,
     literal_ids,
     parse_multipart,
     prechecks,
     step_changes,
 )
 from site2cli.content.tables import _PASSWORD_FIELD
+from site2cli.discovery.analyzer import _normalize_path
 from site2cli.discovery.spec_generator import make_unique_operation_ids
 from site2cli.har import _SECRET_NAME
-from site2cli.models import CaptureStats, EndpointInfo, SiteAction, SiteEntry, Tier
+from site2cli.models import (
+    CaptureStats,
+    EndpointInfo,
+    ParameterInfo,
+    SiteAction,
+    SiteEntry,
+    Tier,
+    WorkflowStep,
+)
 from site2cli.outcome import Outcome
 from site2cli.registry import site_key
 from site2cli.tiers.cached_workflow import WorkflowRecorder, fill_exactly, save_workflow
@@ -93,6 +104,8 @@ class InteractiveSession:
     _options: dict[int, list[A11yNode]] = field(default_factory=dict)  # listbox index -> options
     _posts_reported: int = 0
     _steps: int = 0  # clicks confirmed as writes so far: a form POST belongs to the last one
+    _write_clicks: dict[int, WorkflowStep] = field(default_factory=dict)  # ... -> its saved step
+    _landed: dict[int, str] = field(default_factory=dict)  # ... -> the path it navigated to
     _before: str = ""  # the page the current step was performed on
     _page_html: str | None = None  # ... as read over HTTP before a confirmed click
     _password_names: set[str] = field(default_factory=set)
@@ -341,8 +354,13 @@ class InteractiveSession:
                     # this one did. Upgrade: record the label's selector instead.
                     self.trace.unsupported("a switch toggled through its label")
                 else:
+                    recorded = len(self.trace.steps)
                     self.trace.add("click", info=info, description=_label(node), resolve=True)
+                    if may_write and len(self.trace.steps) > recorded:
+                        self._write_clicks[self._steps] = self.trace.steps[-1]
                 await self._after(page, f"Clicking {_label(node)}")
+                if may_write and self._navigated:
+                    self._landed[self._steps] = unquote(urlsplit(page.url).path)
         finally:
             self._confirmed_write = False
 
@@ -716,14 +734,13 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
     if reason:
         say(f"Steps not saved as a workflow: {escape(reason)}.")
         return
-    # ponytail: typed values are replayed as typed; turning one into an argument
-    # (WorkflowRecorder.parameterize) needs a prompt for which value is which.
     recorder = WorkflowRecorder()
     for step in trace.steps:
         recorder.add_step(step)
     workflow = recorder.build(domain, name)
     workflow.may_write = any(step.may_write for step in workflow.steps)
-    workflow.expect_path = session.final_path
+    workflow.parameters, path = _parameterize(session)
+    workflow.expect_path = session.final_path and path(session.final_path)
     save_workflow(workflow, get_config().workflows_dir)
     registry.save_workflow(workflow)
     if existing:
@@ -739,9 +756,93 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
         registry.add_site(site.model_copy(update={"actions": [added]}))
     say(
         f"Saved {len(workflow.steps)} steps as workflow {workflow.id}"
-        + (" [yellow](may write)[/yellow]" if workflow.may_write else "")
-        + f"  [dim]run: site2cli run {escape(domain)} {escape(name)}[/dim]"
+        + (" [yellow](may write: runs only with --submit)[/yellow]" if workflow.may_write else "")
+        + f"  [dim]run: site2cli run {escape(domain)} {escape(name)}"
+        + escape("".join(f" {p.name}=<value>" for p in workflow.parameters))
+        + f"{' --submit' * workflow.may_write}[/dim]"
     )
+    if workflow.parameters:
+        say(
+            "  Arguments, each optional, with the value of this session as its default: "
+            + escape(", ".join(f"{p.name}={p.example}" for p in workflow.parameters))
+        )
+    waits = [step.expect for step in workflow.steps if step.expect]
+    if waits:
+        say(f"  A replay fails unless it sees: {escape('; '.join(waits))}")
+    elif workflow.may_write:
+        say(
+            "  [yellow]No form POST or navigation was seen after a confirmed click: a replay"
+            " cannot tell whether such a click saved anything.[/yellow]"
+        )
+
+
+def _parameterize(
+    session: InteractiveSession,
+) -> tuple[list[ParameterInfo], Callable[[str], str]]:
+    """Turn what the session typed and the record it opened into arguments (issue #138).
+
+    Changes the trace's steps in place and returns the parameters, each with
+    the session's value as its default (``example``), and the function that
+    templates a path the same way.
+
+    * An id segment of a navigated URL's path (a number, a UUID) is named after
+      the word before it, as a captured form action names it (``id_name``):
+      ``/edit/id/237/`` -> ``id``, ``/page_id/3/`` -> ``page_id``.
+    * The value of a ``fill`` is named after its field: the last non-numeric
+      bracketed part of the name attribute, else the name, else a stable id
+      (``product[price]`` -> ``price``); ``value`` when the field has neither.
+    * Names are made unique with ``_2``, ``_3``.
+    * A confirmed click gets the form POST it caused (the last one, a pre-check
+      left out), else the path it navigated to, as ``expect``; in it a known id
+      is ``{name}`` and any other id segment ``{}``.
+    """
+    # ponytail: an id in a query string stays literal, and so does the value of
+    # a `select`. The same id value after the same word is one argument, so two
+    # records of one kind opened in one session need different ids to be told
+    # apart. A click whose write was a JSON or file-upload POST gets no expect.
+    ids: dict[tuple[str, str], str] = {}
+    parameters: list[ParameterInfo] = []
+
+    def add(base: str, default: str) -> str:
+        name, n = base, 1
+        while any(p.name == name for p in parameters):
+            n += 1
+            name = f"{base}_{n}"
+        parameters.append(ParameterInfo(name=name, location="body", example=default))
+        return name
+
+    def path(text: str, new: bool = False) -> str:
+        parts = _SLASH.split(text)
+        out = list(parts)
+        for i, part in enumerate(parts):
+            if _normalize_path(f"/{part}") != "/{id}":
+                continue
+            key = (id_name("".join(parts[:i])), part)
+            if key not in ids and new:
+                ids[key] = add(key[0], part)
+            out[i] = "{" + ids.get(key, "") + "}"
+        return "".join(out)
+
+    trace = session.trace
+    for step in trace.steps:
+        if step.action == "navigate" and step.value:
+            url = urlsplit(step.value)
+            step.value = url._replace(path=path(url.path, new=True)).geturl()
+        elif step.action == "fill" and step.value is not None:
+            field_name = trace.fields.get(id(step), "")
+            inner = [p for p in re.findall(r"\[([^\]]*)\]", field_name) if p and not p.isdigit()]
+            base = re.sub(r"\W+", "_", inner[-1] if inner else field_name.split("[")[0])
+            step.value = "{" + add(base.strip("_") or "value", step.value) + "}"
+            step.parameterized = True
+    checks = prechecks(session.form_posts)
+    posts = [p for i, p in enumerate(session.form_posts) if i not in checks]
+    for number, step in session._write_clicks.items():
+        mine = [p for p in posts if p.step == number]
+        if mine:
+            step.expect = "POST " + path(unquote(urlsplit(mine[-1].url).path))
+        elif number in session._landed:
+            step.expect = "GET " + path(session._landed[number])
+    return parameters, path
 
 
 async def _read_page(site: SiteEntry, url: str) -> dict:

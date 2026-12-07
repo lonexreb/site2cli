@@ -1,0 +1,389 @@
+"""A workflow saved by `discover --interactive` runs on another record (issue #138).
+
+The fixture is a shop admin's product page as a script builds it: the inputs get
+a new id on every load, and Save first checks the form by fetch and only then
+posts it, after a pause the test controls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import tempfile
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import pytest
+from typer.testing import CliRunner
+
+from site2cli.cli import app
+from site2cli.config import extra_headers, get_config, reset_config
+from site2cli.models import (
+    OrchestrationPipeline,
+    OrchestrationStep,
+    ParameterInfo,
+    RecordedWorkflow,
+    SiteAction,
+    SiteEntry,
+    Tier,
+    WorkflowStep,
+)
+from site2cli.orchestration.orchestrator import Orchestrator
+from site2cli.registry import SiteRegistry, site_key
+from site2cli.router import Router
+from site2cli.tiers import cached_workflow
+from site2cli.tiers.cached_workflow import load_workflow, save_workflow
+from site2cli.tiers.step_cache import StepTrace
+
+EDIT = """<html><head><title>Product</title></head><body><div id="root"></div>
+<button id="save-button" type="button">Save</button><script>
+const rec = %s;
+const rid = () => 'F0O' + Array.from({length: 3},
+  () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join('') + '8T';
+const form = document.createElement('form');
+form.method = 'post';
+form.action = `/admin/product/save/id/${rec.id}/set/${rec.set}/back/edit`;
+for (const [field, label] of [['name', 'Name'], ['price', 'Price']]) {
+  const input = document.createElement('input');
+  input.id = rid(); input.name = `product[${field}]`; input.value = rec[field];
+  input.setAttribute('aria-label', label);
+  form.appendChild(input);
+}
+document.getElementById('root').appendChild(form);
+fetch('/api/attributes');
+document.getElementById('save-button').onclick = async () => {
+  const body = new URLSearchParams(new FormData(form));
+  const answer = await fetch(`/admin/product/validate/id/${rec.id}/set/${rec.set}/`,
+    {method: 'POST', body});
+  if ((await answer.json()).error) { document.title = 'Invalid'; return; }
+  setTimeout(() => form.submit(), rec.pause);
+};
+</script></body></html>"""
+
+# Two boxes share a name and have generated ids; the third has nothing a replay could use.
+TWINS = """<html><body>
+<input id="A1B2C3" name="qty" aria-label="First quantity">
+<input id="D4E5F6" name="qty" aria-label="Second quantity">
+<div><div><div><div><div><input id="G7H8J9"><input id="K1L2M3"></div></div></div></div></div>
+</body></html>"""
+
+
+class _Shop(BaseHTTPRequestHandler):
+    products: dict[str, dict[str, str]] = {}
+    saves: list[str] = []
+    validations: list[str] = []
+    pause = 100  # ms between the answered check and the form POST
+
+    def _send(self, body: str, kind: str = "text/html") -> None:
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parts = self.path.split("/")
+        if self.path == "/twins":
+            self._send(TWINS)
+        elif self.path == "/api/attributes":
+            self._send(json.dumps({"attributes": [{"code": "price"}]}), "application/json")
+        elif self.path.startswith("/admin/product/edit/id/") and parts[5] in self.products:
+            record = {"id": parts[5], "pause": type(self).pause, **self.products[parts[5]]}
+            self._send(EDIT % json.dumps(record))
+        else:
+            self._send("<html><body>Shop</body></html>")
+
+    def do_POST(self) -> None:  # noqa: N802
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        fields = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
+        parts = self.path.split("/")
+        if parts[3] == "validate":
+            type(self).validations.append(parts[5])
+            price = fields.get("product[price]", "")
+            self._send(json.dumps({"error": not price.replace(".", "").isdigit()}), "text/json")
+            return
+        record = self.products[parts[5]]
+        record["name"], record["price"] = fields["product[name]"], fields["product[price]"]
+        type(self).saves.append(parts[5])
+        self.send_response(302)
+        self.send_header("Location", f"/admin/product/edit/id/{parts[5]}/set/{parts[7]}/back/edit/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+@pytest.fixture
+def base_url() -> Iterator[str]:
+    _Shop.products = {
+        "237": {"set": "9", "name": "Sweatshirt", "price": "60.00"},
+        "872": {"set": "10", "name": "Yoga Pant", "price": "45.00"},
+    }
+    _Shop.saves, _Shop.validations, _Shop.pause = [], [], 100
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.fixture(autouse=True)
+def data_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    path = Path(tempfile.mkdtemp(prefix="s2c"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(path))
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)  # nothing here uses an LLM
+    reset_config()
+    yield path
+    extra_headers.set({})
+    reset_config()
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def chromium() -> None:
+    async def launch() -> None:
+        from playwright.async_api import async_playwright
+
+        async with async_playwright() as pw:
+            await (await pw.chromium.launch()).close()
+
+    try:
+        asyncio.run(launch())
+    except Exception as exc:  # package or browser binary missing
+        pytest.skip(f"Chromium not available: {type(exc).__name__}")
+
+
+def _registry() -> SiteRegistry:
+    return SiteRegistry(get_config().db_path)
+
+
+def _record(base_url: str, data_dir: Path) -> tuple[RecordedWorkflow, str]:
+    """A person sets product 237's price and saves; the steps are kept as `set_price`."""
+    script = data_dir / "commands.txt"
+    # [1] Name, [2] Price, [3] Save. Then: no write action, the workflow's name, save it.
+    script.write_text("fill 2 62.10\n3\ny\ndone\nn\nset_price\ny\n")
+    url = f"{base_url}/admin/product/edit/id/237/"
+    result = CliRunner().invoke(
+        app, ["discover", url, "--interactive", "--commands", str(script), "--no-enhance"]
+    )
+    assert result.exit_code == 0, result.output
+    assert _Shop.saves == ["237"] and _Shop.products["237"]["price"] == "62.10", result.output
+    files = list(get_config().workflows_dir.glob("*.json"))
+    assert len(files) == 1, result.output
+    return load_workflow(files[0]), result.output
+
+
+def _saved_by_hand(base_url: str, *, expect: bool = True, may_write: bool = True) -> str:
+    """The workflow as a fixed session saves it, registered without a browser."""
+    click = WorkflowStep(action="click", selector="#save-button", may_write=may_write)
+    if expect:
+        click.expect = "POST /admin/product/save/id/{id}/set/{}/back/edit"
+    workflow = RecordedWorkflow(
+        id="wf-set-price",
+        site_domain=site_key(base_url),
+        action_name="set_price",
+        steps=[
+            WorkflowStep(action="navigate", value=base_url + "/admin/product/edit/id/{id}/"),
+            WorkflowStep(
+                action="fill",
+                selector='input[name="product[price]"]',
+                value="{price}",
+                parameterized=True,
+            ),
+            click,
+        ],
+        parameters=[
+            ParameterInfo(name="id", location="body", example="237"),
+            ParameterInfo(name="price", location="body", example="62.10"),
+        ],
+        may_write=may_write,
+    )
+    save_workflow(workflow, get_config().workflows_dir)
+    action = SiteAction(name="set_price", tier=Tier.WORKFLOW, workflow_id=workflow.id)
+    site = workflow.site_domain
+    _registry().add_site(SiteEntry(domain=site, base_url=base_url, actions=[action]))
+    return site
+
+
+def _run(site: str, params: dict, **options: bool) -> dict:
+    return asyncio.run(Router(_registry()).execute(site, "set_price", params, **options))
+
+
+def _no_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    def opened(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a browser was opened")
+
+    monkeypatch.setattr("site2cli.browser.context.create_browser_context", opened)
+
+
+# --- 1. selectors ---------------------------------------------------------------
+
+
+def test_saved_fill_uses_the_name_not_the_per_load_id(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    workflow, out = _record(base_url, data_dir)
+    fill, click = workflow.steps[1], workflow.steps[2]
+    assert fill.selector == 'input[name="product[price]"]', out
+    assert click.selector == "#save-button"  # an id written by hand is still used
+
+
+def test_selector_that_is_not_unique_falls_back_and_none_refuses_the_step(
+    base_url: str, chromium: None
+) -> None:
+    async def inspect() -> tuple[StepTrace, list[list[str]]]:
+        from playwright.async_api import async_playwright
+
+        trace, kinds = StepTrace(), []
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            page = await browser.new_page()
+            await page.goto(base_url + "/twins")
+            for box in ("#A1B2C3", "#G7H8J9"):
+                info = await trace.inspect(page.locator(box))
+                kinds.append([c["kind"] for c in info["candidates"]])
+                trace.add("fill", info=info, value="3", description=box, resolve=True)
+            await browser.close()
+        return trace, kinds
+
+    trace, kinds = asyncio.run(inspect())
+    # Neither the generated id nor the shared name: the label is the first unique one.
+    assert kinds == [["label", "path"], []]
+    assert [step.selector for step in trace.steps] == ['input[aria-label="First quantity"]']
+    assert "no stable selector" in trace.problems[0]
+
+
+# --- 2. parameters --------------------------------------------------------------
+
+
+def test_typed_value_and_record_id_are_saved_as_arguments(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    workflow, out = _record(base_url, data_dir)
+    assert workflow.steps[0].value == base_url + "/admin/product/edit/id/{id}/"
+    assert (workflow.steps[1].value, workflow.steps[1].parameterized) == ("{price}", True)
+    assert [(p.name, p.example, p.required) for p in workflow.parameters] == [
+        ("id", "237", False),
+        ("price", "62.10", False),
+    ]
+    assert "set_price id=<value> price=<value> --submit" in out.replace("\n", "")
+    assert "id=237, price=62.10" in out
+
+
+def test_unknown_argument_is_rejected_and_the_output_names_what_was_used(
+    base_url: str, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    site = _saved_by_hand(base_url)
+    with monkeypatch.context() as patched:
+        _no_browser(patched)
+        refused = _run(site, {"id": "872", "cost": "51.00"}, confirm_submit=True)
+    assert refused["invalid_arguments"] and "Unknown argument(s): cost" in refused["error"]
+    assert refused["known_arguments"] == ["id", "price"] and _Shop.validations == []
+
+    result = _run(site, {"id": "872", "price": "51.00"}, confirm_submit=True)
+    assert result["arguments"] == {"id": "872", "price": "51.00"}, result
+    assert _Shop.products["872"] == {"set": "10", "name": "Yoga Pant", "price": "51.00"}
+    assert _Shop.products["237"]["price"] == "60.00"
+
+    # Nothing given: the record and value of the recording, and the result says so.
+    assert _run(site, {}, confirm_submit=True)["arguments"] == {"id": "237", "price": "62.10"}
+    assert _Shop.saves == ["872", "237"]
+
+
+def test_slot_without_a_value_is_missing_not_typed_literally(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A workflow edited by hand: slots in the steps, no parameters declared.
+    site = _saved_by_hand(base_url)
+    path = get_config().workflows_dir / "wf-set-price.json"
+    workflow = load_workflow(path)
+    workflow.parameters = []
+    save_workflow(workflow, get_config().workflows_dir)
+    _no_browser(monkeypatch)
+    refused = _run(site, {"id": "872"}, confirm_submit=True)
+    assert "Missing argument(s): price" in refused["error"] and refused["invalid_arguments"]
+
+
+# --- 3. no success without the save ---------------------------------------------
+
+
+def test_replay_waits_for_the_save_the_session_saw(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    workflow, out = _record(base_url, data_dir)
+    # The save's own path, the record as an argument, the attribute set as "any".
+    assert workflow.steps[2].expect == "POST /admin/product/save/id/{id}/set/{}/back/edit", out
+    _Shop.pause = 1500  # the form is posted well after the network went quiet
+
+    result = _run(site_key(base_url), {"id": "872", "price": "51.00"}, confirm_submit=True)
+
+    assert result.get("outcome", "success") == "success", result
+    assert result["results"][2]["saw"] == "POST /admin/product/save/id/872/set/10/back/edit"
+    assert _Shop.saves == ["237", "872"] and _Shop.products["872"]["price"] == "51.00"
+    assert _Shop.products["872"]["name"] == "Yoga Pant"  # one field changed, on that record
+
+
+def test_click_without_its_save_fails_and_is_not_retried(
+    base_url: str, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    site = _saved_by_hand(base_url)
+    monkeypatch.setattr(cached_workflow, "SAVE_WAIT_MS", 2000)
+
+    # The page's own check refuses the value, so it never posts the form.
+    result = _run(site, {"id": "872", "price": "free"}, confirm_submit=True)
+
+    assert _Shop.validations == ["872"] and _Shop.saves == []
+    assert result["outcome"] == "failed" and result["requires_review"] is True, result
+    assert result["results"][2]["success"] is False
+    assert "POST /admin/product/save/id/872/set/{}/back/edit" in result["error"]
+    assert "fallbacks" not in result  # one attempt: no other tier, no second click
+
+
+# --- 4. one write rule ----------------------------------------------------------
+
+
+def test_workflow_that_may_write_runs_only_with_submit(
+    base_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _saved_by_hand(base_url)
+    _no_browser(monkeypatch)
+
+    # The MCP server and `serve` call the router exactly like this.
+    refused = _run(site, {"id": "872", "price": "51.00"})
+    assert refused["confirmation_required"] and "--submit" in refused["error"]
+    assert refused["dispatched"] is False
+
+    # A pipeline step goes through the same router and is refused the same way.
+    step = OrchestrationStep(
+        step_id="s", domain=site, action="set_price", params={"price": "51.00"}, retries=2
+    )
+    piped = asyncio.run(
+        Orchestrator(Router(_registry())).execute(
+            OrchestrationPipeline(id="p", name="p", steps=[step])
+        )
+    )
+    assert not piped.success and "--submit" in piped.step_results[0].error
+
+    cli = CliRunner().invoke(app, ["run", site, "set_price", "price=51.00"])
+    assert cli.exit_code == 1 and "--submit" in cli.output
+    assert _Shop.validations == [] and _Shop.saves == []
+
+
+def test_submit_flag_reaches_a_workflow_and_a_read_only_one_needs_none(
+    base_url: str, chromium: None
+) -> None:
+    site = _saved_by_hand(base_url)
+    cli = CliRunner().invoke(app, ["run", site, "set_price", "id=872", "price=7.50", "--submit"])
+    assert cli.exit_code == 0, cli.output
+    assert _Shop.products["872"]["price"] == "7.50"
+
+    # Steps that only read (here: marked so) replay as before, with no flag.
+    _saved_by_hand(base_url, may_write=False)
+    assert "outcome" not in _run(site, {"id": "237", "price": "1.00"})
+    assert _Shop.saves == ["872", "237"]

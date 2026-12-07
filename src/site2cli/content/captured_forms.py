@@ -357,6 +357,14 @@ def hidden_inputs(html: str, target: str = "", page: str = "") -> dict[str, list
     }
 
 
+def id_name(before: str) -> str:
+    """The argument an id is named after: the last word of the text before it
+    (``/edit/id/`` -> ``id``, ``/page_id/`` -> ``page_id``, ``/product/`` -> ``product_id``)."""
+    words = _WORD.findall(before)
+    base = words[-1] if words else "id"
+    return base if base.lower().endswith("id") else f"{base}_id"
+
+
 def build(
     posts: list[FormPost], hidden: dict[str, list[str] | None], secrets: Iterable[str] = ()
 ) -> tuple[dict, list[ParameterInfo], str]:
@@ -394,9 +402,7 @@ def build(
 
     def parameter(pair: tuple[str, ...], before: str) -> str:
         if pair not in named:
-            words = _WORD.findall(before)
-            base = words[-1] if words else "id"
-            base = base if base.lower().endswith("id") else f"{base}_id"
+            base = id_name(before)
             name, n = base, 1
             while name in taken:
                 n += 1
