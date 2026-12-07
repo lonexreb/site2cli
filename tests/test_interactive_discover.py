@@ -70,6 +70,11 @@ TOGGLES = """<html><head><title>Rule</title><style>
 <label for="b"></label></div>
 <div class="sw"><input type="checkbox" id="c" name="lone" value="1" aria-label="Lone"></div>
 <button type="submit">Save</button></form></body></html>"""
+SLOW_TOGGLE = """<html><head><title>Rule</title><style>
+#a { position: absolute; left: -9999px; }</style></head><body>
+<input type="checkbox" id="a" aria-label="Active"
+  onchange="location.href = '/toggled?on=' + this.checked"><label for="a">Active</label>
+</body></html>"""
 
 
 class _Site(BaseHTTPRequestHandler):
@@ -91,6 +96,13 @@ class _Site(BaseHTTPRequestHandler):
             self._send(json.dumps({"results": [{"name": "widget"}]}), "application/json")
         elif url.path == "/api/items":
             self._send(json.dumps({"items": [{"id": 1}]}), "application/json")
+        elif url.path == "/toggled":
+            # The switch's change handler navigates here, slowly.
+            type(self).queries.append(parse_qs(url.query).get("on", [""])[0])
+            time.sleep(2.6)
+            self._send("<html><body>Saved</body></html>", "text/html")
+        elif url.path == "/slow-toggle":
+            self._send(SLOW_TOGGLE, "text/html")
         elif url.path == "/toggles":
             self._send(TOGGLES, "text/html")
         elif url.path == "/product":
@@ -327,6 +339,16 @@ def test_switch_drawn_as_a_hidden_checkbox_under_its_label_is_toggled(
     assert out.count("Clicked its label") == 2 and out.count("Set directly") == 1, out
     assert out.count("Now on.") == 2 and out.count("Now off.") == 1, out
     assert "a switch toggled through its label" in out  # not saved as replayable steps
+
+
+def test_switch_whose_change_starts_a_slow_navigation_is_toggled_once(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # The label click lands, and the page then navigates for longer than the click
+    # waits: that is no reason to click again, which would switch it back.
+    code, out = _session(f"{base_url}/slow-toggle", data_dir, "1", "y", "done", "n", "n")
+    assert _Site.queries == ["true"], out
+    assert "Clicked its label" in out and "Not performed" not in out, out
 
 
 def test_prompt_is_read_on_a_daemon_thread() -> None:

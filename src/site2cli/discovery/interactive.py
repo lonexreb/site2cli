@@ -90,6 +90,7 @@ class InteractiveSession:
     _posts_reported: int = 0
     _steps: int = 0  # clicks confirmed as writes so far: a form POST belongs to the last one
     _before: str = ""  # the page the current step was performed on
+    _page_html: str | None = None  # ... as read over HTTP before a confirmed click
     _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
     _offset: int = 0
@@ -240,6 +241,7 @@ class InteractiveSession:
                     xhr=xhr,
                     requested_with=xhr and "x-requested-with" in request.headers,
                     step=self._steps,
+                    page_html=self._page_html,
                 )
             )
         except Exception:
@@ -290,6 +292,9 @@ class InteractiveSession:
         ):
             self._say("Not clicked.")
             return
+        # Read before the step: a form that can be submitted once (ship an order)
+        # is gone from its page afterwards, and registration needs that page (#127).
+        self._page_html = await _read_before(page.url) if may_write else None
         self._confirmed_write = may_write
         self._steps += may_write
         said: list[str] = []
@@ -576,33 +581,50 @@ async def _click(locator: Locator, info: dict | None) -> str:
     if not info or info["tag"] != "input" or info["type"] not in ("checkbox", "radio"):
         await locator.click(timeout=5000)
         return ""
+    from playwright.async_api import Error as PlaywrightError
     from playwright.async_api import TimeoutError as PlaywrightTimeout
 
+    async def checked() -> bool | None:
+        """The box's state, or ``None`` when the page is moving on and it cannot be read."""
+        try:
+            return await locator.is_checked(timeout=1000)
+        except PlaywrightError:
+            return None
+
+    def told(done: str, now: bool | None) -> str:
+        if now is None:
+            return f"{done} The page moved on before its state could be read."
+        state = "on" if now else "off"
+        return f"{done} Now {state}." if now != before else f"{done} Its state did not change."
+
     before = await locator.is_checked()
+    # no_wait_after: a click then returns once it is dispatched, so a timeout means
+    # it never landed. Waiting for a navigation the click starts would time out
+    # after the click, and a second try would switch the box back.
     try:
         # ponytail: 2 s, not 5: a slow but clickable box then takes the label path,
         # which does the same thing.
-        await locator.click(timeout=2000)
+        await locator.click(timeout=2000, no_wait_after=True)
         return ""
     except PlaywrightTimeout:
-        if await locator.is_checked() != before:
-            return ""
+        now = await checked()
+        if now != before:  # it landed after all, or the page is leaving: no second try
+            return told("Clicked.", now)
     labels = await locator.evaluate_handle("el => [...(el.labels || [])]")
-    done = ""
     for handle in (await labels.get_properties()).values():
-        label = handle.as_element()
         try:
-            await label.click(timeout=2000)
+            await handle.as_element().click(timeout=2000, no_wait_after=True)
         except PlaywrightTimeout:
-            continue
-        done = "Clicked its label: the box itself is hidden or covered."
-        break
-    if not done:
-        await locator.evaluate("el => el.click()")
-        done = "Set directly: the box is hidden or covered and has no label to click."
-    now = await locator.is_checked()
-    state = "on" if now else "off"
-    return f"{done} Now {state}." if now != before else f"{done} Its state did not change."
+            now = await checked()
+            if now == before:
+                continue
+        else:
+            now = await checked()
+        return told("Clicked its label: the box itself is hidden or covered.", now)
+    await locator.evaluate("el => el.click()", timeout=2000)
+    return told(
+        "Set directly: the box is hidden or covered and has no label to click.", await checked()
+    )
 
 
 def _label(node: A11yNode) -> str:
@@ -669,6 +691,43 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
     )
 
 
+async def _read_page(site: SiteEntry, url: str) -> dict:
+    """The page at ``url`` as a run will read it: one GET over HTTP, nothing submitted."""
+    from site2cli.tiers.direct_api import DirectAPIExecutor
+
+    reads = EndpointInfo(
+        method="GET",
+        path_pattern=_relative(url),
+        response_content_type="text/html",
+        html_page={},
+    )
+    return await DirectAPIExecutor()._execute_http(site, reads, {})
+
+
+async def _read_before(url: str) -> str | None:
+    """The page a confirmed click is about to act on, read over HTTP, or ``None``."""
+    # ponytail: not the browser's DOM, although it is at hand: a run reads the page
+    # over HTTP, so registration judges page-held fields by what HTTP returns. This
+    # costs one extra GET of the page per confirmed click, at most 10 s; a page
+    # whose GET itself changes something is not expected. Upgrade: reuse the
+    # browser's own document response when it was a plain GET of this URL.
+    from site2cli.registry import SiteRegistry
+
+    domain = site_key(url)
+    try:
+        site = SiteRegistry(get_config().db_path).get_site(domain)
+        if site is None or site.domain != domain:
+            parts = urlsplit(url)
+            site = SiteEntry(domain=domain, base_url=f"{parts.scheme}://{parts.netloc}")
+        got = await asyncio.wait_for(_read_page(site, url), timeout=10)
+    except Exception:
+        return None  # registration then reads the page afterwards, as before
+    html = got["data"].get("text") if isinstance(got.get("data"), dict) else None
+    if got.get("outcome") != Outcome.SUCCESS.value or not isinstance(html, str):
+        return None
+    return None if _PASSWORD_FIELD.search(html) else html
+
+
 async def register_form_post(
     registry: SiteRegistry,
     domain: str,
@@ -687,9 +746,12 @@ async def register_form_post(
 
     The form's page is fetched once over HTTP, the way a run will read it (a
     GET; nothing is submitted), to learn which posted fields it holds as hidden
-    inputs. Returns the action and a note, or ``None`` and why not.
+    inputs. The copy read before the step (``FormPost.page_html``) is preferred
+    for that, being what the submitted form held, and is all there is when the
+    page no longer serves the form after the step (issue #127). Returns the
+    action and a note, or ``None`` and why not.
     """
-    from site2cli.tiers.direct_api import DirectAPIExecutor, _origin
+    from site2cli.tiers.direct_api import _origin
 
     for post in posts:
         for url in (post.page, post.url):
@@ -705,19 +767,16 @@ async def register_form_post(
         site = SiteEntry(
             domain=domain, base_url=base_url, description=f"Auto-discovered API for {domain}"
         )
-    reads = EndpointInfo(
-        method="GET",
-        path_pattern=_relative(posts[0].page),
-        response_content_type="text/html",
-        html_page={},
-    )
-    got = await DirectAPIExecutor()._execute_http(site, reads, {})
-    if got.get("outcome") != Outcome.SUCCESS.value:
+    before = posts[0].page_html
+    got = await _read_page(site, posts[0].page)
+    if got.get("outcome") != Outcome.SUCCESS.value and before is None:
         return None, (
             "Not registered: the form's page could not be read over HTTP"
             f" ({got.get('outcome')}: {got.get('error')})"
         )
     html = got["data"].get("text") if isinstance(got.get("data"), dict) else None
+    if got.get("outcome") != Outcome.SUCCESS.value:
+        html = before  # the page is gone since the step ran: judged by the copy before it
     if not isinstance(html, str):
         return None, "Not registered: over HTTP the form's page came back without a page."
     if _PASSWORD_FIELD.search(html):
@@ -726,7 +785,7 @@ async def register_form_post(
             "Not registered: over HTTP the form's page has a password field, so it looks like"
             " a login page (are this site's cookies stored? see: site2cli auth)"
         )
-    held = hidden_inputs(html, posts[0].url, posts[0].page)
+    held = hidden_inputs(html if before is None else before, posts[0].url, posts[0].page)
     captured, parameters, error = build(posts, held, secrets)
     if error:
         return None, f"Not registered: {error}."

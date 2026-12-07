@@ -403,6 +403,26 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   number counts; all of the record's members are sent, as a browser would post them, so
   shipping one line item of several means passing 0 for the others. Local fixture only, not
   re-run on the admin.
+  The first try on the admin never reached that rule: registration failed with "the form's
+  page could not be read over HTTP (Unfollowed redirect (HTTP 302))". Registration read the
+  form's page after the step, and the step had shipped the order: a fully shipped order no
+  longer serves its new-shipment form. A step that can run once destroys the evidence its own
+  registration needs. Now the page is read over HTTP (one GET, as a run reads it, at most
+  10 s) just before every click confirmed as a possible write, and kept with the form POST;
+  registration prefers that copy for deciding page-held hidden fields (it is what the
+  submitted form held) and falls back on it when the read afterwards fails. The read
+  afterwards is still made: a login page there still refuses. With neither read, the old
+  refusal. Not the browser's DOM: a run sees only what HTTP returns. Cost: one extra GET of
+  the page per confirmed click. Fixture with real Chromium; not yet re-run on the admin.
+  Review then asked which numbers are a record's. Not "the last segment": a credit memo
+  posts `creditmemo[items][1561][qty]`. The rule: the family is swapped only when the
+  record's form holds none of the captured numbers of that family. If it holds one
+  (`tracking[1]` held, `tracking[2]` not), the numbers are rows the page counts alike on
+  every record, and the missing row is refused as before. A value given for a captured name
+  is never moved to another name; the record's own row gets a value only when the caller
+  names that row, else its own current value. What remains a guess: a record whose form
+  holds only `tracking[3]` gets that row sent with its own value in place of captured rows
+  1 and 2, and `record_fields` says so.
 - A switch is a checkbox nobody can click (#127). The admin draws "Active" as a checkbox that
   is clipped or moved off-screen, with a styled label on top; the accessibility tree lists the
   checkbox, and a click on it waits until it times out: the label intercepts the pointer, or
@@ -413,6 +433,12 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   done and whether the state changed, and such a step is not saved as a replayable workflow.
   A switch built without any input (a div with a click handler) was never affected. Fixture
   with real Chromium only.
+  A timeout does not mean "not clicked": Playwright's click also waits for a navigation the
+  click starts, so a switch whose change handler navigates slowly timed out after it had
+  been toggled, and the next fallback then hung on the leaving page (a second click would
+  have switched it back). These clicks now return once dispatched (`no_wait_after`), the
+  state is read with a short bound after any timeout, and a changed or unreadable state ends
+  the step with what is known instead of another try.
 
 ## Process notes
 
