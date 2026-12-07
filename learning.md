@@ -331,6 +331,18 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   help" hid "Required"): whole messages only. Reading more from the page means every new
   source needs the same question the first one got: is this the form, the page, the message?
   Tested on the local fixture only.
+- One click can send two form POSTs, and the first may not be the write (#127). A product
+  Save on the shop admin posts the form by XHR to `/validate/` and then navigates with the
+  real POST to `/save/`; both were offered at `done`, validate first, so one `y` registered
+  the check and lost the save. Rule: within one confirmed step, a fetch/XHR POST whose field
+  names all appear in a later POST to another path is a pre-check: said once, not offered.
+  A navigating POST is offered before an XHR one. The step line now counts form POSTs
+  ("caused 0 API call(s) and 1 form POST") instead of contradicting the line under it, and
+  counts an API call when its response arrives: CI once said 0 because the page navigated
+  before the body read finished within the wait (not reproduced locally; shown with a stand-in).
+  Not done: a pre-check that answers JSON is still a captured API call, so it is still
+  registered as a plain POST action; a site that really saves twice (XHR, then the same
+  fields elsewhere) loses the first offer. Tested on a local fixture only.
 
 ## Process notes
 

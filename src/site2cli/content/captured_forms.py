@@ -134,7 +134,26 @@ def group_posts(posts: list[FormPost]) -> list[list[FormPost]]:
     groups: dict[tuple, list[FormPost]] = {}
     for post in posts:
         groups.setdefault(_shape(post), []).append(post)
-    return list(groups.values())
+    # A group holding a navigating POST is offered before one sent only by fetch/XHR
+    # (the sort is stable).
+    return sorted(groups.values(), key=lambda group: all(post.xhr for post in group))
+
+
+def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:
+    """The later POST of the same step that `post` only checked for (a validation
+    XHR sent before the real save), or None: `post` is then a write of its own."""
+    # ponytail: a pre-check is a fetch/XHR POST whose field names all appear in a
+    # later POST of the same step to another path (the later one may add a form
+    # key). A site that saves by XHR and then posts the same fields elsewhere
+    # would lose the first. Upgrade: compare the responses, or ask the user.
+    names = {name for name, _ in post.pairs}
+    if not post.xhr or not names:
+        return None
+    path = urlsplit(post.url).path
+    for other in later:
+        if urlsplit(other.url).path != path and names <= {name for name, _ in other.pairs}:
+            return other
+    return None
 
 
 class _Hidden(HTMLParser):

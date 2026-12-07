@@ -40,6 +40,7 @@ from site2cli.content.captured_forms import (
     hidden_inputs,
     literal_ids,
     parse_multipart,
+    precheck_of,
 )
 from site2cli.content.tables import _PASSWORD_FIELD
 from site2cli.discovery.spec_generator import make_unique_operation_ids
@@ -91,6 +92,8 @@ class InteractiveSession:
     _items: list[A11yNode] = field(default_factory=list)
     _offset: int = 0
     _reported: int = 0
+    _kept_reported: int = 0  # responses counted in a step line so far
+    _unread: int = 0  # ... of which the body had not been read at the last report
 
     def _say(self, text: str) -> None:
         text = self._clean(text)
@@ -375,19 +378,47 @@ class InteractiveSession:
                 break
         new = self.capture.exchanges[self._reported :]
         self._reported = len(self.capture.exchanges)
+        # A call is counted when its response arrives, not when its body has been
+        # read: a page that navigates right after a fetch answers can leave that
+        # read unfinished past the wait above, and the line then said 0 (PR #130).
+        count = self.capture.stats.kept - self._kept_reported
+        self._kept_reported = self.capture.stats.kept
+        late = min(len(new), self._unread)  # read only now: counted with an earlier step
+        self._unread = max(self.capture.stats.kept - len(self.capture.exchanges), 0)
         calls: dict[str, int] = {}
         for ex in new:
             key = f"{ex.request.method} {urlsplit(ex.request.url).path}"  # no query: may be secret
             calls[key] = calls.get(key, 0) + 1
-        self._say(f"{escape(what)} caused {len(new)} API call(s)" + (":" if new else "."))
-        for key, count in calls.items():
-            self._say(f"  [bold]{escape(key)}[/bold]" + (f" x{count}" if count > 1 else ""))
-        for post in self.form_posts[self._posts_reported :]:
+        # The posts since the previous report are this step's: an earlier one that
+        # only checked what a later one saves is not offered (issue #127).
+        step = self.form_posts[self._posts_reported :]
+        checks = [precheck_of(post, step[i + 1 :]) for i, post in enumerate(step)]
+        self.form_posts[self._posts_reported :] = [p for p, c in zip(step, checks) if c is None]
+        offered = len(step) - len(checks) + checks.count(None)
+        self._say(
+            f"{escape(what)} caused {count} API call(s)"
+            + (f" and {offered} form POST" if offered else "")
+            + (":" if new or step or self._unread else ".")
+        )
+        for key, times in calls.items():
+            self._say(f"  [bold]{escape(key)}[/bold]" + (f" x{times}" if times > 1 else ""))
+        if late:
+            self._say(f"  [dim]({late} of these answered an earlier step)[/dim]")
+        if self._unread:
+            self._say(
+                f"  [dim]{self._unread} response(s) not read yet: named with a later step[/dim]"
+            )
+        for post, real in zip(step, checks):
             self._say(
                 f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"
                 f" ({len(post.pairs)} fields{', multipart' * post.multipart}"
-                f"{', sent by fetch/XHR' * post.xhr}):"
-                " offered as a write action at 'done'"
+                f"{', sent by fetch/XHR' * post.xhr})"
+                + (
+                    " was seen and skipped: a pre-check of the form POST to"
+                    f" {escape(urlsplit(real.url).path)}"
+                    if real
+                    else ": offered as a write action at 'done'"
+                )
             )
         self._posts_reported = len(self.form_posts)
         for path in self._multipart:

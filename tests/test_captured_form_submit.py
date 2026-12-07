@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 from site2cli.cli import _get_registry, app
 from site2cli.config import extra_headers, reset_config
+from site2cli.content.captured_forms import FormPost, group_posts
 from site2cli.models import SiteAction, Tier
 from site2cli.outcome import is_replay_safe
 from site2cli.registry import site_key
@@ -58,6 +59,16 @@ COMMENT = """<html><head><title>Order %(order)s</title></head><body>
     body: json ? JSON.stringify({comment: text})
                : new URLSearchParams({form_key: key, comment: text}),
   }).then(r => r.text()).then(t => { document.getElementById('out').textContent = t; });
+}</script></body></html>"""
+# Save first posts the fields to /validate by fetch, then submits the form to /save.
+PRECHECK = """<html><body><form id="f" method="post" action="/catalog/5/save">
+<input type="hidden" name="form_key" value="fk-static">
+<input name="name" aria-label="Name" value="Tee"><input name="price" aria-label="Price" value="9">
+<button type="button" onclick="save()">Save</button></form>
+<script>function save() {
+  const f = document.getElementById('f');
+  const body = new URLSearchParams({name: f.elements.name.value, price: f.elements.price.value});
+  fetch('/catalog/5/validate', {method: 'POST', body}).then(() => f.submit());
 }</script></body></html>"""
 LOGIN = '<html><body><form method="post"><input name="pw" type="password"></form></body></html>'
 
@@ -162,6 +173,8 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, UPLOAD_FILE)
         elif path == "/account":
             self._send(200, ACCOUNT)
+        elif parts[0] == "catalog":
+            self._send(200, PRECHECK)
         elif parts[0] == "cms":
             # The form is in the HTML only in mode "cms_html": else a script builds it.
             page = self.pages[int(parts[-1])]
@@ -219,7 +232,7 @@ class _Shop(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if self.mode == "rate_limited":
             self._send(429, "slow down", Retry_After="0")
-        elif parts[-2:] == ["comment", "json"]:
+        elif parts[-2:] == ["comment", "json"] or parts[-1] == "validate":
             self._send(200, '{"ok": true}', "application/json")
         elif parts[-2:] == ["comment", "add"]:
             sent["requested_with"] = self.headers.get("X-Requested-With")
@@ -815,6 +828,103 @@ def test_json_body_posted_by_fetch_is_named_but_not_offered(
     )
     assert "POST /orders/230/comment/json was sent by fetch/XHR with a JSON body" in out
     assert "Register the captured form POST" not in out
+
+
+def test_fetch_precheck_before_the_real_save_is_skipped_and_only_the_save_is_offered(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [1] Name  [2] Price  [3] Save: a fetch POST to /validate, then the form to /save.
+    code, out = _session(
+        f"{base_url}/catalog/5/edit", data_dir, "fill 1 Cap", "3", "y", "done", "y"
+    )
+    assert code == 0, out
+    assert [p["path"] for p in _Shop.posts] == ["/catalog/5/validate", "/catalog/5/save"]
+    flat = " ".join(out.split())
+    # Counted when the response arrives: the page navigates at once, so whether the
+    # body read finishes within the step's wait is a matter of timing.
+    assert 'Clicking button "Save" caused 1 API call(s) and 1 form POST:' in flat
+    assert (
+        "Form POST /catalog/5/validate (2 fields, sent by fetch/XHR) was seen and skipped:"
+        " a pre-check of the form POST to /catalog/5/save" in flat
+    )
+    assert flat.count("Register the captured form POST") == 1
+    assert "Register the captured form POST /catalog/5/save" in flat
+    actions = _get_registry().get_site(site_key(base_url)).actions
+    # The pre-check answered JSON, so it stays what it was before: a captured API call.
+    writes = [a.endpoint.html_form_submit for a in actions if a.endpoint.html_form_submit]
+    assert [w["captured"]["target"] for w in writes] == ["/catalog/{catalog_id}/save"]
+    plain = [a.name for a in actions if not a.endpoint.html_form_submit]
+    assert plain == ["post_catalog_id_validate"]
+    assert "Registered write action" in out and flat.count("Registered write action") == 1
+
+
+def test_step_line_mentions_a_form_post_that_is_no_api_call(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    _, out = _session(
+        f"{base_url}/orders/230/ship", data_dir, "fill 3 TRK-1", "4", "y", "done", "n"
+    )
+    assert "caused 0 API call(s) and 1 form POST:" in " ".join(out.split())
+
+
+def test_only_an_earlier_fetch_post_of_the_same_fields_to_another_target_is_a_precheck() -> None:
+    from site2cli.content.captured_forms import precheck_of
+
+    def post(url: str, *names: str, xhr: bool = False) -> FormPost:
+        return FormPost(page="http://h/p", url=url, pairs=[(n, "v") for n in names], xhr=xhr)
+
+    check = post("http://h/validate", "name", "price", xhr=True)
+    save = post("http://h/save", "name", "price", "form_key")
+    assert precheck_of(check, [save]) is save
+    assert precheck_of(check, []) is None  # an XHR form that stands alone is offered
+    assert precheck_of(check, [post("http://h/other", "comment")]) is None  # another form
+    assert precheck_of(check, [post("http://h/validate", "name", "price")]) is None  # same target
+    assert precheck_of(save, [check]) is None  # a navigating POST is never a pre-check
+    # The navigating POST is offered first, whatever order the two were sent in.
+    lone = post("http://h/comment", "comment", xhr=True)
+    assert group_posts([lone, save]) == [[save], [lone]]
+
+
+def test_group_holding_a_navigating_post_is_offered_before_an_all_xhr_group() -> None:
+    def post(url: str, name: str, xhr: bool) -> FormPost:
+        return FormPost(page="http://h/p", url=url, pairs=[(name, "v")], xhr=xhr)
+
+    comment = post("http://h/comment", "comment", True)
+    by_xhr, by_form = post("http://h/save", "name", True), post("http://h/save", "name", False)
+    # The two /save posts are one group whose first post was sent by XHR.
+    assert group_posts([comment, by_xhr, by_form]) == [[by_xhr, by_form], [comment]]
+
+
+def test_step_line_counts_a_response_that_arrived_even_if_its_body_is_still_unread() -> None:
+    # What CI showed once (#130): the page navigated right after a fetch answered, the
+    # body read did not finish within the step's wait, and the line said "0 API call(s)".
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from site2cli.discovery.interactive import InteractiveSession
+
+    class Page:
+        url = "http://h/saved"
+
+        async def wait_for_load_state(self, *args: object, **kwargs: object) -> None: ...
+
+        async def wait_for_timeout(self, ms: int) -> None: ...
+
+    exchange = SimpleNamespace(request=SimpleNamespace(method="POST", url="http://h/validate"))
+    capture = SimpleNamespace(stats=SimpleNamespace(seen=1, kept=1), exchanges=[])
+    out = io.StringIO()
+    console = Console(file=out, width=200)
+    session = InteractiveSession(capture, "http://h/p", lambda _: None, console)
+    asyncio.run(session._report(Page(), "Clicking Save"))
+    assert "Clicking Save caused 1 API call(s):" in out.getvalue()
+    assert "1 response(s) not read yet: named with a later step" in out.getvalue()
+
+    capture.exchanges.append(exchange)  # the read finishes during the next step
+    asyncio.run(session._report(Page(), "Fill on Name"))
+    later = out.getvalue().split("Fill on Name")[1]
+    assert later.startswith(" caused 0 API call(s):") and "POST /validate" in later
+    assert "(1 of these answered an earlier step)" in later
 
 
 @pytest.mark.parametrize(
