@@ -356,7 +356,7 @@ class DirectAPIExecutor:
                     params[param] = params[name]
             moved = any(str(params.get(name, value)) != value for name, value in defaults.items())
             params = {**defaults, **params}
-            error = argument_error(captured, endpoint.parameters, params)
+            error = argument_error(captured, endpoint.parameters, params, moved=moved)
             if error:
                 return _invalid_arguments(error)
         fields = {
@@ -412,6 +412,7 @@ class DirectAPIExecutor:
                 )
                 method = endpoint.method.upper()
                 record_fields: list[str] = []
+                carried: list[str] = []
                 pairs, secret, problem, missing, omitted = replay_pairs(
                     captured,
                     got["data"]["text"],
@@ -421,6 +422,7 @@ class DirectAPIExecutor:
                     page=got["url"],
                     own=own,
                     record_fields=record_fields,
+                    carried=carried,
                 )
                 if missing:
                     return {**_invalid_arguments(missing), **not_sent}
@@ -464,6 +466,9 @@ class DirectAPIExecutor:
             if omitted:
                 # Captured empty and not offered by the page now: not sent.
                 sent["omitted_fields"] = omitted
+            if captured:
+                # Fields sent with the capture's value, not a passed or page one (#127).
+                sent["captured_values_sent"] = carried
             if record_fields:
                 # Sent in place of the captured record's numbered fields (#127).
                 sent["record_fields"] = record_fields

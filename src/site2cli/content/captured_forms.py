@@ -55,6 +55,12 @@ class FormPost:
     # The page as read over HTTP just before that click, when it could be (issue
     # #127): after the step a one-shot form's page may no longer serve the form.
     page_html: str | None = field(default=None, repr=False, compare=False)
+    # Names of the controls the session's own fill, select and switch steps set in
+    # the document that sent it (issue #127): their posted values are the session's.
+    edited: set[str] = field(default_factory=set, compare=False)
+    # Steps that may have edited a field the session cannot name: a control with
+    # no name, or an earlier confirmed click in that document. Their labels.
+    unclear: list[str] = field(default_factory=list, compare=False)
 
 
 def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
@@ -221,7 +227,8 @@ def step_changes(posts: list[FormPost]) -> tuple[dict[str, list[str]], str]:
     # a script added or removed is therefore not reported, and an edit the user
     # made on purpose is "changed" like any other. Upgrade: read the form's values
     # in the browser before the click, which also covers a form built by script.
-    found: dict[str, list[str]] = {"cleared": [], "endings": [], "changed": []}
+    # "differs": the bare names of "cleared" and "changed", for edited_fields.
+    found: dict[str, list[str]] = {"cleared": [], "endings": [], "changed": [], "differs": []}
     why = "no copy of the form's page from before the step was kept"
     compared = False
     seen: set[str] = set()
@@ -257,6 +264,8 @@ def step_changes(posts: list[FormPost]) -> tuple[dict[str, list[str]], str]:
                 continue
             seen.add(name)
             unix = [[v.replace("\r\n", "\n") for v in each] for each in (was, values)]
+            if unix[0] != unix[1]:
+                found["differs"].append(name)
             if not any(values) and any(was):
                 found["cleared"].append(name)
             elif unix[0] == unix[1]:
@@ -266,6 +275,49 @@ def step_changes(posts: list[FormPost]) -> tuple[dict[str, list[str]], str]:
             else:
                 found["changed"].append(name)
     return found, "" if compared else why
+
+
+def edited_fields(posts: list[FormPost]) -> set[str]:
+    """Posted field names whose values came from the capture session's own edits
+    (issue #127): such a value is not a default of the action. A field is one
+    when a fill, select or switch step of the session set the control of that
+    name, or when the page as read before the step holds it in its HTML with
+    another value than was posted (:func:`step_changes`)."""
+    # ponytail: by the control's name only. An edit made through a control with no
+    # name, by a script, or by a control whose name is not the posted one is not
+    # seen (FormPost.unclear says when that may be so); and on a static form a
+    # value the page's own script rewrote before the save counts as an edit.
+    # Upgrade: read the form's values in the browser before and after each step.
+    names = {name for post in posts for name, _ in post.pairs if name in post.edited}
+    names -= multi_select_edits(posts)
+    for post in posts:
+        # Each capture on its own: step_changes reports a name once, and a capture
+        # that only changed its line endings would hide another's real edit.
+        try:
+            names.update(step_changes([post])[0]["differs"])
+        except Exception:
+            pass  # a page that cannot be read as a form gives no comparison
+    return names
+
+
+def multi_select_edits(posts: list[FormPost]) -> set[str]:
+    """Posted names that are an edited control's name followed by ``[]`` or
+    ``[<index>]`` (``website_ids`` posts ``website_ids[]``), or an edited name
+    posted more than once: an edited multi-select (issue #127). It cannot be
+    given as an argument, so its values stay captured, and that is said."""
+    # ponytail: an indexed name (groups[0]) could be an argument of its own, but
+    # how many there are is the selection, so it is kept whole. Upgrade: a
+    # list-valued argument.
+    found: set[str] = set()
+    for post in posts:
+        names = [name for name, _ in post.pairs]
+        for name in names:
+            base = re.sub(r"\[\d*\]$", "", name)
+            if (base != name and base in post.edited) or (
+                name in post.edited and names.count(name) > 1
+            ):
+                found.add(name)
+    return found
 
 
 def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:
@@ -378,9 +430,11 @@ def build(
     names that differs between them becomes a parameter; the same values in the
     same order are the same parameter wherever they appear. A field whose value
     differs and is no such parameter is a required argument, and no value is
-    kept for it. A field that not every capture posted is an optional argument
-    with no captured value: it is sent when given, or with the value the
-    record's own page form holds for it, and otherwise left out.
+    kept for it. So is a field the session edited in any of the captures
+    (:func:`edited_fields`, issue #127), with one capture too: what the user
+    chose then is not what every later run wants. A field that not every
+    capture posted is an optional argument with no captured value: it is sent
+    when given, or with the value the record's own page form holds for it, and otherwise left out.
 
     With one capture everything stays literal, with one way out: each id in the
     page or target path is an optional argument whose default is the captured
@@ -431,6 +485,7 @@ def build(
     rows = _rows(posts)
     names = [template(raws, _NUMBER) for raws, _, _ in rows]
     passwords = set().union(*(p.password_names for p in posts))
+    marks = edited_fields(posts)
     secrets = [s for s in secrets if s]
     fields: list[dict] = []
     required: set[str] = set()
@@ -485,7 +540,16 @@ def build(
             # value is another's. At run time it takes the value the record's own
             # page form holds for it (a browser would post that), else it is sent
             # only when passed.
+            # (So an edit of it leaves nothing behind either, and it stays optional.)
             fields.append({"name": name, "optional": True})
+        elif marks.intersection(raws) and not repeated and not (
+            len(set(values)) > 1 and values in named
+        ):
+            # An edited multi-select is no mark: it stays captured (multi_select_edits).
+            # Values that follow the record's id across captures stay bound to it
+            # below; one capture's value that merely equals the URL's id does not.
+            fields.append({"name": name, "edited": True})
+            required.add(name)
         elif len(set(values)) == 1:
             fields.append({"name": name, "value": a})
         elif values in named:
@@ -597,11 +661,28 @@ def creates_record(captured: dict) -> bool:
     return bool(CREATE_SEGMENTS.intersection(segments))
 
 
-def argument_error(captured: dict, parameters: list[ParameterInfo], params: dict) -> str:
-    """Why ``params`` cannot be sent, or ``""``. Checked before any request."""
-    missing = [p.name for p in parameters if p.required and p.name not in params]
+def argument_error(
+    captured: dict, parameters: list[ParameterInfo], params: dict, *, moved: bool = False
+) -> str:
+    """Why ``params`` cannot be sent, or ``""``. Checked before any request.
+
+    ``moved``: run on another record than the single captured one. An edited
+    field with a number in brackets is then left to :func:`replay_pairs`: it may
+    be a member of a family the record's own fields replace."""
+    edited = {f["name"] for f in captured["fields"] if f.get("edited")}
+    family = {name for name in edited if moved and _SEGMENT.search(name)}
+    missing = [
+        p.name for p in parameters if p.required and p.name not in params and p.name not in family
+    ]
     if missing:
-        return f"Missing required argument(s): {', '.join(missing)}"
+        error = f"Missing required argument(s): {', '.join(missing)}"
+        mine = [name for name in missing if name in edited]
+        if mine:
+            error += (
+                f". {', '.join(mine)} was edited during the capture, so no value is kept for"
+                " it: say what to send"
+            )
+        return error
     for name in captured["params"]:
         value = str(params[name])
         if not value or value in (".", "..") or "/" in value or "\\" in value:
@@ -678,6 +759,7 @@ def replay_pairs(
     page: str = "",
     own: dict | None = None,
     record_fields: list[str] | None = None,
+    carried: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], set[str], str, str, list[str]]:
     """The pairs to send now: ``(pairs, names re-read from the page, error,
     missing, omitted)``. Nothing may be sent when ``error`` or ``missing`` is set.
@@ -723,6 +805,9 @@ def replay_pairs(
     element (issue #133, see :func:`_current`); never from another form. A
     name those controls hold with different values is ``missing``, itself or as
     the record's member of a numbered family: it is never swapped or guessed.
+
+    The names sent with a captured value, rather than a given or a page value,
+    are appended to ``carried`` (issue #127): what the action carried over.
     """
     # ponytail: only fields the captured request had are sent; a box ticked on
     # the target record but not on the captured one is left out, and a field the
@@ -792,8 +877,13 @@ def replay_pairs(
             absent.append(name)
         elif item.get("value"):
             pairs.append((name, fill(item["value"], captured, params)))
+            # A value bound to the record's id is the caller's, not a captured one.
+            if carried is not None and name not in carried and pairs[-1][1] == item["value"]:
+                carried.append(name)
         elif "value" in item and creates:
             pairs.append((name, ""))  # a create form: captured empty, sent empty
+            if carried is not None and name not in carried:
+                carried.append(name)
         elif name not in omitted:
             omitted.append(name)
     error = (

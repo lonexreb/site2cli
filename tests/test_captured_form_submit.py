@@ -220,6 +220,32 @@ NOTE_SCRIPT = "<html><body>" + SCRIPT % {
 } + "</body></html>"
 
 
+def _goods_page(product: int, drawn: bool = False, box: object = False) -> str:
+    """A product form built by script (no field is in the HTML): a name, a price
+    and a status. ``drawn`` adds a switch that is no form control and has no
+    name: clicking it sets the status through the page's script."""
+    fields = """add('input', 'product[name]', 'Name', 'Tee');
+add('input', 'product[price]', 'Price', '9.00');
+const st = add('select', 'product[status]', 'Status');
+for (const v of ['1', '2']) st.add(new Option('Status ' + v, v));"""
+    if box:
+        fields += "\nconst cb = add('input', 'product[featured]', 'Featured', '1', 'checkbox');"
+    if box == "saves":
+        # The switch saves at once: its change handler posts the form by fetch.
+        fields += """
+cb.onchange = () => fetch(f.action, {method: 'POST',
+  headers: {'X-Requested-With': 'XMLHttpRequest'}, body: new URLSearchParams(new FormData(f))});"""
+    if drawn:
+        fields += """
+const sw = document.createElement('div'); sw.setAttribute('role', 'switch');
+sw.setAttribute('aria-label', 'Enable product'); sw.setAttribute('aria-checked', 'true');
+sw.tabIndex = 0; sw.textContent = 'on'; sw.onclick = () => { st.value = '2'; };
+f.appendChild(sw);"""
+    return "<html><body>" + SCRIPT % {
+        "action": f"/goods/{product}/save", "enctype": "", "fields": fields, "button": "Save",
+    } + "</body></html>"
+
+
 class _Shop(BaseHTTPRequestHandler):
     requests: list[tuple[str, str]] = []
     posts: list[dict] = []
@@ -270,6 +296,15 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, PRECHECK)
         elif parts[0] == "admin":
             self._send(200, _admin_page(int(parts[-1])))
+        elif parts[0] == "goods":
+            self._send(
+                200,
+                _goods_page(
+                    int(parts[1]),
+                    drawn=self.mode == "drawn",
+                    box={"box": True, "saves": "saves"}.get(self.mode, False),
+                ),
+            )
         elif parts[0] == "cms":
             # The form is in the HTML only in mode "cms_html": else a script builds it.
             page = self.pages[int(parts[-1])]
@@ -802,11 +837,14 @@ def test_script_built_form_is_captured_and_registered(
     action = _action(base_url)
     captured = action.endpoint.html_form_submit["captured"]
     assert action.name == "submit_orders_orders_id_ship_save" and "already ran" in out
-    assert {"name": "carrier", "value": "fedex"} in captured["fields"]
+    # The carrier and the tracking number were this session's choices: no value is kept.
+    assert {"name": "carrier", "edited": True} in captured["fields"]
     assert {"name": "form_key", "from": "page"} in captured["fields"]
     assert not any(key in _stored(data_dir) or key in out for key in _Shop.keys)
 
-    result = _run(base_url, action.name, "tracking=TRK-2", "--submit")
+    refused = _run(base_url, action.name, "tracking=TRK-2", "--submit")
+    assert refused["invalid_arguments"] and "carrier" in refused["error"], refused
+    result = _run(base_url, action.name, "tracking=TRK-2", "carrier=fedex", "--submit")
     assert result["outcome"] == "success", result
     assert _Shop.posts[-1]["fields"] == {
         "form_key": _Shop.keys[-1], "order_id": "230", "shipment[items][1565]": "1",
@@ -2187,3 +2225,279 @@ def test_save_note_skips_tokens_and_secrets_cuts_long_values_and_merges_the_clea
     post.page_html, post.pairs = None, [("form_key", "fk-other"), ("title", "T"), ("body", "b")]
     action, note = _register(base_url, post)
     assert action is not None and f"What {NOT_COMPARED}: no copy of the form's page" in note, note
+
+
+# --- a value edited during the capture is not a default of the action (#127) ---
+
+NAME, PRICE, STATUS = "product[name]", "product[price]", "product[status]"
+
+
+def test_field_edited_in_the_capture_session_must_be_passed_on_every_run(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [1] Name  [2] Price  [3] Status  [4] Save. The session disables the product
+    # (status 2) and saves: a later price change must not disable it again.
+    code, out = _session(
+        f"{base_url}/goods/7/edit", data_dir, "select 3 2", "4", "y", "done", "y",
+    )
+    assert code == 0, out
+    flat = " ".join(out.split())
+    assert _Shop.posts[0]["fields"] == {NAME: "Tee", PRICE: "9.00", STATUS: "2"}
+    assert f"edited during the capture: {STATUS} (captured: '2')" in flat, out
+    assert "must be passed on every run" in flat and f"{STATUS}=<value> --submit" in flat
+    assert "differed between the captures" not in flat, out  # there was one capture
+
+    action = _action(base_url)
+    captured = action.endpoint.html_form_submit["captured"]
+    assert captured["fields"] == [
+        {"name": NAME, "value": "Tee"},
+        {"name": PRICE, "value": "9.00"},
+        {"name": STATUS, "edited": True},  # no value is kept
+    ]
+    assert [p.name for p in action.endpoint.parameters if p.required] == [STATUS]
+
+    refused = _run(base_url, action.name, f"{PRICE}=62.10", "--submit")
+    assert refused["invalid_arguments"] and STATUS in refused["error"], refused
+    assert "edited during the capture" in refused["error"]
+    assert len(_Shop.posts) == 1  # nothing was sent
+
+    result = _run(base_url, action.name, f"{PRICE}=62.10", f"{STATUS}=1", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"] == {NAME: "Tee", PRICE: "62.10", STATUS: "1"}
+    assert result["captured_values_sent"] == [NAME]
+
+
+def test_capture_with_no_edit_has_no_required_field_and_says_what_it_carried_over(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(f"{base_url}/goods/7/edit", data_dir, "4", "y", "done", "y")
+    assert code == 0, out
+    assert "edited during the capture" not in " ".join(out.split()), out
+    action = _action(base_url)
+    assert not [p.name for p in action.endpoint.parameters if p.required]
+    assert not any("edited" in f for f in action.endpoint.html_form_submit["captured"]["fields"])
+    result = _run(base_url, action.name, f"{PRICE}=5", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"] == {NAME: "Tee", PRICE: "5", STATUS: "1"}
+    assert result["captured_values_sent"] == [NAME, STATUS]
+
+
+def test_edit_through_a_drawn_control_with_no_name_is_said_at_registration(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [4] a switch drawn by script (a div): the session sees a click, not a field.
+    _Shop.mode = "drawn"
+    code, out = _session(
+        f"{base_url}/goods/7/edit", data_dir, "4", "y", "5", "y", "done", "y",
+    )
+    assert code == 0, out
+    flat = " ".join(out.split())
+    assert _Shop.posts[0]["fields"][STATUS] == "2", out
+    assert "could not tell which fields" in flat and "Enable product" in flat, out
+    # Not known as an edit, so still sent as captured; the run result shows it.
+    result = _run(base_url, _action(base_url).name, f"{PRICE}=5", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"][STATUS] == "2"
+    assert result["captured_values_sent"] == [NAME, STATUS]
+
+
+def test_switch_that_was_matched_to_a_posted_field_is_not_also_called_unclear(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [4] a checkbox: clicking one is confirmed like any click that may write, and
+    # the session knows the field it set by its name.
+    _Shop.mode = "box"
+    code, out = _session(
+        f"{base_url}/goods/7/edit", data_dir, "4", "y", "5", "y", "done", "y",
+    )
+    assert code == 0, out
+    flat = " ".join(out.split())
+    assert _Shop.posts[0]["fields"]["product[featured]"] == "1", out
+    assert "edited during the capture: product[featured] (captured: '1')" in flat, out
+    assert "could not tell" not in flat, out
+
+
+def test_edited_multi_select_is_matched_by_its_bracketed_names_and_said_to_stay_captured(
+    base_url: str,
+) -> None:
+    # The control is named website_ids; a browser posts website_ids[] per option,
+    # a script may post groups[0], groups[1].
+    post = _goods(base_url, 7, "website_ids", "groups", "website_ids[]")
+    post.pairs += [("website_ids[]", "1"), ("website_ids[]", "2"), ("groups[0]", "a"),
+                   ("groups[1]", "b"), ("groups_extra", "x")]
+    action, note = _register(base_url, post)
+    assert action is not None, note
+    assert "could not tell" not in note and "edited control" not in note, note
+    assert (
+        "groups[0], groups[1], website_ids[] was edited, but a multi-select is sent as captured"
+        in note
+    ), note
+    assert not [p.name for p in action.endpoint.parameters if p.required]
+    result = _run(base_url, action.name, "--submit")
+    assert result["outcome"] == "success", result
+    assert {"website_ids[]", "groups[0]", "groups[1]"} <= set(result["captured_values_sent"])
+
+
+def _goods(base_url: str, product: int, *edited: str, **values: str) -> FormPost:
+    pairs = {NAME: "Tee", PRICE: "9.00", STATUS: "2", **values}
+    return FormPost(
+        page=f"{base_url}/goods/{product}/edit",
+        url=f"{base_url}/goods/{product}/save",
+        pairs=list(pairs.items()),
+        edited=set(edited),
+    )
+
+
+def test_field_edited_in_any_merged_capture_is_required_and_keeps_no_value(
+    base_url: str,
+) -> None:
+    # Two records, the same values; only the second capture edited the status.
+    action, note = _register(base_url, _goods(base_url, 7), _goods(base_url, 8, STATUS))
+    assert action is not None, note
+    captured = action.endpoint.html_form_submit["captured"]
+    assert {"name": STATUS, "edited": True} in captured["fields"]
+    assert {"name": PRICE, "value": "9.00"} in captured["fields"]
+    required = {p.name for p in action.endpoint.parameters if p.required}
+    assert required == {"goods_id", STATUS}
+    assert f"edited during the capture: {STATUS} (captured: '2')" in note
+    assert "differed between the captures" not in note  # the status did not differ
+
+    refused = _run(base_url, action.name, "goods_id=8", "--submit")
+    assert refused["invalid_arguments"] and STATUS in refused["error"], refused
+    result = _run(base_url, action.name, "goods_id=8", f"{STATUS}=1", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"] == {NAME: "Tee", PRICE: "9.00", STATUS: "1"}
+    assert result["captured_values_sent"] == [NAME, PRICE]
+
+
+def test_edited_field_only_some_captures_posted_stays_optional_with_no_value() -> None:
+    from site2cli.content.captured_forms import build
+
+    a = _goods("http://h", 7)
+    b = _goods("http://h", 8, "note", note="mine")  # only this record posted a note
+    captured, parameters, error = build([a, b], {})
+    assert not error, error
+    assert {"name": "note", "optional": True} in captured["fields"]
+    assert ("note", False) in [(p.name, p.required) for p in parameters]
+
+
+def test_static_field_posted_with_another_value_than_the_page_held_is_an_edit(
+    base_url: str,
+) -> None:
+    # No fill step is known (a FormPost built by hand), but the page as read
+    # before the step holds the form: its title was "Great", "Fine" was posted.
+    post = _saved_review(base_url, 1)
+    post.pairs = [(n, "Fine" if n == "title" else v) for n, v in post.pairs]
+    post.page_html = _review_page(1, "fk-before", _Shop.reviews[1])
+    action, note = _register(base_url, post)
+    assert action is not None, note
+    assert "edited during the capture: title (captured: 'Fine')" in note
+    assert [p.name for p in action.endpoint.parameters if p.required] == ["title"]
+    refused = _run(base_url, action.name, "nickname=Al", "--submit")
+    assert refused["invalid_arguments"] and "title" in refused["error"], refused
+    assert _Shop.reviews[1]["title"] == "Great"
+    result = _run(base_url, action.name, "nickname=Al", "title=Good", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.reviews[1] == {
+        "nickname": "Al", "title": "Good", "detail": "Loved it", "status_id": "1",
+    }
+    assert result["captured_values_sent"] == []  # the page held every other field
+
+
+def test_action_registered_before_edit_marks_still_runs_and_reports_captured_values(
+    base_url: str,
+) -> None:
+    action, _ = _register(base_url, _goods(base_url, 7, STATUS))
+    site = _get_registry().get_site(site_key(base_url))
+    # As stored before this change: the edited status is a captured value like any other.
+    spec = action.endpoint.html_form_submit
+    spec["captured"]["fields"][2] = {"name": STATUS, "value": "2"}
+    old = [p.model_copy(update={"required": False}) for p in action.endpoint.parameters]
+    endpoint = action.endpoint.model_copy(update={"parameters": old})
+    _get_registry().add_site(
+        site.model_copy(update={"actions": [action.model_copy(update={"endpoint": endpoint})]})
+    )
+    result = _run(base_url, action.name, f"{PRICE}=5", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"] == {NAME: "Tee", PRICE: "5", STATUS: "2"}
+    assert result["captured_values_sent"] == [NAME, STATUS]
+
+
+def test_edited_numbered_field_gives_way_to_the_other_records_own_fields(base_url: str) -> None:
+    # The quantity of line item 1561 was edited on order 298. On order 299 that
+    # name is nobody's: its own items go with their own values, as before.
+    post = FormPost(
+        page=f"{base_url}/shipments/298/new",
+        url=f"{base_url}/shipments/298/save",
+        pairs=[("form_key", BROWSER_KEY), ("shipment[items][1561]", "1"),
+               ("shipment[items][1563]", "1"), ("shipment[comment_text]", "")],
+        edited={"shipment[items][1561]"},
+    )
+    action, note = _register(base_url, post)
+    assert action is not None, note
+    refused = _run(base_url, action.name, "--submit")  # the captured record: say the quantity
+    assert refused["invalid_arguments"] and "shipment[items][1561]" in refused["error"]
+    result = _run(base_url, action.name, "shipments_id=299", "--submit")
+    assert result["outcome"] == "success", result
+    assert result["record_fields"] == ["shipment[items][1565]", "shipment[items][1566]"]
+    assert _Shop.posts[-1]["fields"] == {
+        "form_key": "fk-ship", "shipment[items][1565]": "2", "shipment[items][1566]": "3",
+        "shipment[comment_text]": "",
+    }
+
+
+# --- review findings on PR #140 -------------------------------------------------
+
+
+def test_edited_value_that_happens_to_equal_the_url_id_is_still_an_edit(base_url: str) -> None:
+    # Product 2 was set to status 2: the same text as the id in the URL, and no more.
+    action, note = _register(base_url, _goods(base_url, 2, STATUS))
+    assert action is not None, note
+    fields = action.endpoint.html_form_submit["captured"]["fields"]
+    assert {"name": STATUS, "edited": True} in fields
+    refused = _run(base_url, action.name, f"{PRICE}=5", "--submit")
+    assert refused["invalid_arguments"] and STATUS in refused["error"], refused
+
+
+def test_static_edit_is_judged_for_each_capture_on_its_own() -> None:
+    from site2cli.content.captured_forms import edited_fields
+
+    def capture(record: int, held: str) -> FormPost:
+        page = f"http://h/notes/{record}"
+        html = f'<form method="post" action="/notes/{record}/save"><textarea name="text">'
+        return FormPost(
+            page=page, url=f"{page}/save", pairs=[("text", "a\r\nb")],
+            page_html=f"<html><body>{html}{held}</textarea></form></body></html>",
+        )
+
+    # The first record held the same text (other line endings only); the second
+    # held another text, so there the posted one is an edit.
+    assert edited_fields([capture(1, "a\nb")]) == set()
+    assert edited_fields([capture(1, "a\nb"), capture(2, "old")]) == {"text"}
+
+
+def test_switch_whose_own_change_posts_the_form_is_known_as_the_edit(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [4] a checkbox that saves by fetch as soon as it is ticked: the POST leaves
+    # before the click step has returned.
+    _Shop.mode = "saves"
+    code, out = _session(f"{base_url}/goods/7/edit", data_dir, "4", "y", "done", "y")
+    assert code == 0, out
+    assert _Shop.posts[0]["fields"]["product[featured]"] == "1", out
+    captured = _action(base_url).endpoint.html_form_submit["captured"]
+    assert {"name": "product[featured]", "edited": True} in captured["fields"], out
+    assert "could not tell" not in " ".join(out.split()), out
+
+
+def test_edited_multi_select_of_merged_captures_is_named_as_it_was_posted(base_url: str) -> None:
+    # Two records: the action stores items[{items_id}][tags][], the note says what was posted.
+    posts = []
+    for product, item in ((7, 1561), (8, 1565)):
+        post = _goods(base_url, product, f"items[{item}][tags]")
+        post.pairs += [(f"items[{item}][tags][]", "x"), (f"items[{item}][tags][]", "y")]
+        posts.append(post)
+    action, note = _register(base_url, *posts)
+    assert action is not None, note
+    assert "items[1561][tags][], items[1565][tags][] was edited, but a multi-select" in note
+    assert "could not tell" not in note, note

@@ -599,6 +599,49 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   LLM-driven run keep their own rules; the switch step, the required-argument rule and the
   review fixes were checked on local fixtures only, not on the real site.
 
+- **A value edited during the capture is not a default of the action** (#127). The same
+  hazard as the workflow default, in the captured form action: a session on product 237
+  toggled its status and saved; later `run ... "product[price]=62.10" --submit` on that
+  product also disabled it, because on a form built by script an unpassed field is sent
+  with the captured POST's value, and that POST held the session's edit. A captured POST
+  mixes two kinds of value, the record's and the session's, and only the first is a
+  default. At registration the fields the session's own `fill`, `select` and switch steps
+  set (matched to posted names by the control's `name`), and fields the page as read
+  before the step holds statically with another value than was posted, are marked: each
+  is a required argument with no stored value (the captured value appears only in the
+  registration note). The note lists them; a run without one is refused by name. Every
+  run result of a captured action now has `captured_values_sent`: the fields sent with
+  the capture's value rather than a passed or page value, also for actions registered
+  before (which have no marks and run as they did). With merged captures a field edited
+  in any capture is required; a field only some captures posted stays optional, since no
+  value was kept for it anyway. A marked field with a number in brackets still gives way
+  to the other record's own fields when the action is run on another record.
+
+  Not covered: an edit through a control with no name (a switch drawn as a div) cannot be
+  matched to a field; registration says which steps it could not attribute and the value
+  stays a captured one. An edited multi-select cannot be an argument, so its edit stays
+  captured too, and is said; it is recognised by the control's name followed by `[]` or
+  `[<index>]` in the posted names (`website_ids` posts `website_ids[]`), or by a name
+  posted more than once. On a static form a value the page's own script rewrote before
+  the save counts as an edit.
+
+  The real-site run confirmed the rule (a status toggle is refused when only the price is
+  passed; an unedited capture needs nothing extra) and found three faults in the note, all
+  of the same kind: a sentence written for one case printed in another. A checkbox click
+  is confirmed like any click that may write, so the matched switch was also listed as a
+  click the session "could not tell" about; "differed between the captures" was printed
+  for an edited field after one capture; and an edited multi-select was reported as a
+  control no posted field is named like. A note that contradicts itself is read as a
+  fault of the action, so each sentence now has one condition and a test that it is
+  absent otherwise.
+
+  Review found three ways an edit escaped its mark. An edit is noted before its step runs,
+  not after: a switch that saves on change sends its form POST before the click returns
+  (reproduced on a fixture, every time). An edited value that equals the id in the URL
+  (status 2 on product 2) was taken for the record's id and kept as a default; only values
+  that follow the id across several captures are bound to it. And a static difference is
+  judged for each capture on its own, since the comparison reports a name once.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.

@@ -37,12 +37,14 @@ from site2cli.content.captured_forms import (
     _SLASH,
     FormPost,
     _relative,
+    _short,
     build,
     cleared_fields,
     group_posts,
     hidden_inputs,
     id_name,
     literal_ids,
+    multi_select_edits,
     parse_multipart,
     prechecks,
     step_changes,
@@ -114,6 +116,9 @@ class InteractiveSession:
     _moving: bool = False  # the step in progress is a `go`, a `back` or a click
     _before: str = ""  # the page the current step was performed on
     _page_html: str | None = None  # ... as read over HTTP before a confirmed click
+    _edited: set[str] = field(default_factory=set)  # control names set in this document (#127)
+    _unnamed: list[str] = field(default_factory=list)  # ... controls set that have no name
+    _clicks: list[str] = field(default_factory=list)  # ... confirmed clicks made in it
     _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
     _revealed: Revealed = field(default_factory=Revealed)  # what each page showed at first
@@ -231,6 +236,9 @@ class InteractiveSession:
         # ponytail: an XHR form is kept only during a click the user confirmed as a
         # write, so a page's background POSTs are not offered. A JSON body is an API
         # call, not a form: said, not offered. Upgrade: a JSON write action.
+        # What the user edited in the document that sends this request: read before
+        # it is forgotten, when the request is that document's way out.
+        edited, unclear = set(self._edited), [*self._unnamed, *self._clicks[:-1]]
         try:
             # What a request is evidence of belongs to the last confirmed click made
             # in the document that sent it (issue #138), not to the last click of
@@ -248,6 +256,7 @@ class InteractiveSession:
                 ):
                     self._landed.setdefault(owner, unquote(urlsplit(request.url).path))
                 self._doc += 1
+                self._edited, self._unnamed, self._clicks = set(), [], []
             xhr = request.resource_type in ("fetch", "xhr")
             if request.method != "POST" or not (xhr or request.is_navigation_request()):
                 return
@@ -307,6 +316,8 @@ class InteractiveSession:
                     step=self._steps,
                     owner=owner,
                     page_html=self._page_html,
+                    edited=edited,
+                    unclear=unclear,
                 )
             )
         except Exception:
@@ -368,13 +379,24 @@ class InteractiveSession:
         self._steps += may_write
         if may_write:
             self._click_doc[self._steps] = self._doc
+            # All but the last of a document's confirmed clicks may have been an
+            # edit through a control that is no form field (a drawn switch, #127).
+            self._clicks.append(_label(node))
         said: list[str] = []
 
         async def act() -> None:
             said.append(await _click(locator, info))
 
+        switch = bool(info and info["tag"] == "input" and info["type"] in ("checkbox", "radio"))
         try:
-            if await self._perform(page, act, moving=True):
+            # Noted before the click: a switch that saves on change sends its form
+            # POST before the click returns, and that POST must know of the edit.
+            done = await self._edit(page, act, info, node, moving=True) if switch else (
+                await self._perform(page, act, moving=True)
+            )
+            if done:
+                if switch and may_write and self._clicks:
+                    self._clicks.pop()  # an edit that is known, not an unclear click
                 recorded = len(self.trace.steps)
                 if said[0]:
                     self._say(said[0])
@@ -465,7 +487,7 @@ class InteractiveSession:
                         if (option.name in names) != bool(option.selected):
                             await (await locator_for_node(page, option)).click(timeout=timeout)
 
-        if await self._perform(page, lambda: act(chosen, timeout=5000)):
+        if await self._edit(page, lambda: act(chosen, timeout=5000), info, node):
             if several:
                 # ponytail: a replayed 'select' step takes one value of a <select>.
                 self.trace.unsupported("select of several options")
@@ -476,6 +498,30 @@ class InteractiveSession:
             if told:
                 self._say(escape(told[0]))
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
+
+    async def _edit(
+        self,
+        page: Page,
+        act: Callable[[], Awaitable[object]],
+        info: dict | None,
+        node: A11yNode,
+        *,
+        moving: bool = False,
+    ) -> bool:
+        """Perform a step that sets a control, remembering which: what it posts is
+        the session's edit, not the record's value (issue #127). Remembered before
+        the step, since the page may post the form while it runs, and forgotten
+        again when the step fails."""
+        kept = set(self._edited), list(self._unnamed)
+        name = (info or {}).get("name")
+        if name:
+            self._edited.add(name)
+        else:
+            self._unnamed.append(_label(node))
+        done = await self._perform(page, act, moving=moving)
+        if not done:
+            self._edited, self._unnamed = kept
+        return done
 
     async def _perform(
         self, page: Page, act: Callable[[], Awaitable[object]], *, moving: bool = False
@@ -1106,7 +1152,12 @@ async def register_form_post(
             f"captured for {records} records: {', '.join(captured['params'])} differed and"
             " became required arguments"
         )
-    varied = [p.name for p in parameters if p.required and p.name not in captured["params"]]
+    edited = {f["name"] for f in captured["fields"] if f.get("edited")}  # said by _edits_note
+    varied = [
+        p.name
+        for p in parameters
+        if p.required and p.name not in captured["params"] and p.name not in edited
+    ]
     if varied:
         note += (
             ". Field(s) whose values differed between the captures are required arguments"
@@ -1119,7 +1170,55 @@ async def register_form_post(
             " sent only when passed, or when the record's own page form holds them: "
             f"{', '.join(partial)}"
         )
-    return action, note + _changes_note(posts, html) + replaced
+    return action, note + _edits_note(posts, captured) + _changes_note(posts, html) + replaced
+
+
+def _edits_note(posts: list[FormPost], captured: dict) -> str:
+    """Which posted values were the capture session's own edits (issue #127):
+    they are no defaults of the action. Also what could not be told."""
+    posted = {name: value for post in reversed(posts) for name, value in post.pairs}
+    required = [f["name"] for f in captured["fields"] if f.get("edited")]
+    kept = sorted(multi_select_edits(posts))
+    note = ""
+    if required:
+        shown = [
+            f"{name} (captured: {_short(posted[name])})" if name in posted else name
+            for name in required
+        ]
+        note += (
+            f". Field(s) edited during the capture: {', '.join(shown)}. What the session"
+            " chose is not kept as a default: they are required arguments and must be passed"
+            " on every run"
+        )
+    if kept:
+        note += (
+            f". {', '.join(kept)} was edited, but a multi-select is sent as captured: a field"
+            " posted once per chosen option cannot be given as an argument (see"
+            " captured_values_sent in the run result)"
+        )
+    names = {name for post in posts for name, _ in post.pairs}
+    lost = sorted(
+        {name for post in posts for name in post.edited}
+        - names
+        - {re.sub(r"\[\d*\]$", "", name) for name in kept}
+    )
+    unclear = list(dict.fromkeys(label for post in posts for label in post.unclear))
+    if lost or unclear:
+        said = []
+        if unclear:
+            said.append(
+                f"{', '.join(unclear)} was set or clicked before the save and is no form"
+                " control with a name"
+            )
+        if lost:
+            said.append(f"no posted field is named like the edited control {', '.join(lost)}")
+        note += (
+            ". The session could not tell which fields these steps edited: "
+            + "; ".join(said)
+            + ". A value they set is sent as captured on every run (see captured_values_sent"
+            " in the run result); pass the field to choose another"
+        )
+    return note
 
 
 def _changes_note(posts: list[FormPost], html: str) -> str:
