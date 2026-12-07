@@ -32,6 +32,7 @@ TOOLTIP = (
     '<span class="admin__page-nav-item-message _error"><span class="icon"></span>'
     '<span class="tooltip">This tab contains invalid data.</span></span>'
 )
+ORDER_TOOLTIP = TOOLTIP.replace("This tab", "This order tab")  # not on the form's page
 HIDDEN = (
     '<div style="display: none"><p>x<span class="field-error">Template error</span></div>'
     '<div hidden><div><div class="error">Nested template</div></div></div>'
@@ -69,7 +70,20 @@ class _Shop(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = self._seen("GET")
-        if path == "/admin/dashboard/":
+        mode = self.server.mode  # type: ignore[attr-defined]
+        if path == "/admin/order/view/":
+            # Not the form's page: the tooltip is new to the run. A flash message
+            # is shown once, to the request right after the save.
+            first = not any(c[1] == path for c in self.cookies[:-1])
+            if mode == "order_then_500" and not first:
+                # The check's own GET fails, on an error page that repeats the text.
+                error = '<div class="message message-error">Street is required.</div>'
+                return self._send(500, f"<html><body>{error}</body></html>")
+            flash = '<div class="message message-success">You updated the address.</div>'
+            if mode in ("order_invalid", "order_then_500"):
+                flash += '<div class="message message-error">Street is required.</div>'
+            self._send(200, f"<html><body>{ORDER_TOOLTIP}{flash * first}</body></html>")
+        elif path == "/admin/dashboard/":
             self._send(200, "<html><body><h1>Dashboard</h1></body></html>")
         elif path == "/admin/customer/":
             flash = '<div class="message message-success">You saved the customer.</div>'
@@ -83,7 +97,9 @@ class _Shop(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
         fields = dict(parse_qsl(body))
         mode = self.server.mode  # type: ignore[attr-defined]
-        if mode == "elsewhere":
+        if mode.startswith("order"):
+            self._send(302, Location="/admin/order/view/")
+        elif mode == "elsewhere":
             self._send(302, Location=self.server.elsewhere)  # type: ignore[attr-defined]
         elif f"admin={SESSION}" not in (self.headers.get("Cookie") or ""):
             self._send(302, Location="/admin/dashboard/")  # nothing saved, nothing said
@@ -178,6 +194,62 @@ def test_static_or_hidden_error_markup_does_not_fail_a_save(server: ThreadingHTT
     code, out = _submit(server)
     assert _Shop.saved == ["2 New Road"]
     assert code == 0 and out["outcome"] == "success", out
+
+
+def test_error_text_the_landed_page_shows_on_any_visit_does_not_fail_a_save(
+    server: ThreadingHTTPServer,
+) -> None:
+    # Issue #126: the save lands on another page than the form's, whose static
+    # tooltip a stylesheet hides. A plain GET of that page shows it too.
+    server.mode = "order"  # type: ignore[attr-defined]
+    code, out = _submit(server)
+    assert code == 0 and out["outcome"] == "success", out
+    assert out["data"]["landed"]["success_message"] == "You updated the address."
+    assert [m for m, _, _ in _Shop.cookies].count("POST") == 1  # the check sent no write
+
+
+def test_error_the_landed_page_shows_only_after_the_submit_still_fails(
+    server: ThreadingHTTPServer,
+) -> None:
+    server.mode = "order_invalid"  # type: ignore[attr-defined]
+    code, out = _submit(server)
+    assert code == 1 and out["outcome"] == "failed", out
+    assert out["error"] == "The page shows an error: Street is required."
+    assert [m for m, _, _ in _Shop.cookies].count("POST") == 1
+
+
+def test_failed_check_of_the_landed_page_does_not_hide_a_real_error(
+    server: ThreadingHTTPServer,
+) -> None:
+    server.mode = "order_then_500"  # type: ignore[attr-defined]
+    code, out = _submit(server)
+    assert code == 1 and out["outcome"] == "failed", out
+    assert "Street is required." in out["error"]
+
+
+def test_hidden_text_that_only_contains_the_error_text_does_not_hide_it() -> None:
+    ok = '<div class="message-success">Saved.</div>'
+    landed = {"outcome": "success", "headers": {}, "data": {"text": ""}}
+    landed["data"]["text"] = '<i class="error">Required</i><p hidden>Required field help</p>' + ok
+    assert submit_result(landed, {})["outcome"] == "failed"
+    landed["data"]["text"] = (
+        '<i class="error">Required</i><script type="text/x-t">Required field help</script>' + ok
+    )
+    assert submit_result(landed, {})["outcome"] == "failed"
+    landed["data"]["text"] = '<i class="error">Required</i><p hidden> Required </p>' + ok
+    assert submit_result(landed, {})["outcome"] == "success"
+
+
+def test_error_text_repeated_in_a_template_is_static_beside_a_success_message() -> None:
+    ok = '<div class="message-success">Saved.</div>'
+    template = '<script type="text/x-template"><b class="error">Fix  this tab.</b></script>'
+    landed = {"outcome": "success", "headers": {}, "data": {"text": ""}}
+    landed["data"]["text"] = '<i class="_error">Fix this tab.</i>' + template + ok
+    assert submit_result(landed, {})["outcome"] == "success"
+    landed["data"]["text"] = '<i class="_error">Fix this tab.</i>' + template
+    assert submit_result(landed, {})["outcome"] == "failed"  # no success element
+    landed["data"]["text"] = '<i class="_error">Other.</i>' + template + ok
+    assert submit_result(landed, {})["outcome"] == "failed"
 
 
 def test_error_detection_ignores_hidden_and_empty_elements() -> None:

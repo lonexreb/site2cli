@@ -115,6 +115,7 @@ class _Shop(BaseHTTPRequestHandler):
     posts: list[dict] = []
     keys: list[str] = []  # every form key handed out
     reviews: dict[int, dict] = {}  # review id -> its content, changed by a save
+    pages: dict[int, dict] = {}  # CMS page id -> its content
     stores = False
     mode = "ok"
 
@@ -146,6 +147,25 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, UPLOAD_FILE)
         elif path == "/account":
             self._send(200, ACCOUNT)
+        elif parts[0] == "cms":
+            # The form is in the HTML only in mode "cms_html": else a script builds it.
+            page = self.pages[int(parts[-1])]
+            form = (
+                f'<form method="post" action="/cms/save"><input name="page_id" value="{parts[-1]}">'
+                f'<input name="title" value="{page["title"]}">'
+                f'<textarea name="content">{page["content"]}</textarea></form>'
+            )
+            self._send(200, f"<html><body>{form * (self.mode == 'cms_html')}</body></html>")
+        elif parts[0] == "product":
+            price = {
+                "enabled": '<input name="product[price]" value="">',
+                "disabled": '<input name="product[price]" value="" disabled>',
+            }.get(self.mode, "")
+            self._send(
+                200,
+                '<html><body><form method="post" action="/product/save">'
+                f'<input name="product[name]" value="Tee">{price}</form></body></html>',
+            )
         elif path == "/login" or (self.mode == "logged_out" and parts[-1] == "ship"):
             self._send(200, LOGIN)
         elif self.mode == "empty" and parts[-1] == "ship":
@@ -181,6 +201,13 @@ class _Shop(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if self.mode == "rate_limited":
             self._send(429, "slow down", Retry_After="0")
+        elif parts[0] == "cms":
+            self.pages[int(fields["page_id"])].update(
+                {k: v for k, v in fields.items() if k != "page_id"}
+            )
+            self._send(302, Location="/saved")
+        elif parts[0] == "product" and self.mode == "enabled" and "product[price]" not in fields:
+            self._send(200, '<html><body><div class="message-error">Price?</div></body></html>')
         elif parts[0] not in ("orders", "reviews"):
             self._send(302, Location="/saved")
         elif fields.get("form_key") != f"fk-{self._sid()}-Zq9":
@@ -209,6 +236,7 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     reset_config()
     _Shop.requests, _Shop.posts, _Shop.keys, _Shop.mode = [], [], [], "ok"
     _Shop.stores = False
+    _Shop.pages = {n: {"title": f"Page {n}", "content": f"Content {n}"} for n in (3, 5)}
     _Shop.reviews = {
         1: {"nickname": "Ann", "title": "Great", "detail": "Loved it", "status_id": "1"},
         2: {"nickname": "Bob", "title": "Poor", "detail": "Broke", "status_id": "1"},
@@ -732,7 +760,7 @@ def test_hidden_name_the_page_holds_with_two_values_is_refused() -> None:
         [_form([("state_key", "a")])], hidden_inputs(_hidden(("state_key", "a")))
     )
     assert not error
-    pairs, _, problem, _ = replay_pairs(captured, twice, {})
+    pairs, _, problem, _, _ = replay_pairs(captured, twice, {})
     assert pairs == [] and "state_key" in problem  # nor guessed at run time
 
 
@@ -764,7 +792,7 @@ def test_page_sourced_field_is_never_an_argument_and_is_always_reread() -> None:
         hidden_inputs(_hidden(("__VIEWSTATE", "v1"))),
     )
     assert not error and [p.name for p in parameters] == ["t"]
-    pairs, reread, _, _ = replay_pairs(
+    pairs, reread, _, _, _ = replay_pairs(
         captured, _hidden(("__VIEWSTATE", "fresh")), {"__VIEWSTATE": "stale", "t": "y"}
     )
     assert pairs == [("__VIEWSTATE", "fresh"), ("t", "y")]
@@ -922,7 +950,7 @@ def test_hidden_name_shared_with_another_form_is_read_from_the_submitted_one() -
     assert not error, error
     assert captured["fields"][0] == {"name": "state_key", "from": "page"}
     assert [p.name for p in parameters] == ["t"]
-    pairs, _, problem, _ = replay_pairs(
+    pairs, _, problem, _, _ = replay_pairs(
         captured, page("a2", "b2"), {}, target=post.url, page=post.page
     )
     assert not problem and pairs == [("state_key", "a2"), ("t", "x")]
@@ -938,11 +966,11 @@ def test_hidden_name_repeated_in_the_submitted_form_is_reread_in_order() -> None
     assert captured["fields"][:2] == [{"name": "stores[]", "from": "page"}] * 2
     assert [p.name for p in parameters] == ["t"]
     fresh = _static("/p/save", ("stores[]", "3"), ("stores[]", "4"))
-    pairs, _, problem, _ = replay_pairs(captured, fresh, {}, target=post.url, page=post.page)
+    pairs, _, problem, _, _ = replay_pairs(captured, fresh, {}, target=post.url, page=post.page)
     assert not problem and pairs == [("stores[]", "3"), ("stores[]", "4"), ("t", "x")]
     # One more of them than was captured: which is which is no longer known.
     more = _static("/p/save", ("stores[]", "3"), ("stores[]", "4"), ("stores[]", "5"))
-    pairs, _, problem, _ = replay_pairs(captured, more, {}, target=post.url, page=post.page)
+    pairs, _, problem, _, _ = replay_pairs(captured, more, {}, target=post.url, page=post.page)
     assert "stores[]" in problem
 
 
@@ -975,3 +1003,140 @@ def test_review_form_with_a_repeated_hidden_field_registers_and_runs(base_url: s
     assert result["outcome"] == "success", result
     assert _Shop.posts[-1]["pairs"][2:4] == [("stores[]", "1"), ("stores[]", "2")]
     assert _Shop.reviews[1]["title"] == "Good"
+
+
+# --- issue #126: wrong data written on a real admin --------------------------
+
+
+def _cms(base_url: str):
+    from site2cli.content.captured_forms import FormPost
+
+    return FormPost(
+        page=f"{base_url}/cms/edit/page_id/3",
+        url=f"{base_url}/cms/save",
+        pairs=[("page_id", "3"), ("title", "Page 3"), ("content", "Content 3")],
+    )
+
+
+def test_overridden_body_id_never_carries_the_captured_records_content(base_url: str) -> None:
+    # The record id is a body field (page_id) and the id in the page's URL.
+    action, _ = _register(base_url, _cms(base_url))
+    refused = _run(base_url, action.name, "page_id=5", "title=New", "--submit")
+    # The form is built by script: page 5's content is not known, so nothing goes.
+    assert refused["invalid_arguments"] and refused["submitted"] is False, refused
+    assert "content" in refused["error"] and _Shop.posts == []
+    assert _Shop.requests == [("GET", "/cms/edit/page_id/5")]  # page 5's page was read
+
+    _Shop.mode = "cms_html"
+    for args in (("page_id=5",), ("page_id_2=5",)):  # the body field or the path id
+        _Shop.pages[5]["title"] = "Page 5"
+        result = _run(base_url, action.name, *args, "title=New", "--submit")
+        assert result["outcome"] == "success", result
+        assert _Shop.posts[-1]["fields"] == {
+            "page_id": "5", "title": "New", "content": "Content 5",
+        }
+    assert _Shop.pages[3] == {"title": "Page 3", "content": "Content 3"}
+    sent = len(_Shop.posts)
+    clash = _run(base_url, action.name, "page_id=5", "page_id_2=3", "--submit")
+    assert clash["invalid_arguments"] and len(_Shop.posts) == sent, clash
+
+
+def _product(base_url: str):
+    from site2cli.content.captured_forms import FormPost
+
+    return FormPost(
+        page=f"{base_url}/product/edit",
+        url=f"{base_url}/product/save",
+        pairs=[("product[name]", "Tee"), ("product[price]", ""), ("product[sku]", "T-1")],
+    )
+
+
+@pytest.mark.parametrize("mode", ["ok", "disabled"])
+def test_empty_captured_value_is_not_sent_for_a_field_the_page_does_not_offer(
+    base_url: str, mode: str
+) -> None:
+    # The browser posted product[price]='' for a field the page manages by
+    # script (absent from the form) or shows disabled.
+    action, _ = _register(base_url, _product(base_url))
+    _Shop.mode = mode
+    result = _run(base_url, action.name, "product[name]=Polo", "--submit")
+    assert result["outcome"] == "success", result
+    # Left out and said so; a non-empty captured value the page lacks still goes.
+    assert _Shop.posts[-1]["fields"] == {"product[name]": "Polo", "product[sku]": "T-1"}
+    assert result["omitted_fields"] == ["product[price]"]
+    given = _run(base_url, action.name, "product[price]=", "--submit")  # asked for: sent
+    assert _Shop.posts[-1]["fields"]["product[price]"] == "" and "omitted_fields" not in given
+
+
+def test_empty_value_the_fresh_form_holds_enabled_is_still_sent(base_url: str) -> None:
+    # The other direction: the server requires the field, the form has it empty.
+    action, _ = _register(base_url, _product(base_url))
+    _Shop.mode = "enabled"
+    result = _run(base_url, action.name, "--submit")
+    assert result["outcome"] == "success" and "omitted_fields" not in result, result
+    assert _Shop.posts[-1]["fields"]["product[price]"] == ""
+
+
+def test_unpassed_field_takes_the_fresh_pages_value_not_the_captured_one(base_url: str) -> None:
+    action, _ = _register(base_url, _cms(base_url))
+    _Shop.mode = "cms_html"
+    _Shop.pages[3]["content"] = "Edited since the capture"
+    assert _run(base_url, action.name, "title=T", "--submit")["outcome"] == "success"
+    assert _Shop.pages[3] == {"title": "T", "content": "Edited since the capture"}
+
+
+# --- review of the #126 fix ---------------------------------------------------
+
+
+def _visible(action: str, *pairs: tuple[str, str]) -> str:
+    inputs = "".join(f'<input name="{n}" value="{v}">' for n, v in pairs)
+    return f'<form method="post" action="{action}">{inputs}</form>'
+
+
+def test_current_values_come_from_the_submitted_form_never_from_another() -> None:
+    from site2cli.content.captured_forms import build, replay_pairs
+
+    post = _form([("title", "T"), ("content", "C")])  # posts to http://h/p/save
+    captured, _, error = build([post], {})
+    assert not error, error
+    search = _visible("/search", ("title", "searched"), ("content", "for"))
+    save = _visible("/p/save", ("title", "Now"), ("content", "Fresh"))
+    where = {"target": post.url, "page": post.page}
+    # An equal score: the first form on the page is not the submitted one.
+    assert replay_pairs(captured, search + save, {}, **where)[0] == [
+        ("title", "Now"), ("content", "Fresh"),
+    ]
+    # The captured form is built by script: the search form does not stand in.
+    assert replay_pairs(captured, search, {}, **where)[0] == [("title", "T"), ("content", "C")]
+    moved = replay_pairs(captured, search, {}, moved=True, **where)
+    assert moved[0] == [] and "title, content" in moved[3]
+
+
+def test_repeated_name_takes_the_fresh_values_as_a_group() -> None:
+    from site2cli.content.captured_forms import build, replay_pairs
+
+    post = _form([("tags[]", "A"), ("tags[]", "B"), ("t", "x")])
+    captured, _, error = build([post], {})
+    assert not error, error
+    where = {"target": post.url, "page": post.page}
+
+    def page(*chosen: str) -> str:
+        options = "".join(f"<option selected>{v}</option>" for v in chosen)
+        return f'<form method="post" action="/p/save"><select name="tags[]" multiple>{options}</select></form>'  # noqa: E501
+
+    # Captured A,B; the record now holds C alone, or C,D,E: never a mix.
+    assert replay_pairs(captured, page("C"), {}, **where)[0] == [("tags[]", "C"), ("t", "x")]
+    assert replay_pairs(captured, page("C", "D", "E"), {}, **where)[0] == [
+        ("tags[]", "C"), ("tags[]", "D"), ("tags[]", "E"), ("t", "x"),
+    ]
+    # A hidden default re-read from the page is not sent again by its checkbox.
+    post = _form([("on", "0"), ("on", "1")])
+    html = (
+        '<form method="post" action="/p/save"><input type="hidden" name="on" value="0">'
+        '<input type="checkbox" name="on" value="1" checked></form>'
+    )
+    from site2cli.content.captured_forms import hidden_inputs
+
+    captured, _, error = build([post], hidden_inputs(html, post.url, post.page))
+    assert not error, error
+    assert replay_pairs(captured, html, {}, **where)[0] == [("on", "0"), ("on", "1")]
