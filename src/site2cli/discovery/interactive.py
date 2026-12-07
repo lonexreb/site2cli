@@ -348,16 +348,32 @@ class InteractiveSession:
 
         try:
             if await self._perform(page, act):
+                recorded = len(self.trace.steps)
                 if said[0]:
                     self._say(said[0])
-                    # ponytail: a replayed click on the checkbox would time out as
-                    # this one did. Upgrade: record the label's selector instead.
-                    self.trace.unsupported("a switch toggled through its label")
+                if info and info["tag"] == "input" and info["type"] in ("checkbox", "radio"):
+                    # Saved as the state the switch was left in, not as a click: a
+                    # replay on a record already in that state must not flip it.
+                    try:
+                        state = await locator.is_checked(timeout=1000)
+                    except Exception:
+                        state = None
+                    if state is None:
+                        self.trace.problems.append(
+                            "the state a switch was left in could not be read"
+                        )
+                    else:
+                        self.trace.add(
+                            "check",
+                            info=info,
+                            value=str(state).lower(),
+                            description=_label(node),
+                            resolve=True,
+                        )
                 else:
-                    recorded = len(self.trace.steps)
                     self.trace.add("click", info=info, description=_label(node), resolve=True)
-                    if may_write and len(self.trace.steps) > recorded:
-                        self._write_clicks[self._steps] = self.trace.steps[-1]
+                if may_write and len(self.trace.steps) > recorded:
+                    self._write_clicks[self._steps] = self.trace.steps[-1]
                 await self._after(page, f"Clicking {_label(node)}")
                 if may_write and self._navigated:
                     self._landed[self._steps] = unquote(urlsplit(page.url).path)
@@ -740,6 +756,9 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
     workflow = recorder.build(domain, name)
     workflow.may_write = any(step.may_write for step in workflow.steps)
     workflow.parameters, path = _parameterize(session)
+    for parameter in workflow.parameters:
+        # A write must be told every value: none is taken from this session.
+        parameter.required = workflow.may_write
     workflow.expect_path = session.final_path and path(session.final_path)
     save_workflow(workflow, get_config().workflows_dir)
     registry.save_workflow(workflow)
@@ -763,7 +782,11 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
     )
     if workflow.parameters:
         say(
-            "  Arguments, each optional, with the value of this session as its default: "
+            (
+                "  Arguments, each required (this session's values, as examples): "
+                if workflow.may_write
+                else "  Arguments, each optional, with the value of this session as its default: "
+            )
             + escape(", ".join(f"{p.name}={p.example}" for p in workflow.parameters))
         )
     waits = [step.expect for step in workflow.steps if step.expect]
@@ -788,7 +811,8 @@ def _parameterize(
     * An id segment of a navigated URL's path (a number, a UUID) is named after
       the word before it, as a captured form action names it (``id_name``):
       ``/edit/id/237/`` -> ``id``, ``/page_id/3/`` -> ``page_id``.
-    * The value of a ``fill`` is named after its field: the last non-numeric
+    * The value of a ``fill``, and the state a switch was left in (``check``, a
+      true/false argument), is named after its field: the last non-numeric
       bracketed part of the name attribute, else the name, else a stable id
       (``product[price]`` -> ``price``); ``value`` when the field has neither.
     * Names are made unique with ``_2``, ``_3``.
@@ -828,12 +852,14 @@ def _parameterize(
         if step.action == "navigate" and step.value:
             url = urlsplit(step.value)
             step.value = url._replace(path=path(url.path, new=True)).geturl()
-        elif step.action == "fill" and step.value is not None:
+        elif step.action in ("fill", "check") and step.value is not None:
             field_name = trace.fields.get(id(step), "")
             inner = [p for p in re.findall(r"\[([^\]]*)\]", field_name) if p and not p.isdigit()]
             base = re.sub(r"\W+", "_", inner[-1] if inner else field_name.split("[")[0])
             step.value = "{" + add(base.strip("_") or "value", step.value) + "}"
             step.parameterized = True
+            if step.action == "check":
+                parameters[-1].param_type = "boolean"
     checks = prechecks(session.form_posts)
     posts = [p for i, p in enumerate(session.form_posts) if i not in checks]
     for number, step in session._write_clicks.items():

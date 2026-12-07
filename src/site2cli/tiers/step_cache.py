@@ -189,7 +189,7 @@ class StepTrace:
     extract: dict[str, str] = field(default_factory=dict)
     # Steps that submit a non-GET form: a write whatever the action's endpoint says.
     certain_writes: list[WorkflowStep] = field(default_factory=list)
-    # The name (or stable id) of the field each fill step typed into, by id(step).
+    # The name (or stable id) of the field each fill or check step set, by id(step).
     fields: dict[int, str] = field(default_factory=dict)
 
     async def inspect(self, target: Any, role: tuple[str, str] | None = None) -> dict | None:
@@ -232,7 +232,7 @@ class StepTrace:
         """
         text = None if value is None else str(value)
         may_write = False
-        if action in ("click", "fill", "select"):
+        if action in ("click", "check", "fill", "select"):
             if info is None:
                 self.problems.append(f"the element of a {action} step could not be inspected")
                 return
@@ -247,7 +247,7 @@ class StepTrace:
                 # The tag locator_for_node puts on an element lasts one page load.
                 self.problems.append("a step's selector only exists for one page load")
                 return
-            if action == "click":
+            if action in ("click", "check"):
                 may_write = _click_may_write(info)
             elif info["type"] == "password" or _SECRET_NAME.search(info["names"]):
                 self.problems.append("a value was typed into a password or credential field")
@@ -268,7 +268,7 @@ class StepTrace:
             may_write=may_write,
         )
         self.steps.append(step)
-        if action == "fill" and info:
+        if action in ("fill", "check") and info:
             self.fields[id(step)] = info.get("field") or ""
         if action == "click" and info and info["submit"] and may_write:
             self.certain_writes.append(step)

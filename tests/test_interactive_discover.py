@@ -265,7 +265,11 @@ def test_fill_then_search_discovers_the_parameter_and_saves_a_replayable_workflo
     # the typed text is an argument named after the box, with "widget" as default.
     router = Router(_registry())
     assert "--submit" in asyncio.run(router.execute(site.domain, "find-widget", {}))["error"]
-    result = asyncio.run(router.execute(site.domain, "find-widget", {}, confirm_submit=True))
+    refused = asyncio.run(router.execute(site.domain, "find-widget", {}, confirm_submit=True))
+    assert "Missing argument(s): q" in refused["error"]  # a write takes no session value
+    result = asyncio.run(
+        router.execute(site.domain, "find-widget", {"q": "widget"}, confirm_submit=True)
+    )
     assert result.get("transport") == "workflow", result
     assert result["arguments"] == {"q": "widget"}
     asyncio.run(router.execute(site.domain, "find-widget", {"q": "gadget"}, confirm_submit=True))
@@ -386,7 +390,12 @@ def test_fill_leaves_exactly_the_text_in_a_box_the_page_fills_itself(
     from site2cli.router import Router
 
     result = asyncio.run(
-        Router(_registry()).execute(site_key(base_url), "check-sku", {}, confirm_submit=True)
+        Router(_registry()).execute(
+            site_key(base_url),
+            "check-sku",
+            {"s": "site2cli-capture-b2", "c": "ab1"},
+            confirm_submit=True,
+        )
     )
     assert result.get("transport") == "workflow", result
     assert _Site.queries[1:] == ["site2cli-capture-b2|AB1"]
@@ -409,7 +418,9 @@ def test_switch_drawn_as_a_hidden_checkbox_under_its_label_is_toggled(
     # The step says what was done in place of a click on the element itself.
     assert out.count("Clicked its label") == 2 and out.count("Set directly") == 1, out
     assert out.count("Now on.") == 2 and out.count("Now off.") == 1, out
-    assert "a switch toggled through its label" in out  # not saved as replayable steps
+    # The switches are replayable as states now (issue #138), so the steps are offered;
+    # here the workflow (named "n") is not confirmed.
+    assert "saving was not confirmed" in out and "cannot be replayed" not in out
 
 
 def test_switch_whose_change_starts_a_slow_navigation_is_toggled_once(

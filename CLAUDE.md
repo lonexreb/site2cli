@@ -118,12 +118,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1280 unit/integration tests (no network)
+pytest                    # 1282 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1286 tests (1280 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1288 tests (1282 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -196,7 +196,7 @@ pytest -v                 # Verbose output
 - `test_webmcp_discovery.py` — Listing tools a page declares via WebMCP (`discover --webmcp`)
 - `test_step_cache.py` — Saving and replaying LLM-driven browser steps; writes and secrets never saved by default
 - `test_interactive_discover.py` — `discover --interactive` with scripted commands; confirmation before writes, typed secrets scrubbed; multi-selects listed with their options, `select N A,B` (#127)
-- `test_interactive_workflow_replay.py` — A workflow saved by `discover --interactive` runs on another record (#138): a unique `name` before a per-load id, typed values and URL ids saved as arguments with the session's values as defaults, unknown or missing arguments refused, the replay waits for the save the session saw and fails with `requires_review` without it, a workflow that may write runs only with `run --submit` (router, pipelines and CLI) (9 tests; real Chromium, skips if absent)
+- `test_interactive_workflow_replay.py` — A workflow saved by `discover --interactive` runs on another record (#138): a unique `name` before a per-load id, typed values and URL ids saved as arguments with the session's values as defaults, unknown or missing arguments refused, the replay waits for the save the session saw and fails with `requires_review` without it, a workflow that may write runs only with `run --submit` (router, pipelines and CLI) and takes no value from the session (every argument required), a successful write says which save request was answered, a switch is saved as a state and not flipped when already there (11 tests; real Chromium, skips if absent)
 - `test_page_actions.py` — `discover --page`: a table-less page as an action (HTML navigation, login page is not success)
 - `test_html_form_actions.py` — `discover --form`: read a form's field values, never submit; secrets redacted
 - `test_serve.py` — `serve`: loopback bind, bearer token, Host check, writes refused by default, unknown action/argument, credentials scrubbed (13 tests)

@@ -548,7 +548,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
     so `run ... id=872 price=51.00` ignored both and opened product 237. A typed value is now
     an argument named after its field (`product[price]` -> `price`), an id segment of a
     navigated path one named after the word before it (`/edit/id/237/` -> `id`, the naming
-    captured form actions use), each with the session's value as default. An argument the
+    captured form actions use). An argument the
     steps have no slot for, or a slot with no value, is refused before a browser opens, and
     the result carries `arguments`: the record and values used.
   - *False success.* With those fixed by hand every step "succeeded" in 3.4 s and the price was
@@ -563,10 +563,26 @@ Newest entries at the bottom of each section. Tracking issue: #52.
     needs `run --submit`, like a captured form action; the MCP server, `serve`, pipelines and
     `--session` have no way to give that, so there it is refused.
 
+  Run on the real admin afterwards, the saved file worked unedited for text fields:
+  `set_price id=N price=P --submit` changed only the price on three products (3.5 to 3.8 s),
+  a CMS page's title was changed with its content byte-identical, a price the page rejects
+  was reported failed after the 15 s wait, and both refusals fired before a browser opened.
+  That run also found a wrong-data hazard the fixtures had not: a default is a silent
+  argument. `set_price id=872 --submit` wrote the recording's 62.10 to product 872, because
+  the session's values had been saved as defaults. For a workflow that may write every
+  argument is now required and the session's value is only shown as an example in the
+  refusal; a workflow that only reads keeps its defaults. A convenience that is harmless
+  for a read is a wrong write for a write. Also from that run: a successful replay now
+  says what its success rests on (`outcome`, `submitted`, and `evidence` naming the save
+  request that was answered; the value is not read back), `final_page` is the page the
+  save landed on, and a switch is saved as the state it was left in (`check`, a true/false
+  argument found by the checkbox's `name`), so a replay on a record already in that state
+  does not flip it; before, a session that toggled a switch was not saved at all.
+
   Not covered: a save sent as JSON or with a file upload gets no `expect` (said at save
   time); ids in a query string and `select` values stay literal; steps remembered from an
-  LLM-driven run keep their own rules; the fixes were checked on local fixtures written from
-  the real site's saved and hand-edited files, not run against the real site again.
+  LLM-driven run keep their own rules; the switch step and the required-argument rule were
+  checked on local fixtures only, not on the real site.
 
 ## Process notes
 

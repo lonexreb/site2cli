@@ -20,7 +20,13 @@ from site2cli.outcome import (
 )
 from site2cli.registry import SiteRegistry, site_key
 from site2cli.tiers.browser_explorer import BrowserExplorer
-from site2cli.tiers.cached_workflow import WorkflowPlayer, load_workflow, save_workflow, slots
+from site2cli.tiers.cached_workflow import (
+    WorkflowPlayer,
+    as_switch,
+    load_workflow,
+    save_workflow,
+    slots,
+)
 from site2cli.tiers.direct_api import DirectAPIExecutor
 
 # Per-run notes for remembering Tier 1 steps (issue #16): whether writes may be
@@ -198,13 +204,22 @@ class Router:
                     refused = _workflow_refusal(workflow, params, bool(notes.get("confirm_submit")))
                     if refused:
                         return refused  # before a browser is opened
-                    defaults = {p.name: p.example for p in workflow.parameters if p.example}
+                    # Only steps that read fall back on the session's values: a write
+                    # with a value nobody gave would change a record with it.
+                    defaults = {
+                        p.name: p.example
+                        for p in workflow.parameters
+                        if p.example and not workflow.may_write
+                    }
                     used = {**defaults, **{k: str(v) for k, v in params.items()}}
                 result = await self._workflow_player.replay(
                     workflow, used, start_url=site.base_url
                 )
                 # Which record and values the steps ran with, defaults included.
-                said = {"arguments": used} if used and not workflow.auto_cached else {}
+                said: dict = {"arguments": used} if used and not workflow.auto_cached else {}
+                if workflow.may_write and not workflow.auto_cached and "outcome" not in result:
+                    if outcome_of(result) is Outcome.SUCCESS:
+                        said.update(_write_evidence(result))
                 return {**result, "transport": "workflow", **said}
 
         elif tier == Tier.BROWSER:
@@ -358,6 +373,8 @@ def _workflow_refusal(workflow: RecordedWorkflow, params: dict, confirmed: bool)
     known = sorted({p.name for p in workflow.parameters} | slots(workflow))
     takes = {"known_arguments": known}
     if workflow.may_write and not confirmed:
+        # The very dict a captured form action answers with when --submit is
+        # missing (direct_api._submit_form): its keys are what callers test.
         return {
             **failure(
                 Outcome.FAILED,
@@ -367,17 +384,25 @@ def _workflow_refusal(workflow: RecordedWorkflow, params: dict, confirmed: bool)
                 invalid_arguments=True,
             ),
             "confirmation_required": True,
-            **takes,
         }
     unknown = sorted(set(params) - set(known))
-    given = set(params) | {p.name for p in workflow.parameters if p.example}
-    missing = sorted(slots(workflow) - given)
-    if unknown or missing:
+    examples = {p.name: p.example for p in workflow.parameters if p.example}
+    if workflow.may_write:
+        # Every argument must be given: one left out would be written with the
+        # value of the recording session, on whatever record was asked for.
+        said = {n: f" (for example {v}, the recording's value)" for n, v in examples.items()}
+        missing = [name + said.get(name, "") for name in known if name not in params]
+    else:
+        missing = sorted(slots(workflow) - set(params) - set(examples))
+    switches = {p.name for p in workflow.parameters if p.param_type == "boolean"}
+    unclear = sorted(n for n in switches & set(params) if as_switch(str(params[n])) is None)
+    if unknown or missing or unclear:
         return {
             **failure(
                 Outcome.FAILED,
                 (f"Unknown argument(s): {', '.join(unknown)}. " if unknown else "")
                 + (f"Missing argument(s): {', '.join(missing)}. " if missing else "")
+                + (f"Give true or false for: {', '.join(unclear)}. " if unclear else "")
                 + f"This workflow takes: {', '.join(known) or 'no arguments'}. Nothing was opened.",
                 dispatched=False,
                 invalid_arguments=True,
@@ -385,6 +410,23 @@ def _workflow_refusal(workflow: RecordedWorkflow, params: dict, confirmed: bool)
             **takes,
         }
     return None
+
+
+def _write_evidence(result: dict) -> dict:
+    """What a finished replay of steps that may write is evidence of, under the
+    ``outcome`` and ``submitted`` keys a captured form action answers with."""
+    saw = [f"{s['saw']} ({s['status']})" for s in result.get("results") or [] if s.get("saw")]
+    if saw:
+        evidence = (
+            "Success means the save request recorded for these steps was sent and answered: "
+            f"{'; '.join(saw)}. The saved values were not read back."
+        )
+    else:
+        evidence = (
+            "Every step ran, but no save request was recorded for these steps, so nothing"
+            " shows that anything was saved."
+        )
+    return {"outcome": Outcome.SUCCESS.value, "submitted": bool(saw), "evidence": evidence}
 
 
 def _no_all_pages(why: str) -> dict:

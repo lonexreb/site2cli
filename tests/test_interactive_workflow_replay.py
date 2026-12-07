@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 from site2cli.cli import app
 from site2cli.config import extra_headers, get_config, reset_config
 from site2cli.models import (
+    EndpointInfo,
     OrchestrationPipeline,
     OrchestrationStep,
     ParameterInfo,
@@ -37,6 +38,7 @@ from site2cli.registry import SiteRegistry, site_key
 from site2cli.router import Router
 from site2cli.tiers import cached_workflow
 from site2cli.tiers.cached_workflow import load_workflow, save_workflow
+from site2cli.tiers.direct_api import DirectAPIExecutor
 from site2cli.tiers.step_cache import StepTrace
 
 EDIT = """<html><head><title>Product</title></head><body><div id="root"></div>
@@ -64,6 +66,19 @@ document.getElementById('save-button').onclick = async () => {
 };
 </script></body></html>"""
 
+# A switch as a shop admin draws it: a checkbox nothing can hit, under its label.
+RULE = """<html><head><title>Rule</title><style>
+.sw { position: relative; display: block; height: 30px; }
+.sw label { position: relative; display: inline-block; width: 60px; height: 24px;
+  background: #ccc; }
+.sw input { position: absolute; opacity: 0; width: 60px; height: 24px; margin: 0;
+  clip: rect(0, 0, 0, 0); overflow: hidden; }
+</style></head><body><form action="/admin/rule/save/id/%s" method="post">
+<div class="sw"><input type="checkbox" id="T7K3B" name="rule[active]" value="1"
+  aria-label="Active"%s><label for="T7K3B"></label></div>
+<button type="submit">Save</button></form>
+<script>fetch('/api/attributes');</script></body></html>"""
+
 # Two boxes share a name and have generated ids; the third has nothing a replay could use.
 TWINS = """<html><body>
 <input id="A1B2C3" name="qty" aria-label="First quantity">
@@ -74,6 +89,7 @@ TWINS = """<html><body>
 
 class _Shop(BaseHTTPRequestHandler):
     products: dict[str, dict[str, str]] = {}
+    rules: dict[str, bool] = {}
     saves: list[str] = []
     validations: list[str] = []
     pause = 100  # ms between the answered check and the form POST
@@ -92,6 +108,8 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(TWINS)
         elif self.path == "/api/attributes":
             self._send(json.dumps({"attributes": [{"code": "price"}]}), "application/json")
+        elif self.path.startswith("/admin/rule/edit/id/"):
+            self._send(RULE % (parts[5], " checked" * self.rules[parts[5]]))
         elif self.path.startswith("/admin/product/edit/id/") and parts[5] in self.products:
             record = {"id": parts[5], "pause": type(self).pause, **self.products[parts[5]]}
             self._send(EDIT % json.dumps(record))
@@ -106,6 +124,14 @@ class _Shop(BaseHTTPRequestHandler):
             type(self).validations.append(parts[5])
             price = fields.get("product[price]", "")
             self._send(json.dumps({"error": not price.replace(".", "").isdigit()}), "text/json")
+            return
+        if parts[2] == "rule":
+            self.rules[parts[5]] = "rule[active]" in fields
+            type(self).saves.append(parts[5])
+            self.send_response(302)
+            self.send_header("Location", f"/admin/rule/edit/id/{parts[5]}/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         record = self.products[parts[5]]
         record["name"], record["price"] = fields["product[name]"], fields["product[price]"]
@@ -125,6 +151,7 @@ def base_url() -> Iterator[str]:
         "237": {"set": "9", "name": "Sweatshirt", "price": "60.00"},
         "872": {"set": "10", "name": "Yoga Pant", "price": "45.00"},
     }
+    _Shop.rules = {"3": False, "4": True, "5": False}
     _Shop.saves, _Shop.validations, _Shop.pause = [], [], 100
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -199,8 +226,8 @@ def _saved_by_hand(base_url: str, *, expect: bool = True, may_write: bool = True
             click,
         ],
         parameters=[
-            ParameterInfo(name="id", location="body", example="237"),
-            ParameterInfo(name="price", location="body", example="62.10"),
+            ParameterInfo(name="id", location="body", example="237", required=may_write),
+            ParameterInfo(name="price", location="body", example="62.10", required=may_write),
         ],
         may_write=may_write,
     )
@@ -269,9 +296,10 @@ def test_typed_value_and_record_id_are_saved_as_arguments(
     assert workflow.steps[0].value == base_url + "/admin/product/edit/id/{id}/"
     assert (workflow.steps[1].value, workflow.steps[1].parameterized) == ("{price}", True)
     assert [(p.name, p.example, p.required) for p in workflow.parameters] == [
-        ("id", "237", False),
-        ("price", "62.10", False),
+        ("id", "237", True),  # required: the steps write
+        ("price", "62.10", True),
     ]
+    assert "each required" in out
     assert "set_price id=<value> price=<value> --submit" in out.replace("\n", "")
     assert "id=237, price=62.10" in out
 
@@ -291,9 +319,30 @@ def test_unknown_argument_is_rejected_and_the_output_names_what_was_used(
     assert _Shop.products["872"] == {"set": "10", "name": "Yoga Pant", "price": "51.00"}
     assert _Shop.products["237"]["price"] == "60.00"
 
-    # Nothing given: the record and value of the recording, and the result says so.
-    assert _run(site, {}, confirm_submit=True)["arguments"] == {"id": "237", "price": "62.10"}
-    assert _Shop.saves == ["872", "237"]
+    assert _Shop.saves == ["872"]
+
+
+def test_write_needs_every_argument_and_a_read_keeps_the_session_values(
+    base_url: str, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    # On the real admin `set_price id=872 --submit` wrote the recording's 62.10 to 872.
+    site = _saved_by_hand(base_url)
+    with monkeypatch.context() as patched:
+        _no_browser(patched)
+        refused = _run(site, {"id": "872"}, confirm_submit=True)
+        nothing = _run(site, {}, confirm_submit=True)
+    assert refused["invalid_arguments"] and refused["dispatched"] is False
+    assert "Missing argument(s): price (for example 62.10, the recording's value)" in (
+        refused["error"]
+    )
+    assert "id (for example 237" in nothing["error"] and "price (for example" in nothing["error"]
+    assert _Shop.validations == [] and _Shop.products["872"]["price"] == "45.00"
+
+    # Steps that only read (here: marked so) still fall back on the session's values.
+    _saved_by_hand(base_url, may_write=False)
+    read = _run(site, {"id": "872"})
+    assert read["arguments"] == {"id": "872", "price": "62.10"}, read
+    assert "submitted" not in read and "evidence" not in read
 
 
 def test_slot_without_a_value_is_missing_not_typed_literally(
@@ -323,8 +372,13 @@ def test_replay_waits_for_the_save_the_session_saw(
 
     result = _run(site_key(base_url), {"id": "872", "price": "51.00"}, confirm_submit=True)
 
-    assert result.get("outcome", "success") == "success", result
     assert result["results"][2]["saw"] == "POST /admin/product/save/id/872/set/10/back/edit"
+    # The keys a captured form action answers with, and what the success rests on.
+    assert (result["outcome"], result["submitted"]) == ("success", True), result
+    assert "POST /admin/product/save/id/872/set/10/back/edit (302)" in result["evidence"]
+    assert "not read back" in result["evidence"]
+    # The page the save landed on, not the one the click was made on.
+    assert result["final_page"]["url"].endswith("/admin/product/edit/id/872/set/10/back/edit/")
     assert _Shop.saves == ["237", "872"] and _Shop.products["872"]["price"] == "51.00"
     assert _Shop.products["872"]["name"] == "Yoga Pant"  # one field changed, on that record
 
@@ -357,7 +411,11 @@ def test_workflow_that_may_write_runs_only_with_submit(
     # The MCP server and `serve` call the router exactly like this.
     refused = _run(site, {"id": "872", "price": "51.00"})
     assert refused["confirmation_required"] and "--submit" in refused["error"]
-    assert refused["dispatched"] is False
+    # Key for key what a captured form action answers without --submit.
+    form = EndpointInfo(method="POST", path_pattern="/save", html_form_submit={})
+    entry = SiteEntry(domain=site, base_url=base_url)
+    as_form = asyncio.run(DirectAPIExecutor().execute(entry, form, {}))
+    assert {**refused, "error": ""} == {**as_form, "error": ""}
 
     # A pipeline step goes through the same router and is refused the same way.
     step = OrchestrationStep(
@@ -387,3 +445,50 @@ def test_submit_flag_reaches_a_workflow_and_a_read_only_one_needs_none(
     _saved_by_hand(base_url, may_write=False)
     assert "outcome" not in _run(site, {"id": "237", "price": "1.00"})
     assert _Shop.saves == ["872", "237"]
+
+
+# --- switches ---------------------------------------------------------------------
+
+
+def test_switch_is_saved_as_a_state_and_a_replay_does_not_flip_one_already_there(
+    base_url: str, data_dir: Path, monkeypatch: pytest.MonkeyPatch, chromium: None
+) -> None:
+    script = data_dir / "commands.txt"
+    # [1] Active (toggled through its label), [2] Save; no write action; name; save it.
+    script.write_text("1\ny\n2\ny\ndone\nn\nenable_rule\ny\n")
+    url = f"{base_url}/admin/rule/edit/id/3/"
+    done = CliRunner().invoke(
+        app, ["discover", url, "--interactive", "--commands", str(script), "--no-enhance"]
+    )
+    assert done.exit_code == 0 and "Clicked its label" in done.output, done.output
+    assert _Shop.rules["3"] is True
+    workflow = load_workflow(next(get_config().workflows_dir.glob("*.json")))
+    switch = workflow.steps[1]
+    assert (switch.action, switch.selector, switch.value) == (
+        "check", 'input[name="rule[active]"]', "{active}",
+    ), done.output
+    assert [(p.name, p.param_type, p.example) for p in workflow.parameters] == [
+        ("id", "string", "3"),
+        ("active", "boolean", "true"),
+    ]
+
+    def run(**params: str) -> dict:
+        router = Router(_registry())
+        return asyncio.run(
+            router.execute(site_key(base_url), "enable_rule", params, confirm_submit=True)
+        )
+
+    # Rule 4 is already on: its switch is left alone, and the save keeps it on.
+    kept = run(id="4", active="true")
+    assert kept["results"][1] == {
+        "step": 1, "action": "check", "success": True, "checked": True, "changed": False,
+    }, kept
+    assert _Shop.rules == {"3": True, "4": True, "5": False} and _Shop.saves[-1] == "4"
+    # Rule 5 is off: toggled, through the label as in the session, and saved.
+    assert run(id="5", active="on")["results"][1]["changed"] is True
+    assert _Shop.rules["5"] is True
+    assert run(id="5", active="false")["results"][1]["changed"] is True
+    assert _Shop.rules["5"] is False
+
+    _no_browser(monkeypatch)
+    assert "Give true or false for: active" in run(id="4", active="maybe")["error"]

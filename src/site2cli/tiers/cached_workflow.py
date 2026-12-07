@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
+from collections.abc import Awaitable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -318,10 +319,37 @@ class WorkflowPlayer:
 
         elif step.action == "click":
             if step.expect:
-                return await self._click_and_see(page, step, params, lenient)
+                return await self._act_and_see(
+                    page, step, params, lenient, page.click(step.selector or "", timeout=5000)
+                )
             await page.click(step.selector or "", timeout=5000)
             await self._settle(page, lenient)
             return {}
+
+        elif step.action == "check":
+            # A switch is set, not clicked: a record already in the wanted state
+            # is left alone (issue #138).
+            from site2cli.discovery.interactive import _click as click_switch
+
+            want = as_switch(value or "")
+            if want is None:
+                raise ValueError(f"not true or false: {value!r}")
+            box = page.locator(step.selector or "")
+            if await box.is_checked(timeout=5000) == want:
+                return {"checked": want, "changed": False}
+            toggle = click_switch(box, {"tag": "input", "type": "checkbox"})
+            seen = {}
+            if step.expect:
+                seen = await self._act_and_see(page, step, params, lenient, toggle)
+            else:
+                await toggle
+            try:
+                now = await box.is_checked(timeout=2000)
+            except Exception:
+                now = None  # the page moved on: the awaited request is the evidence
+            if now is not want and (now is not None or not step.expect):
+                raise RuntimeError(f"the switch was toggled but is not {'on' if want else 'off'}")
+            return {"checked": want, "changed": True, **seen}
 
         elif step.action == "press":
             await page.keyboard.press(value or "Enter")
@@ -362,8 +390,13 @@ class WorkflowPlayer:
         else:
             return {"warning": f"Unknown action: {step.action}"}
 
-    async def _click_and_see(
-        self, page: Page, step: WorkflowStep, params: dict[str, str], lenient: bool
+    async def _act_and_see(
+        self,
+        page: Page,
+        step: WorkflowStep,
+        params: dict[str, str],
+        lenient: bool,
+        act: Awaitable[object],
     ) -> dict:
         """Click, then wait for the request the recording session saw this click
         cause (issue #138): a page may validate first and send its form later
@@ -383,21 +416,38 @@ class WorkflowPlayer:
             )
         )
         site = urlsplit(page.url).netloc
+        commits: list[int] = []  # main-frame navigations so far; [0] is the count at the request
+
+        def committed(frame: object) -> None:
+            if frame is page.main_frame:
+                commits.append(len(commits))
 
         def seen(request: object) -> bool:
             url = urlsplit(request.url)
-            return (
+            found = (
                 request.method == method
                 and url.netloc == site
                 and wanted.fullmatch(unquote(url.path)) is not None
                 and (method == "POST" or request.is_navigation_request())
             )
+            if found:
+                commits[:] = [0]
+            return found
 
+        page.on("framenavigated", committed)
         try:
             async with page.expect_request(seen, timeout=SAVE_WAIT_MS) as waiting:
-                await page.click(step.selector or "", timeout=5000)
+                await act
             request = await waiting.value
             response = await asyncio.wait_for(request.response(), SAVE_WAIT_MS / 1000)
+            if request.is_navigation_request():
+                # The page the save lands on (after its redirect) is the one to
+                # report and to run the next step on.
+                # ponytail: 5 s; an answer that opens no page (a download) costs that.
+                for _ in range(50):
+                    if len(commits) > 1:
+                        break
+                    await page.wait_for_timeout(100)
         except Exception as exc:
             first = (str(exc).splitlines() or [""])[0][:200]
             raise RuntimeError(
@@ -405,6 +455,8 @@ class WorkflowPlayer:
                 f" {_substitute(template, params)} with an answer, which this step caused"
                 f" when it was recorded: nothing shows it saved ({type(exc).__name__}: {first})"
             ) from exc
+        finally:
+            page.remove_listener("framenavigated", committed)
         status = response.status if response else None
         if status is None or status >= 400:
             raise RuntimeError(f"{method} {urlsplit(request.url).path} was answered with {status}")
@@ -427,6 +479,14 @@ def _substitute(text: str, params: dict[str, str]) -> str:
     """Put arguments into ``{name}`` slots, in one pass: a value that itself
     contains braces is never read as another slot. An unknown slot stays."""
     return _SLOT.sub(lambda m: str(params.get(m[1], m[0])), text)
+
+
+def as_switch(text: str) -> bool | None:
+    """An argument for a switch as a state, or ``None`` when it is neither."""
+    word = text.strip().lower()
+    if word in ("true", "1", "on", "yes"):
+        return True
+    return False if word in ("false", "0", "off", "no") else None
 
 
 def slots(workflow: RecordedWorkflow) -> set[str]:
