@@ -140,11 +140,14 @@ _ENABLER_JS = """function() {
 # what is asked of each one that has a value, to apply the rule `fill` hides by.
 _VALUE_ROLES = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
 # A <select> holds one of its own options, never typed text: it has no secret.
+# The value comes back with the type and names, so the value listed is the one
+# the secret check was made for (a page may rename and empty a box in between).
 _SECRET_JS = """function() {
-  if (this.tagName === 'SELECT') return '\\n';
+  if (this.tagName === 'SELECT')
+    return '\\n\\n' + [...this.selectedOptions].map((o) => o.label).join(', ');
   return (this.getAttribute('type') || '').toLowerCase() + '\\n'
     + [this.getAttribute('name'), this.id, this.getAttribute('autocomplete')]
-      .filter(Boolean).join(' ');
+      .filter(Boolean).join(' ') + '\\n' + (this.value ?? this.innerText ?? '');
 }"""
 MAX_VALUE = 40
 MASK = "********"
@@ -191,7 +194,7 @@ class InteractiveSession:
     _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
     _hints: dict[int, str] = field(default_factory=dict)  # DOM node -> what tells it apart
-    _shown: set[int] = field(default_factory=set)  # DOM nodes of boxes whose value may be listed
+    _shown: dict[int, str] = field(default_factory=dict)  # DOM node -> the value it may list
     _revealed: Revealed = field(default_factory=Revealed)  # what each page showed at first
     _offset: int = 0
     _reported: int = 0
@@ -798,9 +801,10 @@ class InteractiveSession:
             except Exception:
                 hints = []  # the page is moving on: listed without hints
             self._hints = {n.backend_node_id: _clean(h) for n, h in zip(same, hints) if h}
-        # ponytail: checked, value and expanded come from the tree just read. The
+        # ponytail: checked and expanded come from the tree just read, and it says
+        # which controls hold a value. The
         # tree does not say a box is a password or what it is named, so the boxes
-        # that hold a value are asked for type and names in one batch (one CDP
+        # that hold a value are asked for type, names and value in one batch (one CDP
         # session, at most MAX_HINTS boxes); one not asked or not answered is
         # listed as "(hidden)". A dropdown is asked too: one that takes typed text
         # (an input with a list) is a box like any other.
@@ -809,7 +813,7 @@ class InteractiveSession:
             for n in self._items
             if n.role in _VALUE_ROLES and n.value and n.backend_node_id is not None
         ][:MAX_HINTS]
-        self._shown = set()
+        self._shown = {}
         if filled:
             try:
                 kinds = await ask_nodes(page, filled, _SECRET_JS)
@@ -817,9 +821,10 @@ class InteractiveSession:
                 kinds = []  # the page is moving on: values stay hidden
             for node, kind in zip(filled, kinds):
                 if isinstance(kind, str):
-                    kind, _, names = kind.partition("\n")
+                    kind, _, rest = kind.partition("\n")
+                    names, _, value = rest.partition("\n")
                     if kind != "password" and not _SECRET_NAME.search(names):
-                        self._shown.add(node.backend_node_id)
+                        self._shown[node.backend_node_id] = value
         self._offset = 0
         self._options = {}
         for at, node in enumerate(nodes):
@@ -880,10 +885,12 @@ class InteractiveSession:
             if node.mixed or node.checked is not None:
                 state += " [-]" if node.mixed else " [x]" if node.checked else " [ ]"
         elif node.role in _VALUE_ROLES and node.value:
-            if node.backend_node_id not in self._shown:
+            value = self._shown.get(node.backend_node_id or 0)
+            if value is None:
                 state += " = (hidden)"
-            else:
-                value = "".join(ch for ch in node.value if ch.isprintable())
+            elif value:
+                # A typed secret is masked whole, before the value is cut.
+                value = "".join(ch for ch in str(self._clean(value)) if ch.isprintable())
                 cut = "\u2026" if len(value) > MAX_VALUE else ""
                 state += f' = "{value[:MAX_VALUE]}{cut}"'
         # ponytail: a closed dropdown is the usual case and says nothing.

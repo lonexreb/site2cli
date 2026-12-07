@@ -695,10 +695,11 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   interactive list named a grid's row checkboxes without saying which were ticked, and a box
   just filled was listed with no value. Now a checkbox, radio or switch shows `[x]`, `[ ]` or
   `[-]`, a text box `= "value"` (40 characters), a dropdown its chosen option, and an element
-  that opens `(expanded)` / `(collapsed)`. All of it comes from the accessibility tree read
+  that opens `(expanded)` / `(collapsed)`. Checked and expanded come from the accessibility tree read
   the list is already built from. The tree does not say a box is a password or what it is
   named, so every control that holds a value (a dropdown too: an input with a list takes typed
-  text) is asked for type and names in one batch and the
+  text) is asked for type, names and value in one batch (the value listed must be the one the
+  check was made for, and a typed secret is masked before the value is cut) and the
   `fill` rule is applied: a password or secret-named box shows `= (hidden)`, as does any box
   that was not asked or did not answer. Numbering, the `[@N]` text of the LLM tier and saved
   selectors are unchanged. A native `<select>` always reports "collapsed", so a closed

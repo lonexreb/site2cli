@@ -671,6 +671,44 @@ def test_list_shows_the_state_of_controls_and_never_a_secret_value(
     assert "(no elements)" in lists[-1]
 
 
+def test_typed_secret_is_not_shown_cut_short_in_another_box(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Review of #143: the value was cut to 40 characters before the typed secret was
+    # looked for, so its first 40 characters were listed.
+    secret = "pw-" + "Zk7q" * 12
+    code, out = _session(
+        f"{base_url}/state", data_dir, f"fill 9 {secret}", f"fill 6 {secret}", "list", "quit"
+    )
+    assert code == 0, out
+    assert '[6] textbox "Comment" = "********"' in out, out
+    assert secret[:12] not in out
+
+
+def test_value_listed_is_the_one_read_with_the_type_and_names(
+    base_url: str, data_dir: Path, chromium: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Review of #143: the value came from the tree and the secret check from a later
+    # read; a page that renamed and emptied the box in between had its old value listed.
+    from site2cli.discovery import interactive
+
+    real = interactive.ask_nodes
+
+    async def late(page: object, nodes: list, function: str, **kwargs: object) -> list:
+        if function is interactive._SECRET_JS:
+            await page.evaluate(
+                "() => { const k = document.querySelector('[name=api_token]');"
+                " if (k) { k.value = ''; k.name = 'q'; } }"
+            )
+        return await real(page, nodes, function, **kwargs)
+
+    monkeypatch.setattr(interactive, "ask_nodes", late)
+    code, out = _session(f"{base_url}/state", data_dir, "quit")
+    assert code == 0, out
+    assert '[10] textbox "Key"' in _listed(out) and "tok-Zz81-xy" not in out, out
+    assert '[8] spinbutton "Qty" = "3"' in out and '[11] combobox "Status" = "Shipped"' in out
+
+
 def test_state_display_leaves_the_numbering_as_it_was(
     base_url: str, data_dir: Path, chromium: None
 ) -> None:
