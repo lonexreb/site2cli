@@ -220,7 +220,7 @@ NOTE_SCRIPT = "<html><body>" + SCRIPT % {
 } + "</body></html>"
 
 
-def _goods_page(product: int, drawn: bool = False, box: bool = False) -> str:
+def _goods_page(product: int, drawn: bool = False, box: object = False) -> str:
     """A product form built by script (no field is in the HTML): a name, a price
     and a status. ``drawn`` adds a switch that is no form control and has no
     name: clicking it sets the status through the page's script."""
@@ -229,7 +229,12 @@ add('input', 'product[price]', 'Price', '9.00');
 const st = add('select', 'product[status]', 'Status');
 for (const v of ['1', '2']) st.add(new Option('Status ' + v, v));"""
     if box:
-        fields += "\nadd('input', 'product[featured]', 'Featured', '1', 'checkbox');"
+        fields += "\nconst cb = add('input', 'product[featured]', 'Featured', '1', 'checkbox');"
+    if box == "saves":
+        # The switch saves at once: its change handler posts the form by fetch.
+        fields += """
+cb.onchange = () => fetch(f.action, {method: 'POST',
+  headers: {'X-Requested-With': 'XMLHttpRequest'}, body: new URLSearchParams(new FormData(f))});"""
     if drawn:
         fields += """
 const sw = document.createElement('div'); sw.setAttribute('role', 'switch');
@@ -294,7 +299,11 @@ class _Shop(BaseHTTPRequestHandler):
         elif parts[0] == "goods":
             self._send(
                 200,
-                _goods_page(int(parts[1]), drawn=self.mode == "drawn", box=self.mode == "box"),
+                _goods_page(
+                    int(parts[1]),
+                    drawn=self.mode == "drawn",
+                    box={"box": True, "saves": "saves"}.get(self.mode, False),
+                ),
             )
         elif parts[0] == "cms":
             # The form is in the HTML only in mode "cms_html": else a script builds it.
@@ -2435,3 +2444,60 @@ def test_edited_numbered_field_gives_way_to_the_other_records_own_fields(base_ur
         "form_key": "fk-ship", "shipment[items][1565]": "2", "shipment[items][1566]": "3",
         "shipment[comment_text]": "",
     }
+
+
+# --- review findings on PR #140 -------------------------------------------------
+
+
+def test_edited_value_that_happens_to_equal_the_url_id_is_still_an_edit(base_url: str) -> None:
+    # Product 2 was set to status 2: the same text as the id in the URL, and no more.
+    action, note = _register(base_url, _goods(base_url, 2, STATUS))
+    assert action is not None, note
+    fields = action.endpoint.html_form_submit["captured"]["fields"]
+    assert {"name": STATUS, "edited": True} in fields
+    refused = _run(base_url, action.name, f"{PRICE}=5", "--submit")
+    assert refused["invalid_arguments"] and STATUS in refused["error"], refused
+
+
+def test_static_edit_is_judged_for_each_capture_on_its_own() -> None:
+    from site2cli.content.captured_forms import edited_fields
+
+    def capture(record: int, held: str) -> FormPost:
+        page = f"http://h/notes/{record}"
+        html = f'<form method="post" action="/notes/{record}/save"><textarea name="text">'
+        return FormPost(
+            page=page, url=f"{page}/save", pairs=[("text", "a\r\nb")],
+            page_html=f"<html><body>{html}{held}</textarea></form></body></html>",
+        )
+
+    # The first record held the same text (other line endings only); the second
+    # held another text, so there the posted one is an edit.
+    assert edited_fields([capture(1, "a\nb")]) == set()
+    assert edited_fields([capture(1, "a\nb"), capture(2, "old")]) == {"text"}
+
+
+def test_switch_whose_own_change_posts_the_form_is_known_as_the_edit(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [4] a checkbox that saves by fetch as soon as it is ticked: the POST leaves
+    # before the click step has returned.
+    _Shop.mode = "saves"
+    code, out = _session(f"{base_url}/goods/7/edit", data_dir, "4", "y", "done", "y")
+    assert code == 0, out
+    assert _Shop.posts[0]["fields"]["product[featured]"] == "1", out
+    captured = _action(base_url).endpoint.html_form_submit["captured"]
+    assert {"name": "product[featured]", "edited": True} in captured["fields"], out
+    assert "could not tell" not in " ".join(out.split()), out
+
+
+def test_edited_multi_select_of_merged_captures_is_named_as_it_was_posted(base_url: str) -> None:
+    # Two records: the action stores items[{items_id}][tags][], the note says what was posted.
+    posts = []
+    for product, item in ((7, 1561), (8, 1565)):
+        post = _goods(base_url, product, f"items[{item}][tags]")
+        post.pairs += [(f"items[{item}][tags][]", "x"), (f"items[{item}][tags][]", "y")]
+        posts.append(post)
+    action, note = _register(base_url, *posts)
+    assert action is not None, note
+    assert "items[1561][tags][], items[1565][tags][] was edited, but a multi-select" in note
+    assert "could not tell" not in note, note

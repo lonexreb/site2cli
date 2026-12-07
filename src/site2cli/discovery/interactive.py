@@ -387,8 +387,16 @@ class InteractiveSession:
         async def act() -> None:
             said.append(await _click(locator, info))
 
+        switch = bool(info and info["tag"] == "input" and info["type"] in ("checkbox", "radio"))
         try:
-            if await self._perform(page, act, moving=True):
+            # Noted before the click: a switch that saves on change sends its form
+            # POST before the click returns, and that POST must know of the edit.
+            done = await self._edit(page, act, info, node, moving=True) if switch else (
+                await self._perform(page, act, moving=True)
+            )
+            if done:
+                if switch and may_write and self._clicks:
+                    self._clicks.pop()  # an edit that is known, not an unclear click
                 recorded = len(self.trace.steps)
                 if said[0]:
                     self._say(said[0])
@@ -404,9 +412,6 @@ class InteractiveSession:
                             "the state a switch was left in could not be read"
                         )
                     else:
-                        self._note_edit(info, node)
-                        if may_write and self._clicks:
-                            self._clicks.pop()  # an edit that is known, not an unclear click
                         self.trace.add(
                             "check",
                             info=info,
@@ -482,8 +487,7 @@ class InteractiveSession:
                         if (option.name in names) != bool(option.selected):
                             await (await locator_for_node(page, option)).click(timeout=timeout)
 
-        if await self._perform(page, lambda: act(chosen, timeout=5000)):
-            self._note_edit(info, node)
+        if await self._edit(page, lambda: act(chosen, timeout=5000), info, node):
             if several:
                 # ponytail: a replayed 'select' step takes one value of a <select>.
                 self.trace.unsupported("select of several options")
@@ -495,14 +499,29 @@ class InteractiveSession:
                 self._say(escape(told[0]))
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
 
-    def _note_edit(self, info: dict | None, node: A11yNode) -> None:
-        """Remember that a step set this control: what it posts is the session's
-        edit, not the record's value (issue #127)."""
+    async def _edit(
+        self,
+        page: Page,
+        act: Callable[[], Awaitable[object]],
+        info: dict | None,
+        node: A11yNode,
+        *,
+        moving: bool = False,
+    ) -> bool:
+        """Perform a step that sets a control, remembering which: what it posts is
+        the session's edit, not the record's value (issue #127). Remembered before
+        the step, since the page may post the form while it runs, and forgotten
+        again when the step fails."""
+        kept = set(self._edited), list(self._unnamed)
         name = (info or {}).get("name")
         if name:
             self._edited.add(name)
         else:
             self._unnamed.append(_label(node))
+        done = await self._perform(page, act, moving=moving)
+        if not done:
+            self._edited, self._unnamed = kept
+        return done
 
     async def _perform(
         self, page: Page, act: Callable[[], Awaitable[object]], *, moving: bool = False

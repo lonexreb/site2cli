@@ -290,10 +290,13 @@ def edited_fields(posts: list[FormPost]) -> set[str]:
     # Upgrade: read the form's values in the browser before and after each step.
     names = {name for post in posts for name, _ in post.pairs if name in post.edited}
     names -= multi_select_edits(posts)
-    try:
-        names.update(step_changes(posts)[0]["differs"])
-    except Exception:
-        pass  # a page that cannot be read as a form gives no comparison
+    for post in posts:
+        # Each capture on its own: step_changes reports a name once, and a capture
+        # that only changed its line endings would hide another's real edit.
+        try:
+            names.update(step_changes([post])[0]["differs"])
+        except Exception:
+            pass  # a page that cannot be read as a form gives no comparison
     return names
 
 
@@ -539,8 +542,12 @@ def build(
             # only when passed.
             # (So an edit of it leaves nothing behind either, and it stays optional.)
             fields.append({"name": name, "optional": True})
-        elif marks.intersection(raws) and not repeated and values not in named:
+        elif marks.intersection(raws) and not repeated and not (
+            len(set(values)) > 1 and values in named
+        ):
             # An edited multi-select is no mark: it stays captured (multi_select_edits).
+            # Values that follow the record's id across captures stay bound to it
+            # below; one capture's value that merely equals the URL's id does not.
             fields.append({"name": name, "edited": True})
             required.add(name)
         elif len(set(values)) == 1:

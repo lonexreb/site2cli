@@ -635,6 +635,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   fault of the action, so each sentence now has one condition and a test that it is
   absent otherwise.
 
+  Review found three ways an edit escaped its mark. An edit is noted before its step runs,
+  not after: a switch that saves on change sends its form POST before the click returns
+  (reproduced on a fixture, every time). An edited value that equals the id in the URL
+  (status 2 on product 2) was taken for the record's id and kept as a default; only values
+  that follow the id across several captures are bound to it. And a static difference is
+  judged for each capture on its own, since the comparison reports a name once.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.
