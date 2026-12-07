@@ -204,6 +204,22 @@ ACCOUNT = "<html><body>" + SCRIPT % {
 } + "</body></html>"
 
 
+# A record's edit form (issue #133): a Save posts it whole, edited or not. In mode
+# "note_script" a script builds the same form, so the HTML holds none of its values.
+NOTE = """<html><head><title>Note</title></head><body>
+<form method="post" action="/notes/save"><input type="hidden" name="form_key" value="fk-note">
+<input name="title" aria-label="Title" value="Old title">
+<textarea name="body" aria-label="Body">line one
+line two</textarea>%s
+<button type="submit">Save</button></form></body></html>"""
+NOTE_SCRIPT = "<html><body>" + SCRIPT % {
+    "action": "/notes/save", "enctype": "",
+    "fields": "add('input', 'title', 'Title', 'Old title');"
+    " add('textarea', 'body', 'Body', 'line one\\nline two');",
+    "button": "Save",
+} + "</body></html>"
+
+
 class _Shop(BaseHTTPRequestHandler):
     requests: list[tuple[str, str]] = []
     posts: list[dict] = []
@@ -246,6 +262,8 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, WIZARD_NEXT)
         elif parts[0] == "wizard":
             self._send(200, WIZARD)
+        elif parts[0] == "notes":
+            self._send(200, NOTE_SCRIPT if self.mode == "note_script" else NOTE % "")
         elif parts[0] == "catalog" and self.mode == "late_save":
             self._send(200, PRECHECK.replace("f.submit()", "setTimeout(() => f.submit(), 900)"))
         elif parts[0] == "catalog":
@@ -2091,3 +2109,81 @@ def test_numbered_family_is_swapped_only_when_the_record_holds_none_of_the_captu
     _, missing, _ = run(html, {"tracking[1][number]": "X"})
     assert missing.startswith("tracking[1][number] is no field of this record")
     assert "Nothing was sent" in missing
+
+
+# --- what a confirmed Save changed on the record (issue #133) --------------------
+
+LINE_ENDINGS = "posted body with other line endings only than the form's page held"
+OTHER_VALUE = "posted another value than the form's page held for"
+NOT_COMPARED = "the captured step changed on the record could not be compared"
+
+
+def test_unedited_save_reports_that_only_line_endings_differ(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [1] Title  [2] Body  [3] Save. Nothing is edited, and the record is rewritten anyway.
+    code, out = _session(f"{base_url}/notes/3", data_dir, "3", "y", "done", "y")
+    assert code == 0 and "Registered write action" in out, out
+    assert _Shop.posts[0]["fields"]["body"] == "line one\r\nline two"  # what the browser sent
+    assert LINE_ENDINGS in out and OTHER_VALUE not in out and NOT_COMPARED not in out, out
+    assert "empty value" not in out and "fk-note" not in out, out
+
+
+def test_edited_field_is_reported_as_changed_with_both_values(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(
+        f"{base_url}/notes/3", data_dir, "fill 1 New title", "3", "y", "done", "y"
+    )
+    assert code == 0 and "Registered write action" in out, out
+    assert f"{OTHER_VALUE} title ('Old title' -> 'New title')" in out, out
+    assert LINE_ENDINGS in out, out
+
+
+def test_script_built_form_says_no_comparison_could_be_made(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    _Shop.mode = "note_script"
+    code, out = _session(f"{base_url}/notes/3", data_dir, "3", "y", "done", "y")
+    assert code == 0 and "Registered write action" in out, out
+    assert f"What {NOT_COMPARED}" in out and "a form built by script" in out, out
+    assert LINE_ENDINGS not in out and OTHER_VALUE not in out, out
+
+
+def test_save_note_skips_tokens_and_secrets_cuts_long_values_and_merges_the_cleared_note(
+    base_url: str,
+) -> None:
+    more = (
+        '<input type="hidden" name="api_token" value="tok-old-Zq9">'
+        '<input name="sku" value="S-1" disabled><input name="price" value="70.00">'
+        '<input type="hidden" name="rev" value="1">'
+    )
+    post = FormPost(
+        page=f"{base_url}/notes/3",
+        url=f"{base_url}/notes/save",
+        pairs=[
+            ("form_key", "fk-other"), ("rev", "2"), ("api_token", "tok-new-Zq9"),
+            ("title", "N" * 300), ("body", "line one\r\nline two"), ("sku", ""), ("price", ""),
+        ],
+        page_html=NOTE % more,
+    )
+    action, note = _register(base_url, post)
+    assert action is not None, note
+    # One note: both cleared fields (a disabled one too), then the rest.
+    assert note.count("Note:") == 1 and "posted an empty value for sku, price, which" in note
+    assert LINE_ENDINGS in note and f"{OTHER_VALUE} title ('Old title' -> '{'N' * 40}...')" in note
+    assert "N" * 41 not in note and "70.00" not in note and "S-1" not in note
+    for unsaid in ("tok-", "api_token", "form_key", "fk-", "rev", NOT_COMPARED):
+        assert unsaid not in note, (unsaid, note)
+
+    # A visible secret-named field is refused at registration; it is not compared either.
+    post.page_html = post.page_html.replace('type="hidden" name="api_token"', 'name="api_token"')
+    from site2cli.content.captured_forms import step_changes
+
+    found, why = step_changes([post])
+    assert not why and "tok-" not in str(found) and "api_token" not in str(found), found
+
+    # No copy of the page from before the step: said, and still registered.
+    post.page_html, post.pairs = None, [("form_key", "fk-other"), ("title", "T"), ("body", "b")]
+    action, note = _register(base_url, post)
+    assert action is not None and f"What {NOT_COMPARED}: no copy of the form's page" in note, note

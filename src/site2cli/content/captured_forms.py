@@ -199,6 +199,72 @@ def cleared_fields(posts: list[FormPost], html: str) -> list[str]:
     return found
 
 
+def _short(value: str) -> str:
+    return repr(value[:40] + ("..." if len(value) > 40 else ""))
+
+
+def step_changes(posts: list[FormPost]) -> tuple[dict[str, list[str]], str]:
+    """What a captured step changed on its record: each field's value on the
+    form's page as read just before the step (``FormPost.page_html``), against
+    the value the step posted. Returns ``({"cleared", "endings", "changed"}, why)``;
+    ``why`` says why no comparison could be made, and is ``""`` when one was.
+
+    ``endings`` are fields that differ in line endings only: a browser sends a
+    textarea's LF as CRLF, so even an unedited Save rewrites the record. A
+    ``changed`` entry carries both values, cut short."""
+    # ponytail: only fields both the page's form would send and the step posted
+    # are compared, value by value in order; a hidden input and a secret-named or
+    # password field are skipped. A box unticked, an option deselected or a field
+    # a script added or removed is therefore not reported, and an edit the user
+    # made on purpose is "changed" like any other. Upgrade: read the form's values
+    # in the browser before the click, which also covers a form built by script.
+    found: dict[str, list[str]] = {"cleared": [], "endings": [], "changed": []}
+    why = "no copy of the form's page from before the step was kept"
+    compared = False
+    seen: set[str] = set()
+    for post in posts:
+        if post.page_html is None:
+            continue
+        forms = _posting(post.page_html, post.url, post.page)
+        if len(forms) != 1:
+            why = (
+                "no one form in the HTML of the page posts to this target (a form built by"
+                " script holds its values in the browser only)"
+            )
+            continue
+        compared = True
+        controls = forms[0].controls
+        skip = {
+            c.name
+            for c in controls
+            if c.type in ("hidden", "password") or _SECRET_NAME.search(c.name)
+        } | post.password_names
+        held: dict[str, list[str]] = {}
+        for name, value in submission(forms[0], {})[0]:
+            held.setdefault(name, []).append(value)
+        for c in controls:  # a disabled field is not sent, but it holds a value
+            if c.disabled and c.name not in held and (c.value or "".join(c.parts).strip()):
+                held[c.name] = [c.value or "".join(c.parts)]
+        sent: dict[str, list[str]] = {}
+        for name, value in post.pairs:
+            sent.setdefault(name, []).append(value)
+        for name, values in sent.items():
+            was = held.get(name)
+            if was is None or was == values or name in skip | seen or _SECRET_NAME.search(name):
+                continue
+            seen.add(name)
+            unix = [[v.replace("\r\n", "\n") for v in each] for each in (was, values)]
+            if not any(values) and any(was):
+                found["cleared"].append(name)
+            elif unix[0] == unix[1]:
+                found["endings"].append(name)
+            elif len(was) == len(values) == 1:
+                found["changed"].append(f"{name} ({_short(was[0])} -> {_short(values[0])})")
+            else:
+                found["changed"].append(name)
+    return found, "" if compared else why
+
+
 def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:
     """The later POST of the same step that `post` only checked for (a validation
     XHR sent before the real save), or None: `post` is then a write of its own."""

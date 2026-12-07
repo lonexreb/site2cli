@@ -185,3 +185,35 @@ async def test_multi_select_and_listbox_are_indexed_with_their_options(page: obj
     assert chosen == {"Main": False, "Second": True, "General": False, "Retail": True}
     ids = [await (await locator_for_node(page, box)).evaluate("e => e.id") for box in boxes]
     assert ids == ["w", "g"]
+
+
+REVEAL_HTML = """<html><body><span onclick="1">Sort</span>
+<button onclick="m.style.display = 'block'">Actions</button>
+<ul id="m" style="display:none"><li><span id="s" onclick="window.hit = 1">Change status</span></li>
+<li><span role="menuitemradio" tabindex="0">Compact</span></li>
+<li><span role="tab" tabindex="0">History</span></li>
+<li><span>Caption</span></li><li id="d">Delete</li></ul>
+<script>d.addEventListener('mousedown', () => {});</script></body></html>"""
+
+
+async def test_role_less_elements_with_a_click_handler_are_indexed_once_revealed(
+    page: object,
+) -> None:
+    # Issue #133: a menu of bare <span>/<li> items had nothing with an index.
+    await page.set_content(REVEAL_HTML)
+    seen = a11y.Revealed()
+    first = await extract_a11y_tree(page, max_depth=50, revealed=seen)
+    assert [n.name for n in first if n.index is not None] == ["Actions"]  # not "Sort"
+    await page.click("button")
+    nodes = await extract_a11y_tree(page, max_depth=50, revealed=seen)
+    indexed = [(n.role, n.name) for n in nodes if n.index is not None]
+    assert indexed == [
+        ("button", "Actions"), ("clickable", "Change status"), ("menuitemradio", "Compact"),
+        ("tab", "History"), ("clickable", "Delete"),
+    ]
+    item = next(n for n in nodes if n.name == "Change status" and n.index is not None)
+    await (await locator_for_node(page, item)).click()
+    assert await page.evaluate("window.hit") == 1
+    # Without the baseline nothing changes for other callers.
+    plain = await extract_a11y_tree(page, max_depth=50)
+    assert "clickable" not in {n.role for n in plain}
