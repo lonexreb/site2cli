@@ -406,14 +406,17 @@ class InteractiveSession:
                     body = request.post_data
                 except Exception:  # a binary body is not text
                     body = None
-                pairs = parse_multipart(kind, body)
-                if pairs is None:
+                parsed = parse_multipart(kind, body)
+                if parsed is None:
                     self._multipart.append(urlsplit(request.url).path)
                     return
+                pairs, empty_files = parsed
             elif "x-www-form-urlencoded" in kind.lower():
                 pairs = parse_qsl(request.post_data or "", keep_blank_values=True)
             else:
                 return
+            if not multipart:
+                empty_files = []
             self.form_posts.append(
                 FormPost(
                     page=self._before,
@@ -421,6 +424,7 @@ class InteractiveSession:
                     pairs=pairs,
                     password_names=set(self._password_names),
                     multipart=multipart,
+                    empty_files=empty_files,
                     xhr=xhr,
                     requested_with=xhr and "x-requested-with" in request.headers,
                     step=self._steps,
@@ -754,7 +758,8 @@ class InteractiveSession:
             self._say(
                 f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"
                 f" ({len(post.pairs)} fields{', multipart' * post.multipart}"
-                f"{', sent by fetch/XHR' * post.xhr})"
+                + (f", {len(post.empty_files)} empty file field" if post.empty_files else "")
+                + f"{', sent by fetch/XHR' * post.xhr})"
                 + (
                     " was seen and skipped: a pre-check of the form POST to"
                     f" {escape(urlsplit(real.url).path)}"
@@ -771,7 +776,8 @@ class InteractiveSession:
         for path in self._multipart:
             self._say(
                 f"  [yellow]Form POST {escape(path)} carries a file upload:[/yellow]"
-                " it cannot be registered as a write action; only text fields are replayed."
+                " it cannot be registered as a write action; only text fields are replayed"
+                " (uploading a file is not supported; a file field left empty is)."
             )
         self._multipart.clear()
         for notice in self._notices:
@@ -1403,6 +1409,12 @@ async def register_form_post(
             ". Field(s) not posted in every capture are optional, with no captured value:"
             " sent only when passed, or when the record's own page form holds them: "
             f"{', '.join(partial)}"
+        )
+    if captured.get("empty_files"):
+        note += (
+            ". The form has file field(s) left empty in the capture; no file can be given,"
+            " and each is sent empty on every run: "
+            + ", ".join(name for _, name in captured["empty_files"])
         )
     note += _meta_note(posts, captured, meta_fields)
     return action, note + _edits_note(posts, captured) + _changes_note(posts, html) + replaced

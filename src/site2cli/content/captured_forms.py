@@ -69,14 +69,21 @@ class FormPost:
     # The (name, content) of the meta tags in the browser's document just before
     # the confirmed click, when they could be read. Compared, never stored.
     metas: list[tuple[str, str]] | None = field(default=None, repr=False, compare=False)
+    # File inputs left empty (issue #133): (how many of `pairs` come before it, name).
+    empty_files: list[tuple[int, str]] = field(default_factory=list)
 
 
-def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
-    """The fields of a multipart form body, or ``None`` when it cannot be
-    replayed: a part is a file, or the browser gave no readable body."""
-    # ponytail: a file input left empty still posts a part with filename="", so a
-    # form that has one is refused even when no file was chosen. Upgrade: replay
-    # an empty file part as the browser sends it.
+Multipart = tuple[list[tuple[str, str]], list[tuple[int, str]]]
+
+
+def parse_multipart(content_type: str, body: str | None) -> Multipart | None:
+    """``(text fields, empty file parts)`` of a multipart form body, or ``None``
+    when it cannot be replayed: a part is a file, or the browser gave no readable
+    body. A file input left empty still posts a part (``filename=""``, no
+    content): it is no file, and is returned as ``(text fields before it, name)``.
+    """
+    # ponytail: a part with a filename or any content is a file, and uploading
+    # files is out of scope. Upgrade: a file argument read from disk at run time.
     if body is None:
         return None
     head = f"Content-Type: {content_type}\r\n\r\n".encode()
@@ -84,28 +91,46 @@ def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]
     if not message.is_multipart():
         return None
     pairs: list[tuple[str, str]] = []
+    empty: list[tuple[int, str]] = []
     for part in message.iter_parts():
         name = part.get_param("name", header="content-disposition")
-        if name is None or part.get_param("filename", header="content-disposition") is not None:
+        filename = part.get_param("filename", header="content-disposition")
+        content = part.get_payload(decode=True) or b""
+        if name is None or (filename is not None and (filename or content)):
             return None
-        pairs.append((str(name), (part.get_payload(decode=True) or b"").decode("utf-8", "replace")))
-    return pairs
+        if filename is not None:
+            empty.append((len(pairs), str(name)))
+        else:
+            pairs.append((str(name), content.decode("utf-8", "replace")))
+    return pairs, empty
 
 
-def encode_multipart(pairs: list[tuple[str, str]], boundary: str = "") -> tuple[bytes, str]:
-    """``(body, content type)`` for text fields sent as multipart/form-data.
+def encode_multipart(
+    pairs: list[tuple[str, str]],
+    empty_files: Iterable[Sequence] = (),
+    boundary: str = "",
+) -> tuple[bytes, str]:
+    """``(body, content type)`` for text fields sent as multipart/form-data, with
+    each of ``empty_files`` (:func:`parse_multipart`) as the empty file part a
+    browser sends for a file input nothing was chosen in.
 
     Built here rather than streamed by the HTTP client, so the body that was
     sent can be recorded (``run --har``).
     """
     boundary = boundary or _random.token_hex(16)
-    parts = []
-    for name, value in pairs:
+
+    def head(name: str) -> str:
         # As a browser escapes a field name (HTML multipart/form-data encoding).
         safe = name.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
-        parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{safe}"\r\n\r\n{value}\r\n'
-        )
+        return f'--{boundary}\r\nContent-Disposition: form-data; name="{safe}"'
+
+    parts = [f"{head(name)}\r\n\r\n{value}\r\n" for name, value in pairs]
+    # ponytail: the position is a count of text fields, so it shifts when a run
+    # sends fewer or more of them than the capture did. Upgrade: store the
+    # neighbouring field's name.
+    for at, name in sorted(empty_files, key=lambda e: e[0], reverse=True):
+        file = f'{head(name)}; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n'
+        parts.insert(min(at, len(pairs)), file)
     body = "".join(parts) + f"--{boundary}--\r\n"
     return body.encode(), f"multipart/form-data; boundary={boundary}"
 
@@ -566,6 +591,9 @@ def build(
     # ponytail: a typed password cannot be supplied later. Upgrade: an argument
     # read from the keyring.
     first = posts[0]
+    if any({n for _, n in p.empty_files} != {n for _, n in first.empty_files} for p in posts):
+        # ponytail: Upgrade: send it only for the records whose page has the input.
+        return {}, [], "a file field was left empty in some captures and not posted in others"
     # ponytail: with one capture only path ids can be given; a number inside a
     # field name stays fixed. Upgrade: capture the step for a second record.
     single = all((p.page, p.url) == (first.page, first.url) for p in posts)
@@ -715,6 +743,9 @@ def build(
         captured["defaults"] = defaults
     if first.multipart:
         captured["enctype"] = "multipart"
+    if first.empty_files:
+        # Markers, never arguments: sent as the same empty file part on every run.
+        captured["empty_files"] = [list(e) for e in first.empty_files]
     parameters = [
         ParameterInfo(
             name=name,

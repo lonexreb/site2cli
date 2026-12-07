@@ -466,7 +466,9 @@ class DirectAPIExecutor:
             if method == "GET":
                 target = urlsplit(target)._replace(query=urlencode(pairs)).geturl()
             elif captured and captured.get("enctype") == "multipart":
-                request["content"], request["headers"]["Content-Type"] = encode_multipart(pairs)
+                request["content"], request["headers"]["Content-Type"] = encode_multipart(
+                    pairs, captured.get("empty_files", ())
+                )
             else:
                 request["content"] = urlencode(pairs).encode()
                 request["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
