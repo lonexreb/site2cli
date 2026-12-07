@@ -81,6 +81,8 @@ def _convert_ax_node(ax: dict, by_id: dict[str, dict], parent_label: str) -> lis
             node["checked"] = prop_value in (True, "true")
         elif prop["name"] == "disabled" and prop_value in (True, "true"):
             node["disabled"] = True
+        elif prop["name"] == "selected" and role == "option":
+            node["selected"] = prop_value in (True, "true")
     return [node]
 
 
@@ -89,6 +91,9 @@ _INTERACTIVE_ROLES = frozenset({
     "menuitem", "tab", "radio", "switch", "slider",
     "searchbox", "spinbutton", "option", "menuitemcheckbox",
     "menuitemradio",
+    # A <select multiple> (or role=listbox) is one control; only its options
+    # were indexed, so a list that leaves options out never showed it (#127).
+    "listbox",
 })
 
 
@@ -101,6 +106,7 @@ class A11yNode:
     level: int = 0
     checked: bool | None = None
     disabled: bool = False
+    selected: bool | None = None  # an option: whether it is chosen
     value: str = ""
     index: int | None = None  # Sequential index for interactive elements
     backend_node_id: int | None = None  # Chromium DOM node behind this entry
@@ -158,6 +164,7 @@ def _walk_tree(
                 level=depth,
                 checked=node.get("checked"),
                 disabled=node.get("disabled", False),
+                selected=node.get("selected"),
                 value=node.get("value", ""),
                 index=index,
                 backend_node_id=node.get("backend_node_id"),

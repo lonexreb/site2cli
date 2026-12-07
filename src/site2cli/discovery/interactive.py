@@ -60,7 +60,7 @@ if TYPE_CHECKING:
 PAGE_SIZE = 20
 MASK = "********"
 HELP = (
-    "Commands: N (click element N) | fill N TEXT | select N VALUE | go URL | back |"
+    "Commands: N (click element N) | fill N TEXT | select N VALUE[,VALUE...] | go URL | back |"
     " more | find TEXT | list | done (save what was discovered) | quit (save nothing)"
 )
 
@@ -82,6 +82,9 @@ class InteractiveSession:
     final_path: str | None = None
     form_posts: list[FormPost] = field(default_factory=list)  # form POSTs of text fields seen
     _multipart: list[str] = field(default_factory=list)  # paths of those with a file part
+    _notices: list[str] = field(default_factory=list)  # POSTs seen but not offered, and why
+    _confirmed_write: bool = False  # a click the user confirmed as a write is in progress
+    _options: dict[int, list[A11yNode]] = field(default_factory=dict)  # listbox index -> options
     _posts_reported: int = 0
     _before: str = ""  # the page the current step was performed on
     _password_names: set[str] = field(default_factory=set)
@@ -158,7 +161,7 @@ class InteractiveSession:
                 self._offset += PAGE_SIZE
                 self._show(self._items[self._offset : self._offset + PAGE_SIZE])
             elif verb == "find" and rest:
-                found = [n for n in self._items if rest.lower() in _label(n).lower()]
+                found = [n for n in self._items if rest.lower() in self._describe(n).lower()]
                 self._show(found[:PAGE_SIZE], total=len(found))
             elif verb == "list":
                 await self._list(page)
@@ -178,14 +181,32 @@ class InteractiveSession:
     def _note_form_post(self, request: object) -> None:
         """Keep a form POST the page sends (issue #122): the request itself, since
         a form built by script cannot be rebuilt from the page's HTML."""
-        # ponytail: only a POST that navigates (a submitted form). One sent with
-        # fetch/XHR is an API call, and is discovered as one when it answers JSON.
+        # A form sent by fetch/XHR (issue #127) usually answers with an HTML
+        # fragment, which the capture drops as "not an API call": it is kept here.
+        # ponytail: an XHR form is kept only during a click the user confirmed as a
+        # write, so a page's background POSTs are not offered. A JSON body is an API
+        # call, not a form: said, not offered. Upgrade: a JSON write action.
         try:
-            if request.method != "POST" or not request.is_navigation_request():
+            xhr = request.resource_type in ("fetch", "xhr")
+            if request.method != "POST" or not (xhr or request.is_navigation_request()):
                 return
             if site_key(request.url) != site_key(self.start_url):
                 return
             kind = request.headers.get("content-type") or ""
+            path = urlsplit(request.url).path
+            if xhr and "json" in kind.lower():
+                self._notices.append(
+                    f"POST {path} was sent by fetch/XHR with a JSON body: it is not offered as"
+                    " a write action (only urlencoded and text-only multipart forms are)."
+                )
+                return
+            if xhr and not self._confirmed_write:
+                if "x-www-form-urlencoded" in kind.lower() or "multipart" in kind.lower():
+                    self._notices.append(
+                        f"POST {path} was sent by fetch/XHR outside a confirmed click:"
+                        " it is not offered as a write action."
+                    )
+                return
             multipart = "multipart" in kind.lower()
             if multipart:
                 try:
@@ -207,6 +228,8 @@ class InteractiveSession:
                     pairs=pairs,
                     password_names=set(self._password_names),
                     multipart=multipart,
+                    xhr=xhr,
+                    requested_with=xhr and "x-requested-with" in request.headers,
                 )
             )
         except Exception:
@@ -251,14 +274,19 @@ class InteractiveSession:
             return
         node, locator, info = target
         # An element that could not be inspected is no evidence of a read.
-        if (info is None or _click_may_write(info)) and not await self._confirm(
+        may_write = info is None or _click_may_write(info)
+        if may_write and not await self._confirm(
             f"Clicking {_label(node)} may submit or change something. Click it?"
         ):
             self._say("Not clicked.")
             return
-        if await self._perform(page, lambda: locator.click(timeout=5000)):
-            self.trace.add("click", info=info, description=_label(node), resolve=True)
-            await self._after(page, f"Clicking {_label(node)}")
+        self._confirmed_write = may_write
+        try:
+            if await self._perform(page, lambda: locator.click(timeout=5000)):
+                self.trace.add("click", info=info, description=_label(node), resolve=True)
+                await self._after(page, f"Clicking {_label(node)}")
+        finally:
+            self._confirmed_write = False
 
     async def _type(self, page: Page, verb: str, rest: str) -> None:
         number, _, text = rest.partition(" ")
@@ -279,10 +307,40 @@ class InteractiveSession:
         if self.scripted and verb == "fill":
             self._say(escape(f"site2cli> fill {number} {MASK if secret else text}"))
         act = locator.fill if verb == "fill" else locator.select_option
-        if await self._perform(page, lambda: act(text, timeout=5000)):
-            # For a password or credential field this records no value, only
-            # the reason the steps cannot be saved.
-            self.trace.add(verb, info=info, value=text, description=_label(node), resolve=True)
+        chosen: object = text
+        several = False
+        if verb == "select" and node.role == "listbox":
+            # ponytail: on a list, a comma separates options, so an option whose
+            # own text has a comma cannot be named. Upgrade: quoting.
+            chosen = [part.strip() for part in text.split(",") if part.strip()]
+            native = info is not None and info["tag"] == "select"
+            several = len(chosen) != 1 or not native
+            if not native:
+                options = self._options.get(node.index, [])
+                unknown = [c for c in chosen if c not in {o.name for o in options}]
+                if unknown:
+                    self._say(
+                        f"[red]No option {escape(', '.join(unknown))}[/red]"
+                        f" in {escape(_label(node))}."
+                    )
+                    return
+
+                # ponytail: a role=listbox has no select_option: each option whose
+                # state must change is clicked, which is how most toggle. One driven
+                # by the keyboard only is not handled.
+                async def act(names: list[str], timeout: int) -> None:
+                    for option in options:
+                        if (option.name in names) != bool(option.selected):
+                            await (await locator_for_node(page, option)).click(timeout=timeout)
+
+        if await self._perform(page, lambda: act(chosen, timeout=5000)):
+            if several:
+                # ponytail: a replayed 'select' step takes one value of a <select>.
+                self.trace.unsupported("select of several options")
+            else:
+                # For a password or credential field this records no value, only
+                # the reason the steps cannot be saved.
+                self.trace.add(verb, info=info, value=text, description=_label(node), resolve=True)
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
 
     async def _perform(self, page: Page, act: Callable[[], Awaitable[object]]) -> bool:
@@ -327,7 +385,8 @@ class InteractiveSession:
         for post in self.form_posts[self._posts_reported :]:
             self._say(
                 f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"
-                f" ({len(post.pairs)} fields{', multipart' * post.multipart}):"
+                f" ({len(post.pairs)} fields{', multipart' * post.multipart}"
+                f"{', sent by fetch/XHR' * post.xhr}):"
                 " offered as a write action at 'done'"
             )
         self._posts_reported = len(self.form_posts)
@@ -337,6 +396,9 @@ class InteractiveSession:
                 " it cannot be registered as a write action; only text fields are replayed."
             )
         self._multipart.clear()
+        for notice in self._notices:
+            self._say(f"  [yellow]{escape(notice)}[/yellow]")
+        self._notices.clear()
         if site_key(page.url) != site_key(self.start_url):
             self._say(
                 f"[yellow]Now on {escape(site_key(page.url))}: only {site_key(self.start_url)}"
@@ -353,6 +415,15 @@ class InteractiveSession:
             n for n in nodes if n.index is not None and n.role != "option" and not n.disabled
         ]
         self._offset = 0
+        self._options = {}
+        for at, node in enumerate(nodes):
+            if node.role == "listbox" and node.index is not None:
+                inside = []
+                for later in nodes[at + 1 :]:
+                    if later.level <= node.level:
+                        break
+                    inside.append(later)
+                self._options[node.index] = [n for n in inside if n.role == "option"]
         try:
             # The names of this page's password inputs, for a form POST made from it.
             self._password_names = set(
@@ -371,7 +442,7 @@ class InteractiveSession:
 
     def _show(self, items: list[A11yNode], total: int | None = None) -> None:
         for node in items:
-            self._say(f"  [{self._items.index(node) + 1}] {escape(_label(node))}")
+            self._say(f"  [{self._items.index(node) + 1}] {escape(self._describe(node))}")
         total = len(self._items) if total is None else total
         if not items:
             self._say("  (no elements)" if not total else "  (no more elements)")
@@ -379,6 +450,18 @@ class InteractiveSession:
             self._say(
                 f"  {len(items)} of {total} shown: 'more' for the next, 'find TEXT' to filter"
             )
+
+    def _describe(self, node: A11yNode) -> str:
+        """The element as listed: a list of options also names them (* = chosen)."""
+        if node.role != "listbox":
+            return _label(node)
+        # ponytail: the first 30 options; a longer list is cut with "...".
+        options = self._options.get(node.index, [])
+        names = [("*" if o.selected else "") + _clean(o.name) for o in options[:30]]
+        return (
+            f"{_label(node)} (options: {', '.join(names)}{', ...' * (len(options) > 30)};"
+            " 'select N A,B' chooses exactly A and B)"
+        )
 
     def _clean(self, text: object) -> object:
         # ponytail: finds the value as typed, URL-encoded or JSON-escaped; one the
@@ -542,6 +625,8 @@ async def register_form_post(
     captured, parameters, error = build(posts, held, secrets)
     if error:
         return None, f"Not registered: {error}."
+    if posts[0].requested_with:
+        captured["xhr"] = True  # sent with X-Requested-With, and so it is at run time
     path = captured["target"].split("?")[0]
     spec = {
         "select": "",
@@ -646,6 +731,15 @@ async def offer_form_actions(
             session._say(f"[yellow]{escape(note)}[/yellow]")
             continue
         names.append(action.name)
+        # The POST is this write action now: as an API exchange it would also be
+        # written to the spec and clients, where nothing asks for --submit.
+        urls = {post.url for post in posts if post.xhr}
+        if urls:
+            session.capture.exchanges[:] = [
+                ex
+                for ex in session.capture.exchanges
+                if ex.request.method.upper() != "POST" or ex.request.url not in urls
+            ]
         given = "".join(f"{p.name}=<value> " for p in action.endpoint.parameters if p.required)
         settable = ", ".join(p.name for p in action.endpoint.parameters if not p.required)
         session._say(

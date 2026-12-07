@@ -36,6 +36,23 @@ PAGE = """<html><head><title>Shop [bold]</title></head><body>
 <button onclick="fetch('/api/slow', {method: 'POST', body: window.pin.value})">Slow</button>
 </body></html>"""
 
+PRODUCT = """<html><head><title>Product</title></head><body>
+<form action="/product/save" method="post">
+<label for="w">Websites</label><select id="w" name="websites[]" multiple>
+<option value="1">Main</option><option value="2" selected>Second</option>
+<option value="3">Third</option></select>
+<span id="gl">Groups</span><input type="hidden" name="groups" id="g" value="Retail">
+<div role="listbox" aria-multiselectable="true" aria-labelledby="gl" tabindex="0">
+<div role="option" aria-selected="false" onclick="pick(this)">General</div>
+<div role="option" aria-selected="true" onclick="pick(this)">Retail</div>
+<div role="option" aria-selected="false" onclick="pick(this)">VIP</div></div>
+<button type="submit">Save</button></form>
+<script>function pick(o) {
+  o.setAttribute('aria-selected', o.getAttribute('aria-selected') !== 'true');
+  document.getElementById('g').value = [...document.querySelectorAll(
+    '[role=option][aria-selected=true]')].map(e => e.textContent).join('|');
+}</script></body></html>"""
+
 
 class _Site(BaseHTTPRequestHandler):
     queries: list[str] = []
@@ -56,6 +73,8 @@ class _Site(BaseHTTPRequestHandler):
             self._send(json.dumps({"results": [{"name": "widget"}]}), "application/json")
         elif url.path == "/api/items":
             self._send(json.dumps({"items": [{"id": 1}]}), "application/json")
+        elif url.path == "/product":
+            self._send(PRODUCT, "text/html")
         else:
             self._send(PAGE, "text/html")
 
@@ -248,6 +267,27 @@ def test_interrupt_saves_nothing(
     assert code == 130 and "Interrupted: left without saving anything." in out
     assert _registry().get_site(site_key(base_url)) is None
     assert not list(get_config().specs_dir.glob("*"))
+
+
+def test_multi_selects_are_listed_with_options_and_select_chooses_several(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #127. [1] Websites (<select multiple>)  [2] Groups (role=listbox)  [3] Save.
+    code, out = _session(
+        f"{base_url}/product", data_dir,
+        "find websites", "select 1 Main,Third", "select 2 General,VIP", "select 2 Nope",
+        "3", "y", "done", "n", "n",
+    )
+    assert code == 0, out
+    assert '[1] listbox "Websites" (options: Main, *Second, Third;' in out
+    assert '[2] listbox "Groups" (options: General, *Retail, VIP;' in out
+    assert "1 of 3 shown" not in out and out.count('[1] listbox "Websites"') >= 2  # find
+    assert '[1] listbox "Websites" (options: *Main, Second, *Third;' in out
+    assert '[2] listbox "Groups" (options: *General, Retail, *VIP;' in out
+    assert "No option Nope" in out
+    sent = parse_qs(_Site.posts[-1].split(" ", 1)[1])
+    assert sent == {"websites[]": ["1", "3"], "groups": ["General|VIP"]}
+    assert "select of several options" in out and _workflows() == []
 
 
 def test_prompt_is_read_on_a_daemon_thread() -> None:

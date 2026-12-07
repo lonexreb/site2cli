@@ -163,3 +163,25 @@ async def test_unreadable_tree_is_reported_once_and_in_the_result(
     warnings = [r for r in caplog.records if "Accessibility tree unavailable" in r.message]
     assert len(warnings) == 1  # two steps, one warning
     assert "browser exploration" in warnings[0].message and "Chromium-only" in warnings[0].message
+
+
+MULTI_HTML = """<html><body>
+<label for="w">Websites</label><select id="w" name="websites[]" multiple>
+<option value="1">Main</option><option value="2" selected>Second</option></select>
+<span id="gl">Groups</span>
+<div id="g" role="listbox" aria-multiselectable="true" aria-labelledby="gl" tabindex="0">
+<div role="option" aria-selected="false">General</div>
+<div role="option" aria-selected="true">Retail</div></div>
+</body></html>"""
+
+
+async def test_multi_select_and_listbox_are_indexed_with_their_options(page: object) -> None:
+    # Issue #127: only the options had an index, so a list without options had no control.
+    await page.set_content(MULTI_HTML)
+    nodes = await extract_a11y_tree(page, max_depth=50)
+    boxes = [n for n in nodes if n.role == "listbox"]
+    assert [(n.name, n.index is not None) for n in boxes] == [("Websites", True), ("Groups", True)]
+    chosen = {n.name: n.selected for n in nodes if n.role == "option"}
+    assert chosen == {"Main": False, "Second": True, "General": False, "Retail": True}
+    ids = [await (await locator_for_node(page, box)).evaluate("e => e.id") for box in boxes]
+    assert ids == ["w", "g"]

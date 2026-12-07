@@ -22,6 +22,7 @@ from site2cli.content.captured_forms import (
     encode_multipart,
     fill,
     id_fields,
+    json_error,
     replay_pairs,
 )
 from site2cli.content.converter import _same_site_hop
@@ -416,6 +417,8 @@ class DirectAPIExecutor:
             # What a browser says with a form post; some CSRF checks read them.
             given = {h.lower() for h in headers}  # --header wins here too
             extra = {"Referer": got["url"], "Origin": _origin(target)}
+            if captured and captured.get("xhr"):  # as the page's script sent it (#127)
+                extra["X-Requested-With"] = "XMLHttpRequest"
             request: dict = {"headers": {k: v for k, v in extra.items() if k.lower() not in given}}
             if method == "GET":
                 target = urlsplit(target)._replace(query=urlencode(pairs)).geturl()
@@ -447,6 +450,21 @@ class DirectAPIExecutor:
             if result.get("outcome") != Outcome.SUCCESS.value:
                 # The error page is not returned: it may echo what was sent.
                 return {**result, "data": None, **sent}
+            said = json_error(response.text) if captured else None
+            if said:
+                # A script's form answers in JSON (#127): a 2xx with an error flag.
+                return {
+                    **result,
+                    "data": None,
+                    **failure(
+                        Outcome.FAILED,
+                        f"The response reports an error: {said}",
+                        requires_review=True,
+                    ),
+                    **sent,
+                }
+            if said == "":
+                result = {**result, "data": {"text": ""}}  # JSON with no error flag
             # A redirect to some other page (the dashboard, when the session
             # was not accepted) is not evidence that anything was saved.
             own = {urlsplit(u).path.rstrip("/") for u in (got["url"], target)}
