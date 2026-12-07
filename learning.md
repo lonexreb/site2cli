@@ -388,6 +388,57 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   with the value the record's own page form holds (a browser would post that), else left
   out. A refusal that explains itself must tell "never posted" from "posted but not yours
   to give" (a page-held key, a field bound to the id, a repeated name).
+- A number inside a field name can be a record's own id, and a single capture cannot know it
+  (#127). A "new shipment" form captured on order 298 posts `shipment[items][1561]` and
+  `[1563]`, the order's line-item ids; on order 299 the run was refused for those names, though
+  299's page holds the same family under its own numbers. Now, when a single capture runs on
+  another record and a captured name of the shape `prefix[digits]suffix` is absent from that
+  record's freshly read form while the form holds names differing only in that number, the
+  captured name is dropped and the record's own fields are sent with their own current values;
+  the result lists them in `record_fields`. One of the record's own names may be passed to set
+  its value. A captured number is never sent to another record, even when passed; a number
+  that is no field of the record is refused, and when the fresh form holds no member of the
+  family the old refusal stands. Limits: the family is read only from a form in the page's
+  HTML that posts to the target (a script-built form still refuses); only a whole bracketed
+  number counts; all of the record's members are sent, as a browser would post them, so
+  shipping one line item of several means passing 0 for the others. Local fixture only, not
+  re-run on the admin.
+  The first try on the admin never reached that rule: registration failed with "the form's
+  page could not be read over HTTP (Unfollowed redirect (HTTP 302))". Registration read the
+  form's page after the step, and the step had shipped the order: a fully shipped order no
+  longer serves its new-shipment form. A step that can run once destroys the evidence its own
+  registration needs. Now the page is read over HTTP (one GET, as a run reads it, at most
+  10 s) just before every click confirmed as a possible write, and kept with the form POST;
+  registration prefers that copy for deciding page-held hidden fields (it is what the
+  submitted form held) and falls back on it when the read afterwards fails. The read
+  afterwards is still made: a login page there still refuses. With neither read, the old
+  refusal. Not the browser's DOM: a run sees only what HTTP returns. Cost: one extra GET of
+  the page per confirmed click. Fixture with real Chromium; not yet re-run on the admin.
+  Review then asked which numbers are a record's. Not "the last segment": a credit memo
+  posts `creditmemo[items][1561][qty]`. The rule: the family is swapped only when the
+  record's form holds none of the captured numbers of that family. If it holds one
+  (`tracking[1]` held, `tracking[2]` not), the numbers are rows the page counts alike on
+  every record, and the missing row is refused as before. A value given for a captured name
+  is never moved to another name; the record's own row gets a value only when the caller
+  names that row, else its own current value. What remains a guess: a record whose form
+  holds only `tracking[3]` gets that row sent with its own value in place of captured rows
+  1 and 2, and `record_fields` says so.
+- A switch is a checkbox nobody can click (#127). The admin draws "Active" as a checkbox that
+  is clipped or moved off-screen, with a styled label on top; the accessibility tree lists the
+  checkbox, and a click on it waits until it times out: the label intercepts the pointer, or
+  the box "is outside of the viewport" and cannot be scrolled in (both read from Playwright's
+  call log on a fixture). The click now does what a person does: for a checkbox or radio that
+  cannot be clicked within 2 s, its label is clicked; only with no clickable label is the
+  input's own click run from script. No other element gets either. The step says which was
+  done and whether the state changed, and such a step is not saved as a replayable workflow.
+  A switch built without any input (a div with a click handler) was never affected. Fixture
+  with real Chromium only.
+  A timeout does not mean "not clicked": Playwright's click also waits for a navigation the
+  click starts, so a switch whose change handler navigates slowly timed out after it had
+  been toggled, and the next fallback then hung on the leaving page (a second click would
+  have switched it back). These clicks now return once dispatched (`no_wait_after`), the
+  state is read with a short bound after any timeout, and a changed or unreadable state ends
+  the step with what is known instead of another try.
 
 ## Process notes
 

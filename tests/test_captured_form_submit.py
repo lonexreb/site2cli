@@ -112,6 +112,26 @@ def _review_page(review: int, key: str, record: dict) -> str:
 <select name="status_id">{options}</select></form>{search}</body></html>"""
 
 
+# Order -> its line-item ids and the quantity each still has to ship (issue #127).
+LINE_ITEMS = {298: {1561: "1", 1563: "1"}, 299: {1565: "2", 1566: "3"}, 300: {}}
+
+
+def _shipment_page(order: int) -> str:
+    """A "new shipment" form in the page's HTML: one quantity field per line item of
+    the order, named by the item's id. Tracking fields are added by script on the
+    real page, so they are not here."""
+    items = "".join(
+        f'<input name="shipment[items][{item}]" value="{qty}">'
+        for item, qty in LINE_ITEMS[order].items()
+    )
+    return (
+        f'<html><body><form method="post" action="/shipments/{order}/save">'
+        f'<input type="hidden" name="form_key" value="fk-ship">{items}'
+        '<textarea name="shipment[comment_text]"></textarea>'
+        '<button type="submit">Submit Shipment</button></form></body></html>'
+    )
+
+
 QTY = "product[quantity_and_stock_status][qty]"
 SPECIAL = "product[special_price]"
 ATTRIBUTE_SET = {237: 9, 721: 4, 1573: 9}
@@ -173,6 +193,7 @@ class _Shop(BaseHTTPRequestHandler):
     reviews: dict[int, dict] = {}  # review id -> its content, changed by a save
     pages: dict[int, dict] = {}  # CMS page id -> its content
     stores = False
+    shipped: set[int] = set()  # orders whose shipment was submitted (mode "one_shot")
     mode = "ok"
 
     def _send(self, status: int, body: str = "", kind: str = "text/html", **headers: str) -> None:
@@ -218,6 +239,10 @@ class _Shop(BaseHTTPRequestHandler):
                 f'<textarea name="content">{page["content"]}</textarea></form>'
             )
             self._send(200, f"<html><body>{form * (self.mode == 'cms_html')}</body></html>")
+        elif parts[0] == "shipments" and int(parts[1]) in self.shipped:
+            self._send(302, Location="/saved")  # fully shipped: no form any more
+        elif parts[0] == "shipments":
+            self._send(200, _shipment_page(int(parts[1])))
         elif parts[0] == "product":
             price = {
                 "enabled": '<input name="product[price]" value="">',
@@ -289,6 +314,8 @@ class _Shop(BaseHTTPRequestHandler):
         elif parts[0] == "product" and self.mode == "enabled" and "product[price]" not in fields:
             self._send(200, '<html><body><div class="message-error">Price?</div></body></html>')
         elif parts[0] not in ("orders", "reviews"):
+            if self.mode == "one_shot" and parts[0] == "shipments":
+                self.shipped.add(int(parts[1]))
             self._send(302, Location="/saved")
         elif fields.get("form_key") != f"fk-{self._sid()}-Zq9":
             self._send(302, Location="/login")  # a key from another session
@@ -316,6 +343,7 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     reset_config()
     _Shop.requests, _Shop.posts, _Shop.keys, _Shop.mode = [], [], [], "ok"
     _Shop.stores = False
+    _Shop.shipped = set()
     _Shop.pages = {n: {"title": f"Page {n}", "content": f"Content {n}"} for n in (3, 5)}
     _Shop.reviews = {
         1: {"nickname": "Ann", "title": "Great", "detail": "Loved it", "status_id": "1"},
@@ -1677,3 +1705,173 @@ def test_unknown_argument_hint_tells_a_posted_field_from_one_never_posted(base_u
     )["error"]
     assert "captured step never posted nope" in error and "form_key was posted" in error, error
     assert _Shop.requests == []
+
+
+# --- record-specific numbers inside field names (issue #127) -----------------
+
+
+def _shipment(base_url: str):
+    from site2cli.content.captured_forms import FormPost
+
+    action, _ = _register(
+        base_url,
+        FormPost(
+            page=f"{base_url}/shipments/298/new",
+            url=f"{base_url}/shipments/298/save",
+            pairs=[
+                ("form_key", BROWSER_KEY),
+                ("shipment[items][1561]", "1"),
+                ("shipment[items][1563]", "1"),
+                ("shipment[comment_text]", ""),
+                ("tracking[1][carrier_code]", "ups"),
+                ("tracking[1][number]", "TRK-298"),
+            ],
+        ),
+    )
+    return action
+
+
+TRACKING = ("tracking[1][carrier_code]=fedex", "tracking[1][number]=TRK-299")
+
+
+def test_another_record_sends_its_own_numbered_fields_never_the_captured_ones(
+    base_url: str,
+) -> None:
+    action = _shipment(base_url)
+    result = _run(base_url, action.name, "shipments_id=299", *TRACKING, "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["path"] == "/shipments/299/save"
+    # Order 299's own line items with its own quantities; 1561 and 1563 are order 298's.
+    assert _Shop.posts[-1]["fields"] == {
+        "form_key": "fk-ship",
+        "shipment[items][1565]": "2",
+        "shipment[items][1566]": "3",
+        "shipment[comment_text]": "",
+        "tracking[1][carrier_code]": "fedex",
+        "tracking[1][number]": "TRK-299",
+    }
+    assert result["record_fields"] == ["shipment[items][1565]", "shipment[items][1566]"]
+
+    # One of the record's own members may be given; the other keeps the page's value.
+    result = _run(
+        base_url, action.name, "shipments_id=299", *TRACKING, "shipment[items][1566]=1",
+        "--submit",
+    )
+    assert result["outcome"] == "success", result
+    sent = _Shop.posts[-1]["fields"]
+    assert (sent["shipment[items][1565]"], sent["shipment[items][1566]"]) == ("2", "1")
+
+    # On the captured record nothing is substituted: the capture is replayed.
+    result = _run(base_url, action.name, "--submit")
+    assert result["outcome"] == "success" and "record_fields" not in result, result
+    assert _Shop.posts[-1]["path"] == "/shipments/298/save"
+    assert {"shipment[items][1561]", "shipment[items][1563]"} <= set(_Shop.posts[-1]["fields"])
+
+
+def test_numbered_field_of_another_record_is_refused_and_nothing_is_sent(base_url: str) -> None:
+    action = _shipment(base_url)
+    sent = len(_Shop.posts)
+    for args, said in (
+        # Order 300's page holds no field of the family: the refusal of before.
+        (("shipments_id=300", *TRACKING), "shipment[items][1561], shipment[items][1563]"),
+        # A captured number given for another record, and a number that is nobody's.
+        (("shipments_id=299", *TRACKING, "shipment[items][1561]=1"), "shipment[items][1561]"),
+        (("shipments_id=299", *TRACKING, "shipment[items][7]=1"), "shipment[items][7]"),
+        # On the captured record only the captured names are arguments.
+        ((*TRACKING, "shipment[items][1565]=1"), "shipment[items][1565]"),
+        (("shipments_id=299", *TRACKING, "shipment[other][1565]=1"), "Unknown argument"),
+    ):
+        result = _run(base_url, action.name, *args, "--submit")
+        assert result["invalid_arguments"] and said in result["error"], (args, result)
+        assert result.get("submitted") is not True, (args, result)
+    assert len(_Shop.posts) == sent
+
+
+def test_form_whose_page_is_gone_after_the_step_is_registered_from_the_read_before_it(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #127: submitting the shipment ships the order, and a shipped order's
+    # form page answers 302 from then on.
+    _Shop.mode = "one_shot"
+    code, out = _session(
+        f"{base_url}/shipments/298/new", data_dir,
+        "4", "y", "done", "y",  # [4] Submit Shipment
+    )
+    assert code == 0, out
+    assert "Not registered" not in out, out
+    assert _Shop.shipped == {298} and len(_Shop.posts) == 1
+    # Read over HTTP once before the confirmed click, by GET; the browser's own load first.
+    assert _Shop.requests[:3] == [
+        ("GET", "/shipments/298/new"), ("GET", "/shipments/298/new"),
+        ("POST", "/shipments/298/save"),
+    ]
+    action = _action(base_url)
+    captured = action.endpoint.html_form_submit["captured"]
+    assert {"name": "form_key", "from": "page"} in captured["fields"]
+    assert "fk-ship" not in _stored(data_dir)
+
+    result = _run(base_url, action.name, "shipments_id=299", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["path"] == "/shipments/299/save"
+    assert _Shop.posts[-1]["fields"] == {
+        "form_key": "fk-ship",
+        "shipment[items][1565]": "2",
+        "shipment[items][1566]": "3",
+        "shipment[comment_text]": "",
+    }
+    assert result["record_fields"] == ["shipment[items][1565]", "shipment[items][1566]"]
+
+
+def test_numbered_family_is_swapped_only_when_the_record_holds_none_of_the_captured_numbers(
+) -> None:
+    from site2cli.content.captured_forms import build, replay_pairs
+
+    post = _form(
+        [
+            ("memo[items][1561][qty]", "1"),  # a line-item id, not the last segment
+            ("tracking[1][number]", "TRK"),  # rows the page numbers 1, 2, ... on any record
+            ("tracking[2][number]", "TRK-B"),
+        ]
+    )
+    captured, _, error = build([post], {})
+    assert not error, error
+    where = {"target": "http://h/p/save", "page": "http://h/p", "moved": True}
+
+    def run(html: str, params: dict, own: dict | None = None) -> tuple:
+        listed: list[str] = []
+        pairs, _, _, missing, _ = replay_pairs(
+            captured, html, params, own=own, record_fields=listed, **where
+        )
+        return pairs, missing, listed
+
+    # The record holds another item id and tracking row 1 only. The item family is its
+    # own (no captured number is there). Row 2 is not a number of another record: row 1
+    # of the same family is held, so the family is the same rows and row 2 is missing.
+    html = _visible("/p/save", ("memo[items][1565][qty]", "4"), ("tracking[1][number]", "own"))
+    pairs, missing, listed = run(html, {})
+    assert "tracking[2][number]" in missing and "memo" not in missing, missing
+    pairs, missing, listed = run(html, {"tracking[2][number]": "B"})
+    assert not missing and listed == ["memo[items][1565][qty]"]
+    assert pairs == [
+        ("memo[items][1565][qty]", "4"), ("tracking[1][number]", "own"),
+        ("tracking[2][number]", "B"),
+    ]
+    rows = _visible(
+        "/p/save", ("memo[items][1565][qty]", "4"), ("tracking[1][number]", "own"),
+        ("tracking[3][number]", "third"),
+    )
+    pairs, missing, listed = run(rows, {})
+    assert "tracking[2][number]" in missing and listed == ["memo[items][1565][qty]"], missing
+    # No captured row is held but another is: the record's own row, with its own value.
+    # A value is sent to it only when the caller names that row; one given for a
+    # captured row is refused, never moved to the record's row.
+    html = _visible("/p/save", ("memo[items][1565][qty]", "4"), ("tracking[3][number]", "own"))
+    pairs, missing, listed = run(html, {})
+    assert not missing and ("tracking[3][number]", "own") in pairs
+    assert listed == ["memo[items][1565][qty]", "tracking[3][number]"]
+    assert not any(name.startswith(("tracking[1]", "tracking[2]")) for name, _ in pairs)
+    pairs, missing, _ = run(html, {}, own={"tracking[3][number]": "mine"})
+    assert not missing and ("tracking[3][number]", "mine") in pairs
+    _, missing, _ = run(html, {"tracking[1][number]": "X"})
+    assert missing.startswith("tracking[1][number] is no field of this record")
+    assert "Nothing was sent" in missing

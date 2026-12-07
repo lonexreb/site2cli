@@ -30,6 +30,7 @@ from site2cli.har import _SECRET_NAME
 from site2cli.models import ParameterInfo
 
 _NUMBER = re.compile(r"(\d+)")
+_SEGMENT = re.compile(r"\[\d+\]")
 _SLASH = re.compile(r"(/)")
 _WORD = re.compile(r"[A-Za-z][A-Za-z_]*")
 _SLOT = re.compile(r"\{([^{}]+)\}")
@@ -48,6 +49,9 @@ class FormPost:
     xhr: bool = False  # sent by fetch/XHR rather than by a navigating form (issue #127)
     requested_with: bool = False  # ... with an X-Requested-With header
     step: int = 0  # the confirmed click it followed: the session's count of them so far
+    # The page as read over HTTP just before that click, when it could be (issue
+    # #127): after the step a one-shot form's page may no longer serve the form.
+    page_html: str | None = field(default=None, repr=False, compare=False)
 
 
 def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
@@ -544,6 +548,25 @@ def _current(html: str, target: str, page: str) -> dict[str, list[str]]:
     return values
 
 
+def siblings(name: str, names: Iterable[str]) -> list[str]:
+    """The ``names`` that differ from ``name`` only in the number of one bracketed
+    segment: ``shipment[items][1561]`` and ``shipment[items][1565]`` (issue #127)."""
+    # ponytail: only a whole bracketed segment of digits counts (items[1561]); a
+    # number elsewhere in a name (item_1561_qty) is no family. The number may be
+    # any one segment, not only the last (memo[items][1561][qty]); with several,
+    # the first that has a sibling. Upgrade: capture the step on a second record,
+    # which makes the number a parameter.
+    names = list(names)
+    for match in _SEGMENT.finditer(name):
+        shape = re.compile(
+            re.escape(name[: match.start()]) + r"\[\d+\]" + re.escape(name[match.end() :])
+        )
+        found = [other for other in names if other != name and shape.fullmatch(other)]
+        if found:
+            return found
+    return []
+
+
 def replay_pairs(
     captured: dict,
     html: str,
@@ -552,6 +575,8 @@ def replay_pairs(
     moved: bool = False,
     target: str = "",
     page: str = "",
+    own: dict | None = None,
+    record_fields: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], set[str], str, str, list[str]]:
     """The pairs to send now: ``(pairs, names re-read from the page, error,
     missing, omitted)``. Nothing may be sent when ``error`` or ``missing`` is set.
@@ -575,7 +600,19 @@ def replay_pairs(
 
     ``moved`` says a single capture is being run on another record than the
     captured one. The captured values are that other record's content, so none
-    is sent: a field the page does not hold is ``missing``.
+    is sent: a field the page does not hold is ``missing``. One exception
+    (issue #127): a captured name with a number in brackets
+    (``shipment[items][1561]``, a line-item id) that this record's form does
+    not hold, while it holds names differing only in that number and holds
+    none of the captured names of that family. (If it holds one, the numbers
+    are rows the page counts the same on every record, ``tracking[1]``,
+    ``tracking[2]``, and a missing row is ``missing``.) The captured name is
+    then dropped and the record's own such fields are sent, each with its own
+    current value, or with the value given for that very name in ``own``
+    (arguments named like the record's fields). They are appended to
+    ``record_fields``. A value given for a captured name is never moved to
+    another name: it is ``missing``, as is a name in ``own`` that is not such
+    a field of this record. A captured number is never sent to another record.
     """
     # ponytail: only fields the captured request had are sent; a box ticked on
     # the target record but not on the captured one is left out, and a field the
@@ -597,13 +634,33 @@ def replay_pairs(
     gone: list[str] = []
     absent: list[str] = []
     omitted: list[str] = []
+    own = own or {}
+    swapped: list[str] = [] if record_fields is None else record_fields
+    foreign: list[str] = []
     for item, name in zip(captured["fields"], names):
+        family = (
+            siblings(name, current)
+            if moved and item.get("from") != "page" and name not in current
+            else []
+        )
+        if any(member in names for member in family):
+            family = []  # the record holds a captured number: rows, not record ids
         if item.get("from") == "page":
             reread.add(name)
             if name in fresh:
                 pairs.append((name, fresh[name].pop(0)))
             elif name not in gone:
                 gone.append(name)
+        elif family:
+            # The captured number is the captured record's: this record's own
+            # members of the family go in its place, once for the family.
+            if item["name"] in params:
+                foreign.append(name)
+            for member in family:
+                if member not in swapped:
+                    swapped.append(member)
+                    values = [str(own[member])] if member in own else current[member]
+                    pairs += [(member, value) for value in values]
         elif item["name"] in params:
             pairs.append((name, str(params[item["name"]])))
         elif name in grouped:
@@ -630,4 +687,11 @@ def replay_pairs(
         if absent
         else ""
     )
+    foreign += [name for name in own if name not in swapped]
+    if foreign:
+        missing = (
+            f"{', '.join(foreign)} is no field of this record's form"
+            + (f" (its own: {', '.join(swapped)})" if swapped else "")
+            + ": a number inside a field name belongs to one record. Nothing was sent."
+        )
     return pairs, reread, error, missing, omitted

@@ -24,6 +24,7 @@ from site2cli.content.captured_forms import (
     id_fields,
     json_error,
     replay_pairs,
+    siblings,
 )
 from site2cli.content.converter import _same_site_hop
 from site2cli.content.forms import (
@@ -307,6 +308,12 @@ class DirectAPIExecutor:
                 "confirmation_required": True,
             }
         unknown = sorted(set(params) - {p.name for p in endpoint.parameters})
+        # Named like a captured field but for the number in brackets: maybe the
+        # record's own field of that family (#127). Judged against its page.
+        posted = [f["name"] for f in (captured or {}).get("fields", []) if f.get("from") != "page"]
+        own = {name: params[name] for name in unknown if siblings(name, posted)}
+        unknown = [name for name in unknown if name not in own]
+        params = {k: v for k, v in params.items() if k not in own}
         if unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
             hint = ""
@@ -400,6 +407,7 @@ class DirectAPIExecutor:
                     got["url"], fill(captured["target"], captured, params, encode=True)
                 )
                 method = endpoint.method.upper()
+                record_fields: list[str] = []
                 pairs, secret, problem, missing, omitted = replay_pairs(
                     captured,
                     got["data"]["text"],
@@ -407,11 +415,13 @@ class DirectAPIExecutor:
                     moved=moved,
                     target=target,
                     page=got["url"],
+                    own=own,
+                    record_fields=record_fields,
                 )
                 if missing:
                     return {**_invalid_arguments(missing), **not_sent}
             else:
-                omitted = []
+                omitted, record_fields = [], []
                 form = parse_forms(got["data"]["text"])[read["data"]["form"]["index"] - 1]
                 target = urljoin(got["url"], form.action).split("#")[0]
                 method = form.method.upper()
@@ -450,6 +460,9 @@ class DirectAPIExecutor:
             if omitted:
                 # Captured empty and not offered by the page now: not sent.
                 sent["omitted_fields"] = omitted
+            if record_fields:
+                # Sent in place of the captured record's numbered fields (#127).
+                sent["record_fields"] = record_fields
             redirected = False
             try:
                 response = await client.request(method, target, **request)
