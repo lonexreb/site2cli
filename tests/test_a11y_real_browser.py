@@ -217,3 +217,18 @@ async def test_role_less_elements_with_a_click_handler_are_indexed_once_revealed
     # Without the baseline nothing changes for other callers.
     plain = await extract_a11y_tree(page, max_depth=50)
     assert "clickable" not in {n.role for n in plain}
+
+
+async def test_ask_nodes_answers_from_the_element_each_node_was_read_from(page: object) -> None:
+    # Issue #133: what tells two "Save" buttons apart is on their DOM elements.
+    nodes = await extract_a11y_tree(page)
+    saves = [n for n in nodes if n.role == "button" and n.name == "Save"]
+    gone = a11y.A11yNode(role="button", name="Save", backend_node_id=10**9)
+    asked = "function(name) { return name + ':' + this.id; }"
+    assert await a11y.ask_nodes(page, [*saves, gone], asked) == ["Save:first", "Save:second", None]
+    # With element=True the function returns an element: here each button's neighbour.
+    other = "function() { return this.nextElementSibling || this.previousElementSibling; }"
+    ids = await a11y.ask_nodes(page, saves, other, element=True)
+    assert ids == [saves[1].backend_node_id, saves[0].backend_node_id]
+    # The indexes the LLM explorer uses are untouched by listing disabled controls (#133).
+    assert [n.index for n in saves] == [0, 1]

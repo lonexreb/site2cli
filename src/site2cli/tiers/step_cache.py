@@ -60,11 +60,13 @@ _ACTING_INPUT_TYPES = frozenset(
 # ponytail: a guess from one read of the page. A lower-case generated id
 # ("ember42x") passes, a hand-written "H1" does not. Upgrade: read the page a
 # second time and drop every id that differs.
-_DESCRIBE_JS = r"""
+STABLE_ID_JS = r"""
+const stableId = (id) => !!id && !/\d{4,}/.test(id)
+  && !(/[A-Z]/.test(id) && /\d/.test(id) && !/[-_:.]/.test(id));
+"""
+_DESCRIBE_JS = STABLE_ID_JS + r"""
 const describe = (el) => {
   const q = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const stableId = (id) => !!id && !/\d{4,}/.test(id)
-    && !(/[A-Z]/.test(id) && /\d/.test(id) && !/[-_:.]/.test(id));
   const cands = [];
   const push = (kind, selector) => {
     try {

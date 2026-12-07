@@ -512,6 +512,24 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   step, so a control a script drew later was found only after `list`; `find` now reads the
   page again and says when the numbers changed. A scripted session that types a number with
   no pause can still be ahead of the page: `list` or `find` first.
+- An accessible name is not an identity (#133). A bulk "Update attributes" page listed 42
+  checkboxes as `checkbox "Change"`, and the inputs they enable not at all, because disabled
+  controls were left out. Elements that share a role and a name now get a hint in the list,
+  from one DOM call each: the control's `name`, else its id unless it looks generated (the
+  rule of saved-workflow selectors), else the text of the nearest label, legend, heading or
+  row header before it in its row or fieldset; `find` matches the hint. A disabled form
+  control is listed in page order as `(disabled)`, so a page with one numbers its later
+  elements one higher than before; a step on it is refused with the row's one enabled
+  checkbox named as the likely enabler (one disabled through `aria-disabled` alone is not
+  named, and the refusal stands when the lookup fails). A control's own label is a hint
+  when an `aria-label` keeps it out of the accessible name. Numbers are not stable across
+  a step: on the real page a dropdown went from [105] to [103] once its box was ticked,
+  because the page changed other elements too (which ones was not established; on a local
+  page a select keeps its number when enabled). After a step, `find` again. Unique names and pages without disabled controls
+  list as before, and the `[@N]` indexes and saved selectors are not touched. Not covered:
+  a label laid out after the control, a column header, an enabler that is a select or a
+  button, and disabled buttons and links (still unlisted). Checked on a local fixture
+  only; the real page's markup was not read again.
 - Capturing a Save is a write even when nothing was edited (#133). A browser sends a
   textarea's LF as CRLF, so an unedited Save rewrote 69 line endings of a CMS page. The
   form's page is already read over HTTP before each confirmed click; registration now
