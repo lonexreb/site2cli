@@ -111,6 +111,7 @@ class InteractiveSession:
     _steps: int = 0  # clicks confirmed as writes so far: a form POST belongs to the last one
     _write_clicks: dict[int, WorkflowStep] = field(default_factory=dict)  # ... -> its saved step
     _landed: dict[int, str] = field(default_factory=dict)  # ... -> the path it navigated to
+    _sent: dict[int, str] = field(default_factory=dict)  # ... -> its last non-GET request
     _click_doc: dict[int, int] = field(default_factory=dict)  # ... -> the document it was made in
     _doc: int = 0  # documents the page has asked for so far
     _moving: bool = False  # the step in progress is a `go`, a `back` or a click
@@ -193,6 +194,25 @@ class InteractiveSession:
                 # A slow page sends its form after the step's wait is over (a save
                 # that navigates once a validation call has answered): one more
                 # look, so that POST is named, and judged with the step's others.
+                # A save may start later still (issue #127): when the last confirmed
+                # click has shown no effect yet, the page is given time to go quiet.
+                # ponytail: only the last confirmed click is looked at, and a
+                # fetch/XHR sent during this wait is still not credited to it (it
+                # is outside the click's step); a form POST or navigation is.
+                last = self._steps
+                if (
+                    last
+                    and last not in self._landed
+                    and last not in self._sent
+                    and not any(post.owner == last for post in self.form_posts)
+                ):
+                    wait = get_config().capture_wait
+                    # The bounds of a plain discover: its minimum, and 15 s at most.
+                    await self.capture.wait_quiet(page, wait.min_seconds, 15)
+                    self._say(
+                        "The last confirmed click had shown no request of its own: waited for"
+                        " the page to become quiet before the final look."
+                    )
                 await self._report(page, "Since the last step, the page", final=True)
                 self.final_path = unquote(urlsplit(page.url).path)
                 return  # the caller scrubs once the capture has finished reading
@@ -239,6 +259,7 @@ class InteractiveSession:
         # What the user edited in the document that sends this request: read before
         # it is forgotten, when the request is that document's way out.
         edited, unclear = set(self._edited), [*self._unnamed, *self._clicks[:-1]]
+        leaving_before = self._navigated  # the step had left its page before this request
         try:
             # What a request is evidence of belongs to the last confirmed click made
             # in the document that sent it (issue #138), not to the last click of
@@ -258,9 +279,22 @@ class InteractiveSession:
                 self._doc += 1
                 self._edited, self._unnamed, self._clicks = set(), [], []
             xhr = request.resource_type in ("fetch", "xhr")
-            if request.method != "POST" or not (xhr or request.is_navigation_request()):
-                return
+            leaving = request.is_navigation_request()
             if site_key(request.url) != site_key(self.start_url):
+                return
+            if (
+                owner
+                and request.method not in ("GET", "HEAD", "OPTIONS")
+                and (leaving or (xhr and self._confirmed_write and not leaving_before))
+            ):
+                # What a replay waits for when the click caused no form POST and no
+                # navigation (issue #127): a save sent as JSON, a file upload. The
+                # body is not kept.
+                # ponytail: the last such request of the click wins; a page that
+                # saves first and then logs or refreshes by another write is
+                # expected by the wrong request. Upgrade: ask which one saved.
+                self._sent[owner] = f"{request.method} {unquote(urlsplit(request.url).path)}"
+            if request.method != "POST" or not (xhr or leaving):
                 return
             kind = request.headers.get("content-type") or ""
             path = urlsplit(request.url).path
@@ -873,7 +907,8 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
         say(f"  A replay fails unless it sees: {escape('; '.join(waits))}")
     elif workflow.may_write:
         say(
-            "  [yellow]No form POST or navigation was seen after a confirmed click: a replay"
+            "  [yellow]No form POST, navigation or other write request was seen after a"
+            " confirmed click: a replay"
             " cannot tell whether such a click saved anything.[/yellow]"
         )
 
@@ -896,13 +931,14 @@ def _parameterize(
       (``product[price]`` -> ``price``); ``value`` when the field has neither.
     * Names are made unique with ``_2``, ``_3``.
     * A confirmed click gets the form POST it caused (the last one, a pre-check
-      left out), else the path it navigated to, as ``expect``; in it a known id
-      is ``{name}`` and any other id segment ``{}``.
+      left out), else the path it navigated to, else the last non-GET request
+      it sent (a JSON save, an upload), as ``expect``; in it a known id is
+      ``{name}`` and any other id segment ``{}``.
     """
     # ponytail: an id in a query string stays literal, and so does the value of
     # a `select`. The same id value after the same word is one argument, so two
     # records of one kind opened in one session need different ids to be told
-    # apart. A click whose write was a JSON or file-upload POST gets no expect.
+    # apart.
     ids: dict[tuple[str, str], str] = {}
     parameters: list[ParameterInfo] = []
 
@@ -950,6 +986,8 @@ def _parameterize(
             seen = "POST " + unquote(urlsplit(mine[-1].url).path)
         elif number in session._landed:
             seen = "GET " + session._landed[number]
+        elif number in session._sent:
+            seen = session._sent[number]
         else:
             continue
         # A script may send its request long after its click. An earlier confirmed
@@ -963,6 +1001,7 @@ def _parameterize(
             and docs[n] == docs[number]
             and n in session._write_clicks
             and n not in session._landed
+            and n not in session._sent
             and not any(p.owner == n for p in session.form_posts)
         ]
         native = any(step is s for s in trace.certain_writes) and any(not p.xhr for p in mine)

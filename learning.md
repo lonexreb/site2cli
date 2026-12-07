@@ -642,6 +642,37 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   that follow the id across several captures are bound to it. And a static difference is
   judged for each capture on its own, since the comparison reports a name once.
 
+- **A saved workflow sends nothing it need not, and waits for whatever kind of save it saw**
+  (#127 leftovers; local fixtures only, not yet run on the real site). Three rules:
+
+  A replay whose value steps all found the record as asked (a switch already in the wanted
+  state, a box that already held exactly the text, read before filling) does not click the
+  confirmed click(s) that follow. The run is a success with `submitted: false` and says the
+  record already had the values. A save is not free: it moves the update time and on some
+  sites rewrites fields. A `select` step counts as a change (its value is not compared), and
+  the rule looks at every value step of the run so far, not per form.
+
+  A confirmed click whose effect was neither a form POST nor a navigation gets the last
+  non-GET request its document sent during the step as `expect` (a JSON `PUT` by fetch, an
+  upload); the body is not stored. At replay a 4xx/5xx answer, or a 2xx JSON answer with an
+  error flag (the `json_error` rule of captured XHR forms), fails the step with
+  `requires_review`. When a click sends several writes, the last one is expected; when it
+  sends a urlencoded pre-check and then a JSON save, the form POST still wins.
+
+  At `done`, when the last confirmed click has shown no effect of its own, the session waits
+  for the network to go quiet (the plain discover's wait: 3 s minimum, 15 s maximum) and says
+  so. No wait otherwise. A form POST or navigation that starts in that wait is credited to
+  the click; a fetch/XHR that starts then is still outside the click's step and is not.
+
+  Review found three ways the evidence said more than was seen, each reproduced on a fixture.
+  Waiting for "the expected request" stops at the first match, so a click that sends the
+  same write twice passed on a first 200 and never looked at a second 422: every matching
+  request up to the page going quiet must now be answered and accepted. The headers of an
+  answer are not the answer: a JSON body that never finished fell through to "status only"
+  success, and is now a failure after the same bounded wait. And "nothing was sent" was
+  decided from the skipped click alone, while a later switch that saves itself had sent a
+  request: the sentence now requires that no value step changed and no request was seen.
+
 ## Process notes
 
 - CodeRabbit is rate-limited often; a green "Review rate limited" check means *not reviewed*.

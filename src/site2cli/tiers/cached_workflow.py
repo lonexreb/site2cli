@@ -176,9 +176,28 @@ class WorkflowPlayer:
                 except Exception:
                     pass
 
+            # A may-write workflow whose value steps all found the record as asked
+            # does not click its save (issue #127): a save rewrites the record.
+            # ponytail: judged over every value step of the run so far, not per
+            # form; a `select` counts as a change, its value is not compared.
+            changed: list[bool] = []
+            clicked = skipped = False
             for i, step in enumerate(workflow.steps):
+                confirmed = step.action == "click" and bool(step.may_write or step.expect)
+                if confirmed and workflow.may_write and not cached and changed and not any(changed):
+                    skipped = True
+                    results.append({
+                        "step": i,
+                        "action": step.action,
+                        "success": True,
+                        "skipped": "no value step changed anything, so this was not clicked",
+                    })
+                    continue
                 try:
                     result = await self._execute_step(page, step, params, lenient=cached)
+                    clicked = clicked or confirmed
+                    if step.action in ("check", "fill", "select"):
+                        changed.append(result.get("changed", True))
                     results.append({"step": i, "action": step.action, "success": True, **result})
                 except Exception as e:
                     results.append({
@@ -198,6 +217,14 @@ class WorkflowPlayer:
                 pass
 
             outcome: dict = {}
+            if (
+                skipped
+                and not clicked
+                and not any(changed)  # a later value step may have changed and sent
+                and not any(r.get("saw") for r in results)
+                and len(results) == len(workflow.steps)
+            ):
+                outcome = {"nothing_sent": True}
             if cached:
                 outcome = await self._check_cached(page, workflow, params, results)
             elif (
@@ -361,9 +388,18 @@ class WorkflowPlayer:
             return {}
 
         elif step.action == "fill":
-            _, held = await fill_exactly(page, page.locator(step.selector or ""), value or "", 5000)
+            box = page.locator(step.selector or "")
+            try:
+                was = await box.input_value(timeout=5000)
+            except Exception:
+                was = None  # no value to read (a contenteditable): counted as a change
+            _, held = await fill_exactly(page, box, value or "", 5000)
             # The value itself is not repeated here: it may be one the page masks.
-            return {"filled": value, **({"differs": True} if held != (value or "") else {})}
+            return {
+                "filled": value,
+                "changed": was != (value or ""),
+                **({"differs": True} if held != (value or "") else {}),
+            }
 
         elif step.action == "select":
             await page.select_option(step.selector or "", value or "", timeout=5000)
@@ -428,12 +464,45 @@ class WorkflowPlayer:
                 request.method == method
                 and url.netloc == site
                 and wanted.fullmatch(unquote(url.path)) is not None
-                and (method == "POST" or request.is_navigation_request())
+                and (method != "GET" or request.is_navigation_request())
             )
             if found:
                 commits[:] = [0]
             return found
 
+        # Every matching request of the step, not only the first: one click may
+        # send the same write twice, and the second may be the one refused.
+        # ponytail: one sent after the page went quiet (see _settle) is not seen.
+        matches: list = []
+
+        def matched(request: object) -> None:
+            if seen(request):
+                matches.append(request)
+
+        async def judge(request: object, response: object) -> int:
+            where = f"{method} {urlsplit(request.url).path}"
+            status = response.status if response else None
+            if status is None or status >= 400:
+                raise RuntimeError(f"{where} was answered with {status}")
+            if request.resource_type in ("fetch", "xhr"):
+                # A script's save answers in JSON: a 2xx with an error flag is a refusal.
+                from site2cli.content.captured_forms import json_error
+
+                try:
+                    said = json_error(await asyncio.wait_for(response.text(), SAVE_WAIT_MS / 1000))
+                except asyncio.TimeoutError:
+                    # Headers without a body say nothing of a JSON save: not a success.
+                    raise RuntimeError(
+                        f"{where} was answered with {status}, but its body did not finish"
+                        f" within {SAVE_WAIT_MS // 1000} s: nothing shows it saved"
+                    ) from None
+                except Exception:
+                    said = None  # no body to read: the status is all there is
+                if said:
+                    raise RuntimeError(f"{where} was answered with {status} and an error: {said}")
+            return status
+
+        page.on("request", matched)  # left on when the step fails: the run ends there
         page.on("framenavigated", committed)
         try:
             async with page.expect_request(seen, timeout=SAVE_WAIT_MS) as waiting:
@@ -457,13 +526,21 @@ class WorkflowPlayer:
             ) from exc
         finally:
             page.remove_listener("framenavigated", committed)
-        status = response.status if response else None
-        if status is None or status >= 400:
-            raise RuntimeError(f"{method} {urlsplit(request.url).path} was answered with {status}")
         try:
-            await self._settle(page, lenient)
-        except Exception:
-            pass  # the save was sent and answered; a page that stays busy is not a failure
+            status = await judge(request, response)
+            try:
+                await self._settle(page, lenient)
+            except Exception:
+                pass  # the save was sent and answered; a page that stays busy is not a failure
+        finally:
+            page.remove_listener("request", matched)
+        for again in matches[1:]:
+            # Any further matching request must be answered and accepted too.
+            try:
+                answer = await asyncio.wait_for(again.response(), SAVE_WAIT_MS / 1000)
+            except Exception:
+                answer = None
+            request, status = again, await judge(again, answer)
         return {"saw": f"{method} {unquote(urlsplit(request.url).path)}", "status": status}
 
     @staticmethod
