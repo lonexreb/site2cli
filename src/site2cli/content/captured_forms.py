@@ -19,7 +19,7 @@ import email.policy
 import json
 import re
 import secrets as _random
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit
@@ -33,6 +33,7 @@ _NUMBER = re.compile(r"(\d+)")
 _SLASH = re.compile(r"(/)")
 _WORD = re.compile(r"[A-Za-z][A-Za-z_]*")
 _SLOT = re.compile(r"\{([^{}]+)\}")
+PRECHECK_OVERLAP = 0.9  # share of a fetch/XHR POST's field names a later POST must also carry
 
 
 @dataclass
@@ -46,6 +47,7 @@ class FormPost:
     multipart: bool = False  # sent as multipart/form-data rather than urlencoded
     xhr: bool = False  # sent by fetch/XHR rather than by a navigating form (issue #127)
     requested_with: bool = False  # ... with an X-Requested-With header
+    step: int = 0  # the confirmed click it followed: the session's count of them so far
 
 
 def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
@@ -122,15 +124,17 @@ def _shape(post: FormPost) -> tuple:
         _normalize_path(target.path),
         target.query,
         post.multipart,
-        tuple(_NUMBER.sub("0", name) for name, _ in post.pairs),
     )
 
 
 def group_posts(posts: list[FormPost]) -> list[list[FormPost]]:
     """Posts of the same step together: the same page and target once ids are
-    set aside, and the same field names once the numbers in them are."""
-    # ponytail: query strings must be equal, and so must the number of fields: a
-    # record with one more row is a different step. Upgrade: align repeated rows.
+    set aside. The field names need not match: a form built by script posts
+    another set of them for each record, and grouping on them made every record
+    a step of its own, each replacing the last at registration (issue #127).
+    :func:`build` lines the fields up."""
+    # ponytail: query strings must be equal. Two different forms of one page that
+    # post to one target are one step here. Upgrade: ask which is meant.
     groups: dict[tuple, list[FormPost]] = {}
     for post in posts:
         groups.setdefault(_shape(post), []).append(post)
@@ -139,21 +143,93 @@ def group_posts(posts: list[FormPost]) -> list[list[FormPost]]:
     return sorted(groups.values(), key=lambda group: all(post.xhr for post in group))
 
 
+def _rows(posts: list[FormPost]) -> list[tuple[tuple[str, ...], tuple[str, ...], bool]]:
+    """The fields of one step's captures lined up: ``(the name in each capture,
+    the value in each, partial)``. Two fields are the same one when their names
+    are equal once the numbers in them are set aside, and they are the same
+    occurrence of that name. ``partial``: not every capture posted it; the name
+    and value are then those of the first capture that did."""
+    # ponytail: a record with one more row than another has that row as a partial
+    # field under its literal name, numbers and all. Upgrade: align repeated rows.
+    keyed: list[dict[tuple[str, int], tuple[str, str]]] = []
+    for post in posts:
+        seen: dict[str, int] = {}
+        fields: dict[tuple[str, int], tuple[str, str]] = {}
+        for raw, value in post.pairs:
+            shape = _NUMBER.sub("0", raw)
+            seen[shape] = seen.get(shape, 0) + 1
+            fields[(shape, seen[shape])] = (raw, value)
+        keyed.append(fields)
+    rows: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
+    for i, fields in enumerate(keyed):
+        for key, (raw, value) in fields.items():
+            if any(key in earlier for earlier in keyed[:i]):
+                continue
+            if all(key in other for other in keyed):
+                rows.append(
+                    (tuple(o[key][0] for o in keyed), tuple(o[key][1] for o in keyed), False)
+                )
+            else:
+                rows.append(((raw,) * len(posts), (value,) * len(posts), True))
+    return rows
+
+
+def cleared_fields(posts: list[FormPost], html: str) -> list[str]:
+    """Fields a capture posted empty although a value is known for them on that
+    record: the captured step itself may have cleared them there (issue #127).
+    ``html`` is the page of ``posts[0]`` as read over HTTP at registration."""
+    # ponytail: the prior value is known in two cases only. An earlier capture of
+    # the same record in this session posted one; or the page's own HTML form
+    # holds one, and that page is read after the step ran, so it shows a value
+    # only when the save did not take the empty one. A form built by script and
+    # captured once gives no prior value, and no note. Upgrade: read the form's
+    # values in the browser before each confirmed click.
+    found: list[str] = []
+    for i, post in enumerate(posts):
+        held = _current(html, post.url, post.page) if post.page == posts[0].page else {}
+        earlier = [p for p in posts[:i] if (p.page, p.url) == (post.page, post.url)]
+        for name, value in post.pairs:
+            before = [v for p in earlier for n, v in p.pairs if n == name] + held.get(name, [])
+            if not value and any(before) and name not in found:
+                found.append(name)
+    return found
+
+
 def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:
     """The later POST of the same step that `post` only checked for (a validation
     XHR sent before the real save), or None: `post` is then a write of its own."""
-    # ponytail: a pre-check is a fetch/XHR POST whose field names all appear in a
-    # later POST of the same step to another path (the later one may add a form
-    # key). A site that saves by XHR and then posts the same fields elsewhere
-    # would lose the first. Upgrade: compare the responses, or ask the user.
+    # ponytail: a pre-check is a fetch/XHR POST of which at least PRECHECK_OVERLAP
+    # of the field names appear in a later POST of the same step to another path
+    # (the later one may add a form key; the check may carry a few fields the
+    # save drops, as a product with variations does). A site that saves by XHR
+    # and then posts the same fields elsewhere would lose the first, and so would
+    # a second form that shares nine names in ten with the save. Upgrade: compare
+    # the responses, or ask the user.
     names = {name for name, _ in post.pairs}
     if not post.xhr or not names:
         return None
     path = urlsplit(post.url).path
     for other in later:
-        if urlsplit(other.url).path != path and names <= {name for name, _ in other.pairs}:
+        shared = names & {name for name, _ in other.pairs}
+        if urlsplit(other.url).path != path and len(shared) >= PRECHECK_OVERLAP * len(names):
             return other
     return None
+
+
+def prechecks(posts: list[FormPost]) -> dict[int, FormPost]:
+    """``{index of a pre-check: the POST it checked for}`` over a session's posts.
+
+    The later POST must come from the same page and follow the same confirmed
+    click: two deliberate actions are never collapsed. When it arrived does not
+    matter: a slow page navigates with the save after the step's wait is over.
+    """
+    found: dict[int, FormPost] = {}
+    for i, post in enumerate(posts):
+        later = [p for p in posts[i + 1 :] if (p.step, p.page) == (post.step, post.page)]
+        real = precheck_of(post, later)
+        if real is not None:
+            found[i] = real
+    return found
 
 
 class _Hidden(HTMLParser):
@@ -216,11 +292,14 @@ def build(
 ) -> tuple[dict, list[ParameterInfo], str]:
     """What an action stores for a captured step: ``(captured, parameters, error)``.
 
-    ``posts`` is one capture, or two of the same step for different records.
-    With two, every part of the page path, the target path and the field names
-    that differs between them becomes a parameter; the same pair of values is
-    the same parameter wherever it appears. A field whose value differs and is
-    no such pair is a required argument, and no value is kept for it.
+    ``posts`` is one capture, or several of the same step for different records.
+    With several, every part of the page path, the target path and the field
+    names that differs between them becomes a parameter; the same values in the
+    same order are the same parameter wherever they appear. A field whose value
+    differs and is no such parameter is a required argument, and no value is
+    kept for it. A field that not every capture posted is an optional argument
+    with no captured value: it is sent when given, or with the value the
+    record's own page form holds for it, and otherwise left out.
 
     With one capture everything stays literal, with one way out: each id in the
     page or target path is an optional argument whose default is the captured
@@ -232,17 +311,18 @@ def build(
     ``secrets`` are values typed as secrets or stored as credentials. A secret
     field the page does not hold cannot be supplied at run time: an error.
     """
-    # ponytail: a third capture of the step is not read, and a typed password
-    # cannot be supplied later. Upgrade: an argument read from the keyring.
-    first, second = posts[0], posts[min(1, len(posts) - 1)]
+    # ponytail: a typed password cannot be supplied later. Upgrade: an argument
+    # read from the keyring.
+    first = posts[0]
     # ponytail: with one capture only path ids can be given; a number inside a
     # field name stays fixed. Upgrade: capture the step for a second record.
-    single = (first.page, first.url) == (second.page, second.url)
-    named: dict[tuple[str, str], str] = {}
+    single = all((p.page, p.url) == (first.page, first.url) for p in posts)
+    named: dict[tuple[str, ...], str] = {}
     examples: dict[str, str] = {}
-    taken = {name for name, _ in first.pairs}
+    # Every capture's field names: one only a later capture posts is an argument too.
+    taken = {name for post in posts for name, _ in post.pairs}
 
-    def parameter(pair: tuple[str, str], before: str) -> str:
+    def parameter(pair: tuple[str, ...], before: str) -> str:
         if pair not in named:
             words = _WORD.findall(before)
             base = words[-1] if words else "id"
@@ -256,29 +336,32 @@ def build(
             examples[name] = pair[0]
         return "{" + named[pair] + "}"
 
-    def template(a: str, b: str, split: re.Pattern[str], ids: bool = False) -> str:
-        parts = split.split(a)
+    def template(texts: Sequence[str], split: re.Pattern[str], ids: bool = False) -> str:
+        parts = split.split(texts[0])
         return "".join(
-            parameter((x, y), "".join(parts[:i]))
-            if x != y or (ids and single and _normalize_path(f"/{x}") == "/{id}")
-            else x
-            for i, (x, y) in enumerate(zip(parts, split.split(b)))
+            parameter(column, "".join(parts[:i]))
+            if len(set(column)) > 1
+            or (ids and single and _normalize_path(f"/{column[0]}") == "/{id}")
+            else column[0]
+            for i, column in enumerate(zip(*(split.split(text) for text in texts)))
         )
 
-    page = template(urlsplit(first.page).path, urlsplit(second.page).path, _SLASH, ids=True)
-    target = template(urlsplit(first.url).path, urlsplit(second.url).path, _SLASH, ids=True)
-    defaults = {name: pair[0] for pair, name in named.items() if pair[0] == pair[1]}
-    names = [template(a, b, _NUMBER) for (a, _), (b, _) in zip(first.pairs, second.pairs)]
+    page = template([urlsplit(p.page).path for p in posts], _SLASH, ids=True)
+    target = template([urlsplit(p.url).path for p in posts], _SLASH, ids=True)
+    defaults = {name: pair[0] for pair, name in named.items() if len(set(pair)) == 1}
+    rows = _rows(posts)
+    names = [template(raws, _NUMBER) for raws, _, _ in rows]
+    passwords = set().union(*(p.password_names for p in posts))
     secrets = [s for s in secrets if s]
     fields: list[dict] = []
     required: set[str] = set()
     # Names that are no argument: re-read from the page, or bound to a record id.
     fixed: set[str] = set()
-    for name, (raw, a), (other, b) in zip(names, first.pairs, second.pairs):
+    for name, (raws, values, partial) in zip(names, rows):
+        raw, a = raws[0], values[0]
         secret = bool(
-            _SECRET_NAME.search(raw)
-            or raw in first.password_names | second.password_names
-            or any(s in value for s in secrets for value in (a, b, raw, other))
+            any(_SECRET_NAME.search(r) or r in passwords for r in raws)
+            or any(s in text for s in secrets for text in (*values, *raws))
         )
         repeated = names.count(name) > 1
         from_page = raw in hidden
@@ -287,7 +370,7 @@ def build(
                 f"the form's page holds hidden field {raw} with different values, and no single"
                 " form in its HTML posts to this target, so the one sent cannot be re-read"
             )
-        if from_page and len(hidden[raw]) != [n for n, _ in first.pairs].count(raw):
+        if from_page and len(hidden[raw]) != [r[0] for r, _, _ in rows].count(raw):
             # Not one page value per posted one, so they are not re-read in order.
             if len(hidden[raw]) > 1:
                 return {}, [], (
@@ -312,22 +395,36 @@ def build(
                 f"{shown} is a password or secret-named field that the form's page does not"
                 " hold as a hidden input, so it cannot be re-read at run time"
             )
-        elif a == b:
+        elif partial and repeated:
+            # A repeated name is no argument, so the occurrence could never be given.
+            return {}, [], (
+                f"{raw} is posted more than once, and not as often in every capture: a"
+                " repeated field cannot be given as an argument"
+            )
+        elif partial:
+            # Not posted for every record, so no captured value is kept: no record's
+            # value is another's. At run time it takes the value the record's own
+            # page form holds for it (a browser would post that), else it is sent
+            # only when passed.
+            fields.append({"name": name, "optional": True})
+        elif len(set(values)) == 1:
             fields.append({"name": name, "value": a})
-        elif (a, b) in named:
+        elif values in named:
             # Bound to the record's id: an argument of its own could name another record.
-            fields.append({"name": name, "value": "{" + named[(a, b)] + "}"})
+            fields.append({"name": name, "value": "{" + named[values] + "}"})
             fixed.add(name)
         elif repeated:
             return {}, [], (
-                f"{raw} is posted more than once with values that differ between the two"
+                f"{raw} is posted more than once with values that differ between the"
                 " captures, and a repeated field cannot be given as an argument"
             )
         else:
             fields.append({"name": name})
             required.add(name)
     stale = [
-        raw for name, (raw, _) in zip(names, first.pairs) if raw in hidden and name not in fixed
+        raws[0]
+        for name, (raws, _, _) in zip(names, rows)
+        if raws[0] in hidden and name not in fixed
     ]
     if stale:
         return {}, [], (
@@ -341,7 +438,7 @@ def build(
         "page": page + _relative(first.page)[len(urlsplit(first.page).path):],
         "target": target + _relative(first.url)[len(urlsplit(first.url).path):],
         "params": list(named.values()),
-        "captures": len(posts[:2]),
+        "captures": len(posts),
         "fields": fields,
     }
     if defaults:
@@ -514,7 +611,7 @@ def replay_pairs(
         elif current.get(name):
             pairs += [(name, value) for value in current[name]]
             grouped.add(name)
-        elif moved:
+        elif moved and not item.get("optional"):
             absent.append(name)
         elif item.get("value"):
             pairs.append((name, fill(item["value"], captured, params)))

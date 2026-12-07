@@ -343,6 +343,51 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   Not done: a pre-check that answers JSON is still a captured API call, so it is still
   registered as a plain POST action; a site that really saves twice (XHR, then the same
   fields elsewhere) loses the first offer. Tested on a local fixture only.
+- "The same step" was decided by the field names, and a script-built form has no fixed set of
+  them (#127). Saving three products in one session registered only the last: captures were
+  grouped by page, target and the exact list of field names, each product posts its own list,
+  so each was a step of its own; all three got the same templated path, and the later one
+  replaced the earlier without a word. A field an earlier capture had posted and the last one
+  had not was lost with it (the admin's "unknown argument" turned out to have another cause,
+  below). Now a step is its page and
+  target (ids set aside); fields are lined up by name (numbers set aside) and occurrence over
+  any number of captures. A value that differs is a required argument with no value kept; a
+  field not every capture posted is an optional argument, sent only when passed; registration
+  names both lists. Cost: a product form captured on several records needs every differing
+  field (name, SKU, price) passed on each run, and a name posted several times with differing
+  values still refuses the merge. Registration also notes a field the step posted empty when
+  a value is known for it: from an earlier capture of the same record, or from the page's own
+  HTML form. The page is read after the step ran, so for a script-built form captured once
+  nothing is known and nothing is said. Reasoned from the code and shown on a local fixture
+  with real Chromium before the admin was re-run.
+  The run on the admin afterwards: the merge works, and it is safe but impractical. Merging
+  three simple products gave id + 10 required + 84 optional arguments, and changing one field
+  on a product that was not captured was refused for 9 missing required arguments. A merged
+  action cannot yet do a one-field edit on another record; reading a record's current values
+  from a script-built form is an open design question, not decided here. Three more findings.
+  (1) The validate XHR of a configurable product was offered again: it carries a few fields
+  the save does not, and the pre-check rule wanted every name. It now wants 90 percent of the
+  check's names in the later POST (`PRECHECK_OVERLAP`); a form sharing fewer is still offered.
+  (2) A browser does not post a field it holds unchanged in script data, so a single capture
+  never carried the quantity and it is rightly no argument; the refusal now says so and says
+  that capturing the step once with that field edited makes it one. (3) The cleared-field note
+  did not appear for the configurable product, and will not: its prior price lives in script
+  data. The note covers only static inputs of the page's own form and earlier captures of the
+  same record in the session; site-specific script data is not parsed.
+  (4) A rule applied per step inherits the step's timing: on the slower configurable product
+  the save navigated after the step's wait had ended, so the step held only the validate POST
+  and the pre-check rule never saw the two together. Each form POST now carries the count of
+  confirmed clicks it followed; the rule runs over the session's posts (same page, same
+  confirmed click) at every report, at `done` after one more look, and before the offers.
+  Fixture only; a save sent after `done` is typed is still not captured.
+  Review of the merge found that lining fields up by name opened cases the positional zip
+  never had: a name only a later capture posts must be reserved before parameters are named
+  (a path and a body parameter both became `p_id`), and a repeated name posted more often in
+  one capture lost an occurrence nobody could pass (now refused). The rule for a field not
+  every capture posted, stated once: no captured value is kept; it is sent when passed, or
+  with the value the record's own page form holds (a browser would post that), else left
+  out. A refusal that explains itself must tell "never posted" from "posted but not yours
+  to give" (a page-held key, a field bound to the id, a repeated name).
 
 ## Process notes
 
