@@ -500,6 +500,26 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   the connection's timeout is 30 s, and the migration swallows only "duplicate column", no
   longer every OperationalError (a lock there used to pass silently). Test: 25 rounds of
   eight processes; without the fix it fails almost always, not always.
+- A menu is often not a menu to the accessibility tree (#133). After a click on a grid's
+  "Actions", `find Update` said "(no elements)". The list was read again after the step, and
+  `menuitem`, `menuitemcheckbox`, `menuitemradio` and `tab` were already listed: the items
+  were bare `<span>`s with a click handler, which the tree shows as text. The tree does not
+  say an element has a handler (Chromium un-ignores a `<span>` that has one and shows a
+  `<div>` either way), so the listeners are asked from the debugger, for role-less elements
+  that were not in the document's first read only. They are listed as `clickable "text"`.
+  Not covered: a handler delegated to an ancestor, a menu hidden by opacity or position,
+  and anything there at page load. Separately, `find` searched the list as read after the
+  step, so a control a script drew later was found only after `list`; `find` now reads the
+  page again and says when the numbers changed. A scripted session that types a number with
+  no pause can still be ahead of the page: `list` or `find` first.
+- Capturing a Save is a write even when nothing was edited (#133). A browser sends a
+  textarea's LF as CRLF, so an unedited Save rewrote 69 line endings of a CMS page. The
+  form's page is already read over HTTP before each confirmed click; registration now
+  compares each of its fields with what the step posted and says which differ: line endings
+  only, another value (both shown, cut at 40 characters), or posted empty where a value was
+  held (one note with the earlier cleared-field one). Hidden inputs and secret-named fields
+  are not compared. A form built by script has no values in the HTML: the note says the
+  comparison could not be made. It never blocks registration.
 
 ## Process notes
 

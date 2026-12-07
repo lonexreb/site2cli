@@ -28,6 +28,7 @@ from rich.markup import escape
 from site2cli.browser.a11y import (
     A11yNode,
     A11yUnavailableError,
+    Revealed,
     extract_a11y_tree,
     locator_for_node,
 )
@@ -42,6 +43,7 @@ from site2cli.content.captured_forms import (
     literal_ids,
     parse_multipart,
     prechecks,
+    step_changes,
 )
 from site2cli.content.tables import _PASSWORD_FIELD
 from site2cli.discovery.spec_generator import make_unique_operation_ids
@@ -95,6 +97,7 @@ class InteractiveSession:
     _page_html: str | None = None  # ... as read over HTTP before a confirmed click
     _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
+    _revealed: Revealed = field(default_factory=Revealed)  # what each page showed at first
     _offset: int = 0
     _reported: int = 0
     _kept_reported: int = 0  # responses counted in a step line so far
@@ -173,6 +176,15 @@ class InteractiveSession:
                 self._offset += PAGE_SIZE
                 self._show(self._items[self._offset : self._offset + PAGE_SIZE])
             elif verb == "find" and rest:
+                # A fresh read (issue #133): a page may add controls later than a
+                # step waits (a wizard's next panel), and the list was read then.
+                listed = [(n.role, n.name, n.backend_node_id) for n in self._items]
+                await self._read(page)
+                if listed != [(n.role, n.name, n.backend_node_id) for n in self._items]:
+                    self._say(
+                        "[yellow]The page has changed since it was listed: these numbers are"
+                        " new ('list' shows all).[/yellow]"
+                    )
                 found = [n for n in self._items if rest.lower() in self._describe(n).lower()]
                 self._show(found[:PAGE_SIZE], total=len(found))
             elif verb == "list":
@@ -290,7 +302,9 @@ class InteractiveSession:
         node = self._items[int(number) - 1]
         try:
             locator = await locator_for_node(page, node)
-            info = await self.trace.inspect(locator, role=(node.role, node.name))
+            # "clickable" is this tool's word for a role-less element: no role selector.
+            role = None if node.role == "clickable" else (node.role, node.name)
+            info = await self.trace.inspect(locator, role=role)
         except Exception:
             self._say("[yellow]The page changed since it was listed; listing it again.[/yellow]")
             await self._list(page)
@@ -509,8 +523,18 @@ class InteractiveSession:
             )
 
     async def _list(self, page: Page) -> None:
+        await self._read(page)
         try:
-            nodes = await extract_a11y_tree(page, max_depth=50)
+            title = await page.title()
+        except Exception:
+            title = ""
+        self._say(f"\n[bold]{escape(_clean(title))}[/bold]  {escape(page.url)}")
+        self._show(self._items[:PAGE_SIZE])
+
+    async def _read(self, page: Page) -> None:
+        """Read the page's elements now: what `N` and `find` refer to from here on."""
+        try:
+            nodes = await extract_a11y_tree(page, max_depth=50, revealed=self._revealed)
         except A11yUnavailableError as exc:
             nodes = []
             self._say(f"[red]The page's elements could not be read:[/red] {escape(str(exc))}")
@@ -536,12 +560,6 @@ class InteractiveSession:
             )
         except Exception:
             self._password_names = set()
-        try:
-            title = await page.title()
-        except Exception:
-            title = ""
-        self._say(f"\n[bold]{escape(_clean(title))}[/bold]  {escape(page.url)}")
-        self._show(self._items[:PAGE_SIZE])
 
     def _show(self, items: list[A11yNode], total: int | None = None) -> None:
         for node in items:
@@ -910,14 +928,42 @@ async def register_form_post(
             " sent only when passed, or when the record's own page form holds them: "
             f"{', '.join(partial)}"
         )
-    cleared = cleared_fields(posts, html)
+    return action, note + _changes_note(posts, html) + replaced
+
+
+def _changes_note(posts: list[FormPost], html: str) -> str:
+    """What the captured step changed on its record, as far as it can be told
+    (issue #133): a note only, never a reason not to register."""
+    try:
+        found, why = step_changes(posts)
+    except Exception:
+        found, why = {}, "the form's page from before the step could not be read as a form"
+    cleared = found.get("cleared", [])
+    cleared += [name for name in cleared_fields(posts, html) if name not in cleared]
+    said = []
     if cleared:
-        note += (
-            f". Note: the captured step posted an empty value for {', '.join(cleared)}, which"
-            " held a value before (on the form's page, or in an earlier capture of the same"
-            " record): the captured step itself may have cleared it on that record"
+        said.append(
+            f"posted an empty value for {', '.join(cleared)}, which held a value before (on the"
+            " form's page, or in an earlier capture of the same record): the captured step"
+            " itself may have cleared it on that record"
         )
-    return action, note + replaced
+    if found.get("endings"):
+        said.append(
+            f"posted {', '.join(found['endings'])} with other line endings only than the form's"
+            " page held (a browser sends LF as CRLF, so even an unedited save rewrites the text)"
+        )
+    if found.get("changed"):
+        said.append(
+            "posted another value than the form's page held for "
+            + ", ".join(found["changed"])
+        )
+    note = ". Note: the captured step " + "; ".join(said) if said else ""
+    if why:
+        note += (
+            ". What" + " else" * bool(said) + " the captured step changed on the record could"
+            f" not be compared: {why}"
+        )
+    return note
 
 
 async def offer_form_actions(

@@ -87,6 +87,29 @@ SLOW_TOGGLE = """<html><head><title>Rule</title><style>
   onchange="location.href = '/toggled?on=' + this.checked"><label for="a">Active</label>
 </body></html>"""
 
+# A grid's mass-action menus as a shop admin draws them (issue #133): one with ARIA
+# roles, one of bare elements that only have a click handler, and a wizard whose
+# controls a script inserts later than a step waits.
+MENU = """<html><head><title>Grid</title></head><body>
+<span onclick="hit('caption')">Sort by name</span>
+<button onclick="m.style.display = 'block'">Actions</button>
+<ul id="m" role="menu" style="display:none">
+<li role="none"><span role="menuitem" onclick="hit('aria')">Update attributes</span></li></ul>
+<button onclick="p.style.display = 'block'">More</button>
+<ul id="p" style="display:none">
+<li><span onclick="hit('span')">Change status</span></li>
+<li><div id="dv">Assign group</div></li>
+<li><a id="an">Subscribe</a></li>
+<li id="li">Delete rows</li>
+<li><span>Only a caption</span></li></ul>
+<button onclick="setTimeout(() => { const b = document.createElement('button');
+  b.textContent = 'Next step'; b.onclick = () => hit('wizard'); w.appendChild(b); }, 1200)">
+Wizard</button><div id="w"></div>
+<script>function hit(what) { fetch('/api/search?q=' + what); }
+for (const id of ['dv', 'an', 'li'])
+  document.getElementById(id).addEventListener('click', () => hit(id));
+</script></body></html>"""
+
 
 class _Site(BaseHTTPRequestHandler):
     queries: list[str] = []
@@ -118,6 +141,8 @@ class _Site(BaseHTTPRequestHandler):
             self._send(TOGGLES, "text/html")
         elif url.path == "/product":
             self._send(PRODUCT, "text/html")
+        elif url.path == "/menu":
+            self._send(MENU, "text/html")
         elif url.path == "/sku":
             self._send(SKU, "text/html")
         else:
@@ -387,6 +412,57 @@ def test_switch_whose_change_starts_a_slow_navigation_is_toggled_once(
     code, out = _session(f"{base_url}/slow-toggle", data_dir, "1", "y", "done", "n", "n")
     assert _Site.queries == ["true"], out
     assert "Clicked its label" in out and "Not performed" not in out, out
+
+
+def test_menu_items_that_appear_after_a_click_are_found_and_clicked(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #133: after "Actions", `find Update` said "(no elements)".
+    code, out = _session(
+        f"{base_url}/menu", data_dir,
+        "find sort",  # there when the page loaded: a bare element is not listed
+        "1", "y", "find update", "2", "y",  # [1] Actions  [2] the menuitem it opened
+        "3", "y", "find status",  # [3] More: [4]-[7] its role-less items, [8] Wizard
+        "4", "y", "5", "y", "6", "y", "7", "y",
+        "list",  # the revealed items stay listed
+        "done", "n", "n",
+    )
+    assert code == 0 and "Not performed" not in out, out
+    assert '[2] menuitem "Update attributes"' in out, out
+    for listed in (
+        '[4] clickable "Change status"', '[5] clickable "Assign group"',
+        '[6] link "Subscribe"', '[7] clickable "Delete rows"', '[8] button "Wizard"',
+    ):
+        assert listed in out, (listed, out)
+    assert out.count('[4] clickable "Change status"') == 7, out  # 5 steps, find, list
+    assert "Only a caption" not in out and "Sort by name" not in out, out
+    # Clicking each one fired its handler.
+    assert _Site.queries == ["aria", "span", "dv", "an", "li"], out
+
+
+def test_find_reads_the_page_again_and_sees_controls_drawn_after_the_step(
+    base_url: str, data_dir: Path, chromium: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Issue #133: a wizard's controls were found only after a `list`. They are drawn
+    # 1.2 s after the click, later than the step waits before it lists the page.
+    from site2cli.discovery.interactive import InteractiveSession
+
+    answer = InteractiveSession.read_answer
+
+    def think(self: InteractiveSession, prompt: str, **how: bool) -> str | None:
+        line = answer(self, prompt, **how)
+        if line == "find next":
+            time.sleep(1.5)  # a person reads the page first; the wizard has drawn by then
+        return line
+
+    monkeypatch.setattr(InteractiveSession, "read_answer", think)
+    # [1] Actions  [2] More  [3] Wizard, then [4] Next step.
+    code, out = _session(
+        f"{base_url}/menu", data_dir, "3", "y", "find next", "4", "y", "done", "n", "n"
+    )
+    assert code == 0, out
+    assert "these numbers are new" in out and '[4] button "Next step"' in out, out
+    assert _Site.queries == ["wizard"], out
 
 
 def test_prompt_is_read_on_a_daemon_thread() -> None:

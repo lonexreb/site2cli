@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -16,6 +16,21 @@ _warned: set[str] = set()
 _NODE_ATTR = "data-site2cli-node"
 # Structural wrappers the tree is read through: their children move up a level.
 _TRANSPARENT_ROLES = frozenset({"none", "generic", "InlineTextBox", "LabelText", "MenuListPopup"})
+
+
+# Roles with no meaning of their own that a page may hang a click handler on.
+_BARE_ROLES = frozenset({"generic", "listitem"})
+_CLICK_EVENTS = frozenset({"click", "mousedown", "mouseup"})
+MAX_REVEALED = 300
+
+
+@dataclass
+class Revealed:
+    """What a document showed when it was first read, kept by a caller that reads
+    it again after each step: elements that appear later are the revealed ones."""
+
+    root: int | None = None  # the document's node: another one is another page
+    base: set[int] = field(default_factory=set)
 
 
 class A11yUnavailableError(RuntimeError):
@@ -29,12 +44,17 @@ def warn_a11y_unavailable(caller: str, exc: Exception) -> None:
         _log.warning("Accessibility tree unavailable for %s: %s", caller, exc)
 
 
-async def a11y_snapshot(page: Page) -> dict | None:
+async def a11y_snapshot(page: Page, revealed: Revealed | None = None) -> dict | None:
     """Read the page's accessibility tree as nested role/name/value/checked/children dicts.
 
     `page.accessibility` was removed from Playwright, so this asks Chromium directly
     (CDP `Accessibility.getFullAXTree`). Each node keeps its `backend_node_id` so an
     indexed element can be resolved to the exact DOM node later.
+
+    With ``revealed`` (issue #133), an element without a role of its own that has
+    appeared since the document was first read with it, has a click handler and
+    text is a node of role ``clickable``: a menu drawn as bare ``<span>``/``<li>``
+    items is otherwise nothing but text.
 
     Raises:
         A11yUnavailableError: the tree could not be read (e.g. not a Chromium page).
@@ -45,17 +65,64 @@ async def a11y_snapshot(page: Page) -> dict | None:
         session = await page.context.new_cdp_session(page)
         try:
             ax_nodes = (await session.send("Accessibility.getFullAXTree"))["nodes"]
+            clickable = await _revealed_clickables(session, ax_nodes, revealed)
         finally:
             await session.detach()
         by_id = {n["nodeId"]: n for n in ax_nodes}
-        roots = _convert_ax_node(ax_nodes[0], by_id, "") if ax_nodes else []
+        roots = _convert_ax_node(ax_nodes[0], by_id, "", clickable) if ax_nodes else []
     except Exception as exc:
         raise A11yUnavailableError(f"{type(exc).__name__}: {exc}"[:300]) from exc
     return roots[0] if roots else None
 
 
-def _convert_ax_node(ax: dict, by_id: dict[str, dict], parent_label: str) -> list[dict]:
-    """Convert one CDP AX node; an ignored or structural node yields its children instead."""
+async def _revealed_clickables(
+    session: object, ax_nodes: list[dict], revealed: Revealed | None
+) -> frozenset[int]:
+    """DOM node ids of the role-less elements that appeared since ``revealed`` was
+    first filled for this document and that have a click handler of their own."""
+    # ponytail: covered are elements the tree shows as `generic` (span, div, an
+    # anchor without href and without a listener) or `listitem`, absent from the
+    # tree at the document's first read (display:none or not yet inserted), with
+    # a click/mousedown/mouseup listener on the element itself. The tree does not
+    # say an element has a handler (it only un-ignores a <span> that has one, and
+    # shows a <div> either way), so the listeners are asked from the debugger for
+    # these candidates only, at most MAX_REVEALED per read. Not covered: a handler
+    # delegated to an ancestor, a menu hidden by opacity or position (it was in
+    # the first read), and anything there when the page loaded. Upgrade: ask the
+    # ancestors' listeners, and compare bounding boxes to see what became visible.
+    if revealed is None or not ax_nodes:
+        return frozenset()
+    shown = {
+        n["backendDOMNodeId"]: (n.get("role") or {}).get("value", "")
+        for n in ax_nodes
+        if not n.get("ignored") and n.get("backendDOMNodeId") is not None
+    }
+    root = ax_nodes[0].get("backendDOMNodeId")
+    if revealed.root != root:
+        revealed.root, revealed.base = root, set(shown)
+        return frozenset()
+    new = [i for i, role in shown.items() if role in _BARE_ROLES and i not in revealed.base]
+    found: set[int] = set()
+    for node_id in new[:MAX_REVEALED]:
+        try:
+            resolved = await session.send("DOM.resolveNode", {"backendNodeId": node_id})
+            listeners = await session.send(
+                "DOMDebugger.getEventListeners", {"objectId": resolved["object"]["objectId"]}
+            )
+        except Exception:
+            continue  # gone since the tree was read
+        if any(listener["type"] in _CLICK_EVENTS for listener in listeners["listeners"]):
+            found.add(node_id)
+    return frozenset(found)
+
+
+def _convert_ax_node(
+    ax: dict, by_id: dict[str, dict], parent_label: str, clickable: frozenset[int] = frozenset()
+) -> list[dict]:
+    """Convert one CDP AX node; an ignored or structural node yields its children instead.
+
+    A node in ``clickable`` that has text of its own becomes a ``clickable`` node
+    named by that text."""
     role = (ax.get("role") or {}).get("value", "")
     name = str((ax.get("name") or {}).get("value", "") or "").strip()
     role = {"RootWebArea": "WebArea", "StaticText": "text"}.get(role, role)
@@ -67,7 +134,17 @@ def _convert_ax_node(ax: dict, by_id: dict[str, dict], parent_label: str) -> lis
     children: list[dict] = []
     for child_id in ax.get("childIds", []):
         if child_id in by_id:
-            children.extend(_convert_ax_node(by_id[child_id], by_id, label))
+            children.extend(_convert_ax_node(by_id[child_id], by_id, label, clickable))
+    texts = [c["name"] for c in children if c["role"] == "text"]
+    if ax.get("backendDOMNodeId") in clickable and texts and not ax.get("ignored"):
+        return [
+            {
+                "role": "clickable",
+                "name": " ".join(texts),
+                "children": [c for c in children if c["role"] != "text"],
+                "backend_node_id": ax["backendDOMNodeId"],
+            }
+        ]
     if transparent:
         return children
     node: dict = {"role": role, "name": name, "children": children}
@@ -94,6 +171,8 @@ _INTERACTIVE_ROLES = frozenset({
     # A <select multiple> (or role=listbox) is one control; only its options
     # were indexed, so a list that leaves options out never showed it (#127).
     "listbox",
+    # A role-less element with a click handler, revealed after a step (#133).
+    "clickable",
 })
 
 
@@ -112,12 +191,16 @@ class A11yNode:
     backend_node_id: int | None = None  # Chromium DOM node behind this entry
 
 
-async def extract_a11y_tree(page: Page, max_depth: int = 5) -> list[A11yNode]:
+async def extract_a11y_tree(
+    page: Page, max_depth: int = 5, revealed: Revealed | None = None
+) -> list[A11yNode]:
     """Extract the accessibility tree (see `a11y_snapshot`).
 
     Args:
         page: Playwright page instance.
         max_depth: Maximum tree depth to traverse.
+        revealed: The caller's baseline; with it, role-less elements with a click
+            handler that appeared since the first read are indexed as `clickable`.
 
     Returns:
         Flattened list of A11yNode objects with indexed interactive elements.
@@ -125,7 +208,7 @@ async def extract_a11y_tree(page: Page, max_depth: int = 5) -> list[A11yNode]:
     Raises:
         A11yUnavailableError: the tree could not be read.
     """
-    snapshot = await a11y_snapshot(page)
+    snapshot = await a11y_snapshot(page, revealed)
     if not snapshot:
         return []
 
