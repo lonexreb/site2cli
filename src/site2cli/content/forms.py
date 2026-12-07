@@ -452,12 +452,15 @@ class _MarkerParser(HTMLParser):
     # template/script/style content, on the element or an ancestor. An element
     # only a stylesheet hides looks visible here (see submit_result's `before`),
     # and a hidden element that is never closed hides the rest of the page.
+    # `hidden_text` is each run of text in hidden content: a message split by
+    # inline tags there is not matched (see _hidden_messages).
     # Upgrade: judge the landing page in the browser tier.
 
     def __init__(self, pattern: re.Pattern[str]) -> None:
         super().__init__(convert_charrefs=True)
         self.messages: list[str] = []
         self.invalid = False
+        self.hidden_text: list[str] = []
         self._pattern = pattern
         self._depth = 0  # open elements inside the matching element being read
         self._parts: list[str] = []
@@ -491,7 +494,9 @@ class _MarkerParser(HTMLParser):
                 self.messages.append(_clean(self._parts)[:200])
 
     def handle_data(self, data: str) -> None:
-        if self._depth and not self._hidden_open:
+        if self._hidden_open:
+            self.hidden_text.append(data)
+        elif self._depth:
             self._parts.append(data)
 
 
@@ -502,13 +507,26 @@ def _markers(html: str, pattern: re.Pattern[str]) -> _MarkerParser:
     return parser
 
 
+def _hidden_messages(chunks: list[str]) -> set[str]:
+    """Whole messages kept in hidden content: each run of text, and the error
+    elements of a template a <script> holds as one string. Whole, so hidden
+    "Required field help" is not a visible "Required"."""
+    found = {_clean([chunk]) for chunk in chunks}
+    for chunk in chunks:
+        if "<" in chunk:
+            found.update(_markers(chunk, _ERROR_CLASS).messages)
+    return found
+
+
 def error_markers(html: str) -> list[str]:
     """Text of the page's visible error elements (at most five)."""
     parser = _markers(html, _ERROR_CLASS)
     return parser.messages[:5] or ["a field is marked invalid"] * parser.invalid
 
 
-def submit_result(result: dict, spec: dict, *, before: str = "", moved_away: str = "") -> dict:
+def submit_result(
+    result: dict, spec: dict, *, before: str = "", moved_away: str = "", regardless: str = ""
+) -> dict:
     """Judge the page a submission ended on (a successful HTML fetch).
 
     An HTTP 200 proves little: a login page, the form shown again with an
@@ -521,9 +539,11 @@ def submit_result(result: dict, spec: dict, *, before: str = "", moved_away: str
        ``unexpected_response`` to review, since nothing says the write was taken;
     3. otherwise success.
 
-    An error element the form page (``before``) already showed word for word
-    is passed over only beside a success element: static markup a stylesheet
-    hides, not this submission's error. The page itself is never returned.
+    An error element is passed over, and only beside a success element, when
+    its exact text is static markup a stylesheet hides, not this submission's
+    error: the form page (``before``) already showed it, a plain GET of the
+    landed page (``regardless``) shows it too, or the landed page repeats it
+    in hidden or template content (issue #126). The page itself is never returned.
     """
     # ponytail: a success element is one whose class says "success" and holds
     # text; a site that confirms in plain words after redirecting elsewhere is
@@ -536,9 +556,11 @@ def submit_result(result: dict, spec: dict, *, before: str = "", moved_away: str
     expected = set(spec.get("fields") or [])
     returned = any(expected & f.names for f in parse_forms(html))
     saved = _markers(html, _SUCCESS_CLASS).messages
-    errors = error_markers(html)
+    found = _markers(html, _ERROR_CLASS)
+    errors = found.messages[:5] or ["a field is marked invalid"] * found.invalid
     if errors and saved:
-        static = set(error_markers(before))
+        static = set(error_markers(before)) | set(error_markers(regardless))
+        static |= _hidden_messages(found.hidden_text)
         errors = [e for e in errors if e not in static]
     if errors:
         what = "The form came back with an error" if returned else "The page shows an error"
