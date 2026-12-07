@@ -697,7 +697,8 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   `[-]`, a text box `= "value"` (40 characters), a dropdown its chosen option, and an element
   that opens `(expanded)` / `(collapsed)`. All of it comes from the accessibility tree read
   the list is already built from. The tree does not say a box is a password or what it is
-  named, so the boxes that hold a value are asked for type and names in one batch and the
+  named, so every control that holds a value (a dropdown too: an input with a list takes typed
+  text) is asked for type and names in one batch and the
   `fill` rule is applied: a password or secret-named box shows `= (hidden)`, as does any box
   that was not asked or did not answer. Numbering, the `[@N]` text of the LLM tier and saved
   selectors are unchanged. A native `<select>` always reports "collapsed", so a closed

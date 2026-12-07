@@ -128,6 +128,8 @@ STATE = """<html><head><title>State</title></head><body>
 <input name="api_token" aria-label="Key" value="tok-Zz81-xy">
 <select aria-label="Status"><option>Pending</option><option selected>Shipped</option></select>
 <button aria-expanded="false" onclick="this.setAttribute('aria-expanded', 'true')">Filters</button>
+<input name="auth_token" list="dl" aria-label="Scope" value="scope-Qq42-zz">
+<datalist id="dl"><option value="read"></datalist>
 <script>document.getElementById('all').indeterminate = true;</script></body></html>"""
 
 
@@ -660,7 +662,10 @@ def test_list_shows_the_state_of_controls_and_never_a_secret_value(
         '[9] textbox "PIN" = (hidden)', '[10] textbox "Key" = (hidden)',
         '[11] combobox "Status" = "Pending"', '[12] button "Filters" (expanded)',
     ], out
-    for secret in ("pin-Va1ue-77", "tok-Zz81-xy", "typed-Pw-123"):
+    # A dropdown that takes typed text is a box too: its secret name hides its value.
+    scope = {line for line in _listed(out) if line.startswith("[13]")}
+    assert scope == {'[13] combobox "Scope" = (hidden)'}, out
+    for secret in ("pin-Va1ue-77", "tok-Zz81-xy", "typed-Pw-123", "scope-Qq42-zz"):
         assert secret not in out
     # `find` matches what is listed: the option no longer chosen is not found.
     assert "(no elements)" in lists[-1]

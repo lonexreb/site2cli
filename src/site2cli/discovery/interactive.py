@@ -139,8 +139,9 @@ _ENABLER_JS = """function() {
 # Issue #133: the list shows what a control holds. Boxes whose value is shown, and
 # what is asked of each one that has a value, to apply the rule `fill` hides by.
 _VALUE_ROLES = frozenset({"textbox", "searchbox", "spinbutton", "combobox"})
-_TYPED_ROLES = _VALUE_ROLES - {"combobox"}
+# A <select> holds one of its own options, never typed text: it has no secret.
 _SECRET_JS = """function() {
+  if (this.tagName === 'SELECT') return '\\n';
   return (this.getAttribute('type') || '').toLowerCase() + '\\n'
     + [this.getAttribute('name'), this.id, this.getAttribute('autocomplete')]
       .filter(Boolean).join(' ');
@@ -801,13 +802,12 @@ class InteractiveSession:
         # tree does not say a box is a password or what it is named, so the boxes
         # that hold a value are asked for type and names in one batch (one CDP
         # session, at most MAX_HINTS boxes); one not asked or not answered is
-        # listed as "(hidden)". A dropdown's value is its chosen option's text and
-        # is shown without asking, also for an editable combobox with a secret name.
-        # Upgrade: ask comboboxes that are inputs too.
+        # listed as "(hidden)". A dropdown is asked too: one that takes typed text
+        # (an input with a list) is a box like any other.
         filled = [
             n
             for n in self._items
-            if n.role in _TYPED_ROLES and n.value and n.backend_node_id is not None
+            if n.role in _VALUE_ROLES and n.value and n.backend_node_id is not None
         ][:MAX_HINTS]
         self._shown = set()
         if filled:
@@ -880,7 +880,7 @@ class InteractiveSession:
             if node.mixed or node.checked is not None:
                 state += " [-]" if node.mixed else " [x]" if node.checked else " [ ]"
         elif node.role in _VALUE_ROLES and node.value:
-            if node.role in _TYPED_ROLES and node.backend_node_id not in self._shown:
+            if node.backend_node_id not in self._shown:
                 state += " = (hidden)"
             else:
                 value = "".join(ch for ch in node.value if ch.isprintable())
