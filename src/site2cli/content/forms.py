@@ -199,7 +199,8 @@ class _FormParser(HTMLParser):
         self._option = None
 
     def _control(self, attr: dict[str, str], kind: str) -> _Control | None:
-        if not attr.get("name"):
+        # Outside a form, a control with form="id" is that form's, not a loose one.
+        if not attr.get("name") or (self._form is None and attr.get("form")):
             return None
         wrapper = next((lb for lb in reversed(self._labels) if not lb.target), None)
         control = _Control(

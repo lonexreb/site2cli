@@ -118,12 +118,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1258 unit/integration tests (no network)
+pytest                    # 1264 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1264 tests (1258 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1270 tests (1264 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -203,7 +203,7 @@ pytest -v                 # Verbose output
 - `test_form_submit_evidence.py` — After a submit (#123): a `Domain=localhost` cookie from the page read reaches the POST and no other host:port; a redirect away without a success message is `unexpected_response`; hidden or static error markup is not an error, nor is error text the landed page shows on a plain GET or repeats in a template, beside a success message (#126) (12 tests)
 - `test_captured_form_submit.py` — `discover --interactive` (#122): a form POST made by a script-built form is captured and offered as a write action; session and secret values never stored, key re-read per run, ids become arguments after a second record; text-only multipart sent as multipart, file parts refused; named by POST target, replacement asks; a single capture's path id can be given, and then the target record's own values are sent; page-held fields are never arguments; hidden fields read from the submitted form when it is in the HTML; not exported to the spec or clients; a body field that is the page URL's id selects that record's page, an unpassed field takes the fresh page's value, and an empty captured value the page does not offer is left out and reported; fresh values are read only from the form posting to the target, a repeated name as one group (#126) (41 tests; 5 use real Chromium and skip if absent)
 - `test_captured_form_submit.py`, `test_interactive_discover.py`, `test_a11y_real_browser.py` also cover #127: multi-selects and listboxes listed with options (`select N a,b`), and a form POST sent by fetch/XHR offered as a write action (JSON error answers are failures); a fetch/XHR pre-check (validate) sent before the real save in one step is skipped, the navigating POST is offered first, and the step line counts form POSTs; captures of one step on several records merge whatever their field sets (three like two), differing fields become required arguments, a field only some captures posted is an optional one, and registration notes a field posted empty that held a value; a single capture run on another record sends that record's own numbered fields (`shipment[items][N]`) in place of the captured ones (`record_fields`), and registers from the page as read before the step when the page is gone after it; a switch drawn as a hidden checkbox is toggled through its label
-- The same two files cover #133: a create form (no record id in its URLs) sends its captured-empty fields while an edit form still omits them, and a 5xx after omitted fields names them; on another record a fetch/XHR step reads controls outside any `<form>`, never another form's; a fetch/XHR form POST sent by the page a confirmed click opened is not offered, and an offered one is worded as possibly only loading data; `fill` reads the value back and retypes once when the page's script changed it
+- The same two files cover #133: a create form (a `new`/`create`/`add` segment in its page path; anything else, a session-identified edit included, still omits) sends its captured-empty fields while an edit form still omits them, and a 5xx after omitted fields names them; on another record a fetch/XHR step reads controls outside any `<form>`, never another form's; a fetch/XHR form POST sent by the page a confirmed click opened is not offered, and an offered one is worded as possibly only loading data; `fill` reads the value back and retypes once when the page's script changed it, also when a saved workflow replays it; a POST sent after pushState is still the click's; a loose name held with different values or owned by a form through `form=` is refused; the 5xx hint offers `name=` only for fields that take an argument
 - `test_scrape_cookies.py` — `scrape` sends stored cookies (path-scoped, dropped on a redirect to another host or port); a login page exits 1 with a warning
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 

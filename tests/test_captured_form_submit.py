@@ -280,7 +280,10 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, LOGIN)
         elif self.mode == "empty" and parts[-1] == "ship":
             self._send(204)
-        elif parts[-1] in ("ship", "comment", "json-comment", "history") or parts[0] == "reviews":
+        elif (
+            parts[-1] in ("ship", "comment", "json-comment", "push-comment", "history")
+            or parts[0] == "reviews"
+        ):
             sid = self._sid() or f"s{len(self.keys) + 1}"
             type(self).keys.append(f"fk-{sid}-Zq9")
             number = int(parts[1])
@@ -288,6 +291,10 @@ class _Shop(BaseHTTPRequestHandler):
             if "comment" in parts[-1]:
                 json_body = "true" if parts[-1] == "json-comment" else "false"
                 page = COMMENT % {"order": number, "key": self.keys[-1], "json": json_body}
+            if parts[-1] == "push-comment":
+                # The script changes the address, then posts: still the same document.
+                push = "function send() { history.pushState({}, '', '?sent=1');"
+                page = page.replace("function send() {", push)
             if parts[-1] == "history":
                 block = HISTORY.split("<div")[1].split("</div>")[0].replace("Now", "Then")
                 page = HISTORY % {
@@ -949,6 +956,20 @@ def test_form_post_sent_by_the_page_a_confirmed_click_opened_is_not_offered(
     assert targets == ["/wizard/save"]
 
 
+def test_save_sent_after_the_script_changed_the_address_is_still_offered(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # pushState, then the POST: the same document sent it, under another address.
+    code, out = _session(
+        f"{base_url}/orders/230/push-comment", data_dir, "fill 1 Hello", "2", "y", "done", "y"
+    )
+    assert code == 0, out
+    assert "not by the click" not in " ".join(out.split())
+    assert "Registered write action" in out
+    captured = _action(base_url).endpoint.html_form_submit["captured"]
+    assert captured["target"] == "/orders/{orders_id}/comment/add"
+
+
 def test_json_body_posted_by_fetch_is_named_but_not_offered(
     base_url: str, data_dir: Path, chromium: None
 ) -> None:
@@ -1450,7 +1471,8 @@ def test_create_form_sends_its_captured_empty_fields(base_url: str) -> None:
     }
 
 
-@pytest.mark.parametrize("page", ["edit?id=7", "edit/7"])
+# "edit": the record is known to the session only; no id in the URL makes it no create form.
+@pytest.mark.parametrize("page", ["edit?id=7", "edit/7", "edit", "renew"])
 def test_server_error_after_omitted_fields_says_they_may_be_required(
     base_url: str, page: str
 ) -> None:
@@ -1462,11 +1484,64 @@ def test_server_error_after_omitted_fields_says_they_may_be_required(
     assert result["outcome"] != "success" and result["submitted"] is True, result
     assert result["omitted_fields"] == ["product[price]"]
     assert "product[price] were captured empty and left out" in result["error"]
-    assert "name=" in result["error"]
+    assert "pass product[price]= (or product[price]=value)" in result["error"]
+    assert "new, create or add" in result["error"]  # how a create form is recognised
     assert "product[price]" not in _Shop.posts[-1]["fields"]
     # Without omitted fields a 500 is said as before.
     plain = _run(base_url, action.name, "product[price]=", "--submit")
     assert plain["outcome"] == "success", plain
+
+
+def test_hint_offers_an_argument_only_for_an_omitted_field_that_takes_one(base_url: str) -> None:
+    # tag is posted twice, so it is no argument: "pass tag=" would be refused.
+    post = _product(base_url)
+    post.pairs += [("tag", ""), ("tag", "")]
+    action, _ = _register(base_url, post)
+    _Shop.mode = "strict"
+    result = _run(base_url, action.name, "--submit")
+    assert result["omitted_fields"] == ["product[price]", "tag"], result
+    error = result["error"]
+    assert "pass product[price]= (or product[price]=value)" in error and "tag=" not in error
+    assert "tag is posted more than once and cannot be given" in error
+    sent = len(_Shop.posts)
+    assert "Unknown argument" in _run(base_url, action.name, "tag=", "--submit")["error"]
+    assert len(_Shop.posts) == sent
+
+
+def _loose(html: str, name: str = "history[status]"):
+    """A fetch/XHR capture of one field, run on another record whose page is ``html``."""
+    from site2cli.content.captured_forms import replay_pairs
+
+    captured = {
+        "page": "/o/{o_id}/view", "target": "/o/{o_id}/add", "params": ["o_id"],
+        "defaults": {"o_id": "1"}, "xhr": True, "fields": [{"name": name, "value": "1"}],
+    }
+    pairs, _, _, missing, _ = replay_pairs(
+        captured, html, {"o_id": "2"}, moved=True, target="http://h/o/2/add",
+        page="http://h/o/2/view",
+    )
+    return pairs, missing
+
+
+def test_loose_name_held_with_different_values_is_refused_not_swapped_for_a_sibling() -> None:
+    def box(n: int, v: int) -> str:
+        return f'<input name="items[{n}]" value="{v}">'
+
+    # Only the record's own number: the family is swapped, as inside a form.
+    assert _loose(box(1565, 3), "items[1561]") == ([("items[1565]", "3")], "")
+    # The captured name is there twice with different values: not absent, unclear.
+    pairs, missing = _loose(box(1561, 1) + box(1561, 2) + box(1565, 3), "items[1561]")
+    assert pairs == [] and "items[1561]" in missing
+    # An unclear sibling is no value to send either.
+    pairs, missing = _loose(box(1565, 1) + box(1565, 2), "items[1561]")
+    assert pairs == [] and "items[1565]" in missing
+
+
+def test_control_owned_by_another_form_through_its_form_attribute_is_not_loose() -> None:
+    owned = '<form id="filter" action="/o"></form><input form="filter" name="%s" value="closed">'
+    pairs, missing = _loose(owned % "history[status]")
+    assert pairs == [] and "history[status]" in missing
+    assert _loose('<input name="history[status]" value="open">')[0] == [("history[status]", "open")]
 
 
 # --- issue #133: a block of controls outside any form, posted by script -------

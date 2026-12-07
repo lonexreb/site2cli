@@ -342,7 +342,7 @@ def test_fill_leaves_exactly_the_text_in_a_box_the_page_fills_itself(
     # "site2cli capture b2site2cli-capture-b2" on a real admin.
     code, out = _session(
         f"{base_url}/sku", data_dir,
-        "fill 2 site2cli-capture-b2", "fill 3 ab1", "4", "y", "done", "",
+        "fill 2 site2cli-capture-b2", "fill 3 ab1", "4", "y", "done", "check-sku", "y",
     )
     assert code == 0, out
     assert _Site.queries == ["site2cli-capture-b2|AB1"]
@@ -350,6 +350,14 @@ def test_fill_leaves_exactly_the_text_in_a_box_the_page_fills_itself(
     assert "selected and typed again, and it now holds exactly the given text" in flat
     # A box whose script rewrites every input is reported as it is, not hidden.
     assert "The box does not hold the given text" in flat and "It now holds 'AB1'." in flat
+
+    # The saved workflow's fill does the same when replayed, and says what differs.
+    from site2cli.router import Router
+
+    result = asyncio.run(Router(_registry()).execute(site_key(base_url), "check-sku", {}))
+    assert result.get("transport") == "workflow", result
+    assert _Site.queries[1:] == ["site2cli-capture-b2|AB1"]
+    assert '"differs": true' in json.dumps(result)
 
 
 def test_switch_drawn_as_a_hidden_checkbox_under_its_label_is_toggled(

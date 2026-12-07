@@ -22,7 +22,7 @@ import secrets as _random
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, quote, urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from site2cli.content.forms import HtmlForm, loose_controls, parse_forms, submission
 from site2cli.discovery.analyzer import _normalize_path
@@ -508,19 +508,18 @@ def id_fields(captured: dict) -> dict[str, str]:
     return found
 
 
-def names_record(captured: dict) -> bool:
-    """Whether the step's page or target URL identifies a record (issue #133): an
-    edit form has one to protect, a "new record" form has none."""
-    # ponytail: a record is an id in the path (a parameter, or the literal id of a
-    # single capture) or a numeric query value. A create form whose URL carries
-    # some other id (/new/set/4/) reads as an edit form and keeps the omission;
-    # an edit form whose record is known only to the session reads as a create
-    # form. Upgrade: capture the step on a second record, or a per-action flag.
-    urls = captured["page"] + captured["target"]
-    if any("{" + name + "}" in urls for name in captured["params"]):
-        return True
-    queries = urlsplit(captured["page"]).query + "&" + urlsplit(captured["target"]).query
-    return any(value.isdigit() for _, value in parse_qsl(queries))
+CREATE_SEGMENTS = frozenset({"new", "create", "add"})
+
+
+def creates_record(captured: dict) -> bool:
+    """Whether the step's page is positively a "new record" form (issue #133): a
+    segment of its path is ``new``, ``create`` or ``add``. Anything else may be
+    an edit form, also one whose record only the session knows (/account/edit)."""
+    # ponytail: the page's path says so or nothing does. A create form under
+    # another word (/register, a dialog on a list page) keeps the omission and
+    # gets the hint after a 5xx. Upgrade: a per-action flag set at registration.
+    segments = urlsplit(captured["page"]).path.lower().split("/")
+    return bool(CREATE_SEGMENTS.intersection(segments))
 
 
 def argument_error(captured: dict, parameters: list[ParameterInfo], params: dict) -> str:
@@ -558,7 +557,8 @@ def _current(html: str, target: str, page: str, loose: bool = False) -> dict[str
 
     ``loose`` (issue #133): when no form posts to ``target``, the page's controls
     that are inside no form element are read instead, as a script that posts by
-    fetch/XHR reads them. A name they hold with different values is not known."""
+    fetch/XHR reads them. A name they hold with different values is there but
+    not known: it maps to ``[]``, which is not the same as absent."""
     posting = _posting(html, target, page)
     values: dict[str, list[str]] = {}
     if len(posting) == 1:
@@ -570,7 +570,7 @@ def _current(html: str, target: str, page: str, loose: bool = False) -> dict[str
         # the element the script serialises, read in the browser at capture.
         for name, value in submission(loose_controls(html), {})[0]:
             values.setdefault(name, []).append(value)
-        values = {n: v[:1] for n, v in values.items() if len(set(v)) == 1}
+        values = {n: v[:1] if len(set(v)) == 1 else [] for n, v in values.items()}
     return values
 
 
@@ -618,14 +618,14 @@ def replay_pairs(
     was captured may be stale by now. A name sent several times takes all the
     form's values for it, as many as there are now, never some of them beside
     captured ones. One the
-    page does not hold takes the captured value, unless that is empty and the
-    step's URLs name a record (:func:`names_record`): the browser sent an empty
-    value for a control the page shows disabled or fills by script, and sending
-    it again would blank what the record holds. Such a field is left out and
-    named in ``omitted``. (An enabled, empty control of the fresh form is held
-    by the page, and is sent empty.) A step with no record in its URLs is a
-    "new record" form: nothing is there to blank, the server may require the
-    field, and it is sent empty as captured (issue #133).
+    page does not hold takes the captured value, unless that is empty: the
+    browser sent an empty value for a control the page shows disabled or fills
+    by script, and sending it again would blank what the record holds. Such a
+    field is left out and named in ``omitted``. (An enabled, empty control of
+    the fresh form is held by the page, and is sent empty.) Only on a page that
+    is positively a "new record" form (:func:`creates_record`) is nothing there
+    to blank: the server may require the field, and it is sent empty as
+    captured (issue #133).
 
     ``moved`` says a single capture is being run on another record than the
     captured one. The captured values are that other record's content, so none
@@ -645,7 +645,9 @@ def replay_pairs(
 
     On another record, a step that was sent by fetch/XHR and that no form of the
     page posts also takes values from the page's controls outside any form
-    element (issue #133, see :func:`_current`); never from another form.
+    element (issue #133, see :func:`_current`); never from another form. A
+    name those controls hold with different values is ``missing``, itself or as
+    the record's member of a numbered family: it is never swapped or guessed.
     """
     # ponytail: only fields the captured request had are sent; a box ticked on
     # the target record but not on the captured one is left out, and a field the
@@ -659,7 +661,7 @@ def replay_pairs(
     # "xhr" is stored for a POST sent with X-Requested-With: a bare fetch() is
     # not covered. Upgrade: store how the POST was sent for every capture.
     current = _current(html, target, page, loose=moved and bool(captured.get("xhr")))
-    record = names_record(captured)
+    creates = creates_record(captured)
     for name in set(reads):
         # A hidden value re-read as such is not this name's other occurrence too
         # (a hidden default and its checkbox share a name).
@@ -683,6 +685,11 @@ def replay_pairs(
         )
         if any(member in names for member in family):
             family = []  # the record holds a captured number: rows, not record ids
+        # Held outside a form with different values (see _current): no value to send.
+        unclear = [m for m in (name, *family) if current.get(m) == [] and m not in own]
+        if item.get("from") != "page" and item["name"] not in params and unclear:
+            absent += [m for m in unclear if m not in absent]
+            continue
         if item.get("from") == "page":
             reread.add(name)
             if name in fresh:
@@ -710,9 +717,9 @@ def replay_pairs(
             absent.append(name)
         elif item.get("value"):
             pairs.append((name, fill(item["value"], captured, params)))
-        elif "value" in item and not record:
+        elif "value" in item and creates:
             pairs.append((name, ""))  # a create form: captured empty, sent empty
-        else:
+        elif name not in omitted:
             omitted.append(name)
     error = (
         f"The form's page does not hold hidden field(s) {', '.join(gone)} as captured"

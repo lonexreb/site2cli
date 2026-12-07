@@ -49,7 +49,7 @@ from site2cli.har import _SECRET_NAME
 from site2cli.models import CaptureStats, EndpointInfo, SiteAction, SiteEntry, Tier
 from site2cli.outcome import Outcome
 from site2cli.registry import site_key
-from site2cli.tiers.cached_workflow import WorkflowRecorder, save_workflow
+from site2cli.tiers.cached_workflow import WorkflowRecorder, fill_exactly, save_workflow
 from site2cli.tiers.step_cache import StepTrace, _click_may_write
 
 if TYPE_CHECKING:
@@ -87,6 +87,7 @@ class InteractiveSession:
     _multipart: list[str] = field(default_factory=list)  # paths of those with a file part
     _notices: list[str] = field(default_factory=list)  # POSTs seen but not offered, and why
     _confirmed_write: bool = False  # a click the user confirmed as a write is in progress
+    _navigated: bool = False  # the current step has requested a new document
     _options: dict[int, list[A11yNode]] = field(default_factory=dict)  # listbox index -> options
     _posts_reported: int = 0
     _steps: int = 0  # clicks confirmed as writes so far: a form POST belongs to the last one
@@ -198,6 +199,8 @@ class InteractiveSession:
         # write, so a page's background POSTs are not offered. A JSON body is an API
         # call, not a form: said, not offered. Upgrade: a JSON write action.
         try:
+            if request.is_navigation_request() and request.frame.parent_frame is None:
+                self._navigated = True  # the page asked for another document
             xhr = request.resource_type in ("fetch", "xhr")
             if request.method != "POST" or not (xhr or request.is_navigation_request()):
                 return
@@ -218,11 +221,13 @@ class InteractiveSession:
                         " it is not offered as a write action."
                     )
                 return
-            if xhr and _document(_sender(request)) != _document(self._before):
+            if xhr and self._navigated:
                 # Sent by the page the confirmed click opened, while it loaded,
-                # not by the click (issue #133): a page's own loading call.
-                # ponytail: a script that changes the address (pushState) before it
-                # posts the save is refused too. Upgrade: the request's initiator.
+                # not by the click (issue #133): a page's own loading call. A
+                # script that only changes the address (pushState) requests no
+                # document, so its POST is still the click's.
+                # ponytail: a POST the old page sends after it has started to leave
+                # (in an unload handler) is refused too. Upgrade: the initiator.
                 if "x-www-form-urlencoded" in kind.lower() or "multipart" in kind.lower():
                     self._notices.append(
                         f"POST {path} was sent by fetch/XHR by the page the click opened,"
@@ -348,7 +353,17 @@ class InteractiveSession:
         told: list[str] = []
 
         async def fill(value: str, timeout: int) -> None:
-            told.append(await _fill(page, locator, value, timeout, show=not secret))
+            retyped, held = await fill_exactly(page, locator, value, timeout)
+            if retyped and held == value:
+                told.append(
+                    "The page's script changed the box while it was filled; its text was"
+                    " selected and typed again, and it now holds exactly the given text."
+                )
+            elif retyped:
+                told.append(
+                    "The box does not hold the given text: the page's script rewrites what is"
+                    " typed." + ("" if secret else f" It now holds {held!r}.")
+                )
 
         act = fill if verb == "fill" else locator.select_option
         chosen: object = text
@@ -385,12 +400,13 @@ class InteractiveSession:
                 # For a password or credential field this records no value, only
                 # the reason the steps cannot be saved.
                 self.trace.add(verb, info=info, value=text, description=_label(node), resolve=True)
-            if told and told[0]:
+            if told:
                 self._say(escape(told[0]))
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
 
     async def _perform(self, page: Page, act: Callable[[], Awaitable[object]]) -> bool:
         self._before = page.url
+        self._navigated = False
         try:
             await act()
         except Exception as exc:
@@ -644,49 +660,6 @@ async def _click(locator: Locator, info: dict | None) -> str:
     return told(
         "Set directly: the box is hidden or covered and has no label to click.", await checked()
     )
-
-
-async def _fill(page: Page, locator: Locator, text: str, timeout: int, *, show: bool) -> str:
-    """Fill the box so that it holds exactly ``text``. Returns ``""``, or what to say.
-
-    A fill focuses the box, selects its text and inserts the new one. A page
-    script that writes the box on focus or on input (a SKU mirrored from the
-    name until it is edited) drops that selection, and the text lands after
-    what the script wrote (issue #133). So the value is read back, and when it
-    differs the text is selected and inserted once more, by key this time.
-    """
-    await locator.fill(text, timeout=timeout)
-    try:
-        if await locator.input_value(timeout=1000) == text:
-            return ""
-    except Exception:
-        return ""  # no value to read (a contenteditable): nothing to compare
-    await locator.press("ControlOrMeta+a", timeout=2000)
-    await page.keyboard.insert_text(text)
-    held = await locator.input_value(timeout=1000)
-    if held == text:
-        return (
-            "The page's script changed the box while it was filled; its text was selected"
-            " and typed again, and it now holds exactly the given text."
-        )
-    # ponytail: one retry; a script that rewrites every input (a mask, an
-    # upper-casing field) is reported, not fought.
-    return (
-        "The box does not hold the given text: the page's script rewrites what is typed."
-        + (f" It now holds {held!r}." if show else "")
-    )
-
-
-def _sender(request: object) -> str:
-    """The address of the document that sent the request, or ``""``."""
-    try:
-        return request.frame.url
-    except Exception:  # a request with no frame (a service worker's)
-        return ""
-
-
-def _document(url: str) -> str:
-    return url.split("#")[0]
 
 
 def _label(node: A11yNode) -> str:
