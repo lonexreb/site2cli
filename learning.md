@@ -720,6 +720,19 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   admin uses a hidden input. A token in a script variable, one the script transforms, and a
   CSRF header filled from a cookie or a hidden input are still not re-read; registration says
   when a captured CSRF header will not be sent.
+- **A file input left empty is not an upload** (#133). A browser posts a part for every file
+  input, chosen or not: an untouched one is `filename=""`, `application/octet-stream`, no
+  content. "Any file part refuses the form" therefore refused every edit form with an
+  optional image or attachment, although nothing was uploaded. An empty file part (empty
+  filename and zero-length body) is now a marker on the capture (`empty_files`: the count of
+  text fields before it, and its name), never a field or an argument, and a run sends the
+  same empty part at that position so the server sees what the browser sent; `run --har`
+  lists it by name with `fileName: ""`. A part with a filename or any content still refuses
+  the form at capture: uploading files stays out of scope. Captures of one step merge only
+  when all of them posted the same empty file fields. Limits: the position is a count of text
+  fields, so it shifts when a run omits or adds fields; a file the record already holds is
+  kept or dropped as the server treats an empty part from a browser, which is the site's
+  rule, not ours. Checked on a local fixture with real Chromium only.
 
 ## Process notes
 

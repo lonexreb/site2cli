@@ -280,6 +280,7 @@ class HarRecorder:
             entry["request"]["bodySize"] = len(body)
             entry["request"]["postData"] = {"mimeType": mime, "text": self._body(body, mime)}
             parts: list[tuple[str, str]] | None = None
+            empty: list[tuple[int, str]] = []
             text = body.decode("utf-8", errors="replace")
             if "x-www-form-urlencoded" in mime.lower():
                 parts = parse_qsl(text, keep_blank_values=True)
@@ -287,18 +288,21 @@ class HarRecorder:
                 from site2cli.content.captured_forms import encode_multipart, parse_multipart
 
                 # Text parts are recorded, redacted like urlencoded fields; a body
-                # with a file part stays withheld as a whole.
+                # with a file part stays withheld as a whole. A file field left
+                # empty (issue #133) is recorded by name only: it has no content.
                 # ponytail: `text` is rebuilt from the parts (same boundary and
                 # order), so a text part's own headers, if it had any, are not kept.
-                parts = parse_multipart(mime, text)
-                if parts is not None:
+                parsed = parse_multipart(mime, text)
+                if parsed is not None:
+                    parts, empty = parsed
                     shown = [(k, self._value(k, v)) for k, v in parts]
-                    rebuilt = encode_multipart(shown, _BOUNDARY.search(mime)[1])[0]
+                    rebuilt = encode_multipart(shown, empty, _BOUNDARY.search(mime)[1])[0]
                     entry["request"]["postData"]["text"] = rebuilt.decode()
             if parts is not None:
-                entry["request"]["postData"]["params"] = [
-                    {"name": k, "value": self._value(k, v)} for k, v in parts
-                ]
+                params: list[dict] = [{"name": k, "value": self._value(k, v)} for k, v in parts]
+                for at, name in reversed(empty):
+                    params.insert(at, {"name": name, "fileName": ""})
+                entry["request"]["postData"]["params"] = params
         self._entries.append(entry)
         return entry
 

@@ -196,6 +196,12 @@ UPLOAD_FILE = "<html><body>" + SCRIPT % {
     "fields": "add('input', 'title', 'Title', 'x'); add('input', 'doc', 'Doc', undefined, 'file');",
     "button": "Upload",
 } + "</body></html>"
+# The same form with a file chosen by script, as a user would through the file dialog.
+UPLOAD_CHOSEN = UPLOAD_FILE.replace(
+    "add('input', 'doc', 'Doc', undefined, 'file');",
+    "const d = add('input', 'doc', 'Doc', undefined, 'file'); const dt = new DataTransfer();"
+    " dt.items.add(new File(['hi'], 'a.txt')); d.files = dt.files;",
+)
 ACCOUNT = "<html><body>" + SCRIPT % {
     "action": "/account/save", "enctype": "",
     "fields": "add('input', 'email', 'Email', 'a@example.com');"
@@ -282,6 +288,8 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, UPLOAD)
         elif path == "/upload-file":
             self._send(200, UPLOAD_FILE)
+        elif path == "/upload-chosen":
+            self._send(200, UPLOAD_CHOSEN)
         elif path == "/account":
             self._send(200, ACCOUNT)
         elif path == "/wizard/next":
@@ -376,6 +384,12 @@ class _Shop(BaseHTTPRequestHandler):
             sent["pairs"] = parse_qsl(body, keep_blank_values=True)
         if "multipart" in kind:
             sent["multipart"] = True
+            files = re.findall(
+                r'name="([^"]+)"; filename="([^"]*)"\r\nContent-Type: ([^\r]+)\r\n\r\n(.*?)\r\n--',
+                body, re.S,
+            )
+            if files:  # (name, filename, type, content) of each file part
+                sent["files"] = files
         if urlsplit(self.path).query:
             sent["query"] = urlsplit(self.path).query
         type(self).posts.append(sent)
@@ -725,20 +739,42 @@ def test_replacing_an_action_that_has_another_target_asks_first(base_url: str) -
 
 
 def test_multipart_body_is_read_only_when_it_holds_no_file() -> None:
-    from site2cli.content.captured_forms import parse_multipart
+    from site2cli.content.captured_forms import encode_multipart, parse_multipart
 
     kind = "multipart/form-data; boundary=XX"
     text = (
         '--XX\r\nContent-Disposition: form-data; name="title"\r\n\r\nh\u00e9 llo\r\n'
         '--XX\r\nContent-Disposition: form-data; name="body"\r\n\r\na\r\nb\r\n--XX--\r\n'
     )
-    assert parse_multipart(kind, text) == [("title", "h\u00e9 llo"), ("body", "a\r\nb")]
-    file_part = (
+    assert parse_multipart(kind, text) == ([("title", "h\u00e9 llo"), ("body", "a\r\nb")], [])
+    # A file input left empty: a marker at its position among the text fields, no field.
+    empty = (
+        '--XX\r\nContent-Disposition: form-data; name="title"\r\n\r\nT\r\n'
         '--XX\r\nContent-Disposition: form-data; name="doc"; filename=""\r\n'
+        "Content-Type: application/octet-stream\r\n\r\n\r\n"
+        '--XX\r\nContent-Disposition: form-data; name="body"\r\n\r\nB\r\n--XX--\r\n'
+    )
+    assert parse_multipart(kind, empty) == ([("title", "T"), ("body", "B")], [(1, "doc")])
+    assert encode_multipart(*parse_multipart(kind, empty), boundary="XX")[0].decode() == empty
+    # An empty name with content is still a file.
+    filled = empty.replace("\r\n\r\n\r\n--XX", "\r\n\r\nx\r\n--XX")
+    assert filled != empty and parse_multipart(kind, filled) is None
+    file_part = (
+        '--XX\r\nContent-Disposition: form-data; name="doc"; filename="a.txt"\r\n'
         "Content-Type: application/octet-stream\r\n\r\n\r\n--XX--\r\n"
     )
-    assert parse_multipart(kind, file_part) is None
+    assert parse_multipart(kind, file_part) is None  # a chosen file, even an empty one
     assert parse_multipart(kind, None) is None  # a body the browser would not hand over
+    # A part whose body is itself multipart has content, whatever its filename says.
+    nested = empty.replace(
+        "Content-Type: application/octet-stream\r\n\r\n\r\n",
+        "Content-Type: multipart/mixed; boundary=YY\r\n\r\n--YY\r\n\r\nx\r\n--YY--\r\n\r\n",
+    )
+    assert nested != empty and parse_multipart(kind, nested) is None
+    # Two file inputs next to each other keep their order.
+    two = encode_multipart([("title", "T")], [(1, "a"), (1, "b")], boundary="XX")[0].decode()
+    assert two.index('name="a"') < two.index('name="b"')
+    assert parse_multipart(kind, two) == ([("title", "T")], [(1, "a"), (1, "b")])
 
 
 def test_multipart_capture_is_sent_as_multipart(base_url: str) -> None:
@@ -890,8 +926,9 @@ def test_declined_click_declined_offer_and_multipart_register_nothing(
     code, out = _session(f"{base_url}/orders/230/ship", data_dir, "4", "y", "done", "n")
     assert len(_Shop.posts) == 1 and "Not registered." in out
 
-    # [1] Title  [2] Doc (a file input)  [3] the script's Upload button.
-    code, out = _session(f"{base_url}/upload-file", data_dir, "3", "y", "done")
+    # [1] Title  [2] Doc (a file input holding a file)  [3] the script's Upload button.
+    code, out = _session(f"{base_url}/upload-chosen", data_dir, "3", "y", "done")
+    assert _Shop.posts[-1]["files"] == [("doc", "a.txt", "application/octet-stream", "hi")]
     assert "file upload" in out and "cannot be registered" in out
     assert "Register the captured form POST" not in out
     assert _get_registry().get_site(site_key(base_url)) is None
@@ -914,6 +951,58 @@ def test_multipart_form_of_text_fields_is_captured_and_sent_as_multipart(
     assert _Shop.posts[-1] == {
         "path": "/upload/save", "multipart": True, "fields": {"title": "Second", "body": "a\r\nb"},
     }
+
+
+def test_form_with_a_file_input_left_empty_registers_and_sends_the_empty_part(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    empty = [("doc", "", "application/octet-stream", "")]
+    # [1] Title  [2] Doc (a file input, untouched)  [3] the script's Upload button.
+    code, out = _session(f"{base_url}/upload-file", data_dir, "fill 1 First", "3", "y", "done", "y")
+    assert code == 0, out
+    assert "Form POST /upload/save (1 fields, multipart, 1 empty file field)" in out
+    assert _Shop.posts[0]["files"] == empty  # what the browser itself sent
+    flat = " ".join(out.split())
+    assert "file field(s) left empty" in flat and "sent empty on every run: doc" in flat
+    action = _action(base_url)
+    captured = action.endpoint.html_form_submit["captured"]
+    assert captured["empty_files"] == [[1, "doc"]]
+    assert [f["name"] for f in captured["fields"]] == ["title"]
+    assert "doc" not in {p.name for p in action.endpoint.parameters}
+
+    har = data_dir / "run.har"
+    result = _run(base_url, action.name, "title=Second", "--submit", "--har", str(har))
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1] == {
+        "path": "/upload/save", "multipart": True, "fields": {"title": "Second"}, "files": empty,
+    }
+    entries = json.loads(har.read_text())["log"]["entries"]
+    sent = next(e["request"] for e in entries if e["request"]["method"] == "POST")
+    assert sent["postData"]["params"] == [
+        {"name": "title", "value": "Second"}, {"name": "doc", "fileName": ""},
+    ]
+    assert 'name="doc"; filename=""\r\n' in sent["postData"]["text"]
+    # It is no argument: uploading a file stays out of scope.
+    refused = _run(base_url, action.name, "title=Third", "doc=x", "--submit")
+    assert refused["outcome"] != "success" and len(_Shop.posts) == 2
+
+
+def test_empty_file_part_is_kept_only_when_every_capture_of_the_step_had_it(
+    base_url: str,
+) -> None:
+    from dataclasses import replace
+
+    one = replace(_admin(base_url, 237), empty_files=[(0, "image")])
+    two = replace(_admin(base_url, 721), empty_files=[(0, "image")])
+    _, (action, note) = _offer(base_url, one, two)
+    assert action.endpoint.html_form_submit["captured"]["empty_files"] == [[0, "image"]]
+    assert "sent empty on every run: image" in note
+    _, (action, note) = _offer(base_url, one, _admin(base_url, 721))
+    assert action is None and "file field" in note
+    # The same name posted another number of times (docs[]) is not the same set.
+    twice = replace(two, empty_files=[(0, "image"), (0, "image")])
+    _, (action, note) = _offer(base_url, one, twice)
+    assert action is None and "file field" in note
 
 
 def test_password_typed_into_a_script_built_form_is_not_saved_or_shown(
