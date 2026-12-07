@@ -246,8 +246,28 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   cancel performs it, and with one capture the id is literal, so the action could only repeat
   the step on a record that no longer existed while the server still answered success. The
   registration now says so and names the literal ids, and a path id of a single capture is an
-  optional argument defaulting to the captured id. These fixes were tested on the local
-  fixture; they have not been re-run on that admin.
+  optional argument defaulting to the captured id.
+  A second run on that admin, and a review, showed what that override had opened.
+  (4) **A captured value is one record's content.** Pointing a single capture at another
+  record sent review 1's nickname, title and text into review 2. Run on another id, no
+  captured value is sent: each field takes what that record's own page holds, an argument
+  wins, and a field the page does not hold stops the run by name before anything is sent.
+  (5) **Equal values are not a binding.** The note claimed `status_id` "holds the URL's id"
+  because both were 1. With one capture nothing is inferred from equality; with two, a
+  field that follows the id is bound to it and is no longer an argument of its own.
+  (6) **A field the page holds is never an argument,** whatever its name (`__VIEWSTATE`
+  matches no secret pattern): it is re-read, and redacted in a HAR. A hidden name the page
+  holds with two values, a repeated per-session field, and a repeated field that varies
+  between captures are refused at registration rather than guessed; a hidden default and its
+  ticked checkbox keep one source each.
+  (7) **The site key is not an origin.** It drops the scheme, so a form captured on https
+  could be replayed from a relative path on an http base URL with the stored credentials. A
+  capture is registered only on the scheme the site is registered with.
+  (8) A write action is kept out of the OpenAPI `paths` and the generated clients (listed
+  under `x-form-submit-actions`): a plain POST there would skip the page read and `--submit`.
+  A prompt is printed raw by a terminal, so anything in it is masked first. A multipart body
+  built by the HTTP client is a stream the HAR hook cannot read; it is built here instead.
+  These fixes were tested on the local fixture; they have not been re-run on that admin.
 
 ## Process notes
 

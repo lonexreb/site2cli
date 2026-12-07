@@ -17,7 +17,12 @@ import httpx
 
 from site2cli.auth.manager import AuthManager
 from site2cli.config import extra_headers, get_config
-from site2cli.content.captured_forms import argument_error, fill, replay_pairs
+from site2cli.content.captured_forms import (
+    argument_error,
+    encode_multipart,
+    fill,
+    replay_pairs,
+)
 from site2cli.content.converter import _same_site_hop
 from site2cli.content.forms import (
     form_result,
@@ -302,9 +307,12 @@ class DirectAPIExecutor:
         if unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
             return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
+        moved = False
         if captured:
             # A literal id of a single capture, unless the caller gave another.
-            params = {**(captured.get("defaults") or {}), **params}
+            defaults = captured.get("defaults") or {}
+            moved = any(str(params.get(name, value)) != value for name, value in defaults.items())
+            params = {**defaults, **params}
             error = argument_error(captured, endpoint.parameters, params)
             if error:
                 return _invalid_arguments(error)
@@ -359,7 +367,11 @@ class DirectAPIExecutor:
                     got["url"], fill(captured["target"], captured, params, encode=True)
                 )
                 method = endpoint.method.upper()
-                pairs, secret, problem = replay_pairs(captured, got["data"]["text"], params)
+                pairs, secret, problem, missing = replay_pairs(
+                    captured, got["data"]["text"], params, moved=moved
+                )
+                if missing:
+                    return {**_invalid_arguments(missing), **not_sent}
             else:
                 form = parse_forms(got["data"]["text"])[read["data"]["form"]["index"] - 1]
                 target = urljoin(got["url"], form.action).split("#")[0]
@@ -389,8 +401,7 @@ class DirectAPIExecutor:
             if method == "GET":
                 target = urlsplit(target)._replace(query=urlencode(pairs)).geturl()
             elif captured and captured.get("enctype") == "multipart":
-                # Text parts only; httpx writes the boundary and the Content-Type.
-                request["files"] = [(name, (None, value)) for name, value in pairs]
+                request["content"], request["headers"]["Content-Type"] = encode_multipart(pairs)
             else:
                 request["content"] = urlencode(pairs).encode()
                 request["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
@@ -760,8 +771,15 @@ def _captured_page(got: dict) -> dict:
     # ponytail: the form is built by script, so the HTML has no field to
     # recognise it by; a password input is taken for a login page (discovery
     # refuses to register a page that has one). Upgrade: a per-action page marker.
-    html = got["data"]["text"]
     base = {**got, "data": None}
+    data = got.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+        # A 204 or an empty body is a success to the classifier, but not a page.
+        return {
+            **base,
+            **failure(Outcome.UNEXPECTED_RESPONSE, "Expected the form's page but got no page"),
+        }
+    html = data["text"]
     if is_challenge(httpx.Headers(got.get("headers") or {}), html):
         return {**base, **failure(Outcome.CHALLENGE, "Bot challenge page returned")}
     if _PASSWORD_FIELD.search(html):

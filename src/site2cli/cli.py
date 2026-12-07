@@ -916,6 +916,11 @@ def discover(
 
     if not api_exchanges and interactive and form_actions:
         console.print("No API traffic captured; the write action(s) above were registered.")
+        # Said outright: --output, --js-client and --report name files that are not made.
+        console.print(
+            "No spec, client or report was written: they describe API endpoints, and none"
+            " was captured."
+        )
         console.print("Steps not saved as a workflow: no endpoint was discovered.")
         return
     if not api_exchanges:

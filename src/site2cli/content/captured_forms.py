@@ -17,11 +17,13 @@ from __future__ import annotations
 import email
 import email.policy
 import re
+import secrets as _random
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import quote, urlsplit
 
+from site2cli.content.forms import parse_forms, submission
 from site2cli.discovery.analyzer import _normalize_path
 from site2cli.har import _SECRET_NAME
 from site2cli.models import ParameterInfo
@@ -64,6 +66,24 @@ def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]
     return pairs
 
 
+def encode_multipart(pairs: list[tuple[str, str]]) -> tuple[bytes, str]:
+    """``(body, content type)`` for text fields sent as multipart/form-data.
+
+    Built here rather than streamed by the HTTP client, so the body that was
+    sent can be recorded (``run --har``).
+    """
+    boundary = _random.token_hex(16)
+    parts = []
+    for name, value in pairs:
+        # As a browser escapes a field name (HTML multipart/form-data encoding).
+        safe = name.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{safe}"\r\n\r\n{value}\r\n'
+        )
+    body = "".join(parts) + f"--{boundary}--\r\n"
+    return body.encode(), f"multipart/form-data; boundary={boundary}"
+
+
 def _relative(url: str) -> str:
     parts = urlsplit(url)
     return parts.path + (f"?{parts.query}" if parts.query else "")
@@ -103,19 +123,23 @@ class _Hidden(HTMLParser):
             self.values.setdefault(attr["name"], set()).add(attr.get("value", ""))
 
 
-def hidden_inputs(html: str) -> dict[str, str]:
-    """``{name: value}`` of the page's hidden inputs, in a form or not."""
-    # ponytail: a name the page holds with two different values is left out (which
-    # one is the form's?), and a token kept only in a script variable or a <meta>
-    # tag is not found. Upgrade: read meta[name=csrf-token] and named JS variables.
+def hidden_inputs(html: str) -> dict[str, str | None]:
+    """``{name: value}`` of the page's hidden inputs, in a form or not. A name
+    the page holds with two different values maps to ``None``: it is there, but
+    which one is the form's is not known."""
+    # ponytail: a token kept only in a script variable or a <meta> tag is not
+    # found. Upgrade: read meta[name=csrf-token] and named JS variables.
     parser = _Hidden()
     parser.feed(html)
     parser.close()
-    return {name: next(iter(values)) for name, values in parser.values.items() if len(values) == 1}
+    return {
+        name: next(iter(values)) if len(values) == 1 else None
+        for name, values in parser.values.items()
+    }
 
 
 def build(
-    posts: list[FormPost], hidden: dict[str, str], secrets: Iterable[str] = ()
+    posts: list[FormPost], hidden: dict[str, str | None], secrets: Iterable[str] = ()
 ) -> tuple[dict, list[ParameterInfo], str]:
     """What an action stores for a captured step: ``(captured, parameters, error)``.
 
@@ -130,7 +154,8 @@ def build(
     id (``defaults``), so the step can be pointed at another record by hand.
 
     ``hidden`` are the hidden inputs of the page as fetched over HTTP now: a
-    posted field among them is per-session, so only its name is stored.
+    posted field among them is per-session, so only its name is stored, and it
+    is never an argument: a caller's old value must not replace the fresh one.
     ``secrets`` are values typed as secrets or stored as credentials. A secret
     field the page does not hold cannot be supplied at run time: an error.
     """
@@ -174,17 +199,33 @@ def build(
     secrets = [s for s in secrets if s]
     fields: list[dict] = []
     required: set[str] = set()
-    fixed: set[str] = set()  # names that can only be re-read, never given
+    # Names that are no argument: re-read from the page, or bound to a record id.
+    fixed: set[str] = set()
     for name, (raw, a), (other, b) in zip(names, first.pairs, second.pairs):
         secret = bool(
             _SECRET_NAME.search(raw)
             or raw in first.password_names | second.password_names
             or any(s in value for s in secrets for value in (a, b, raw, other))
         )
-        if raw in hidden:
-            fields.append({"name": name, "from": "page"})
+        repeated = names.count(name) > 1
+        from_page = raw in hidden
+        if from_page and hidden[raw] is None:
+            return {}, [], (
+                f"the form's page holds hidden field {raw} with different values, so the one"
+                " this form sends cannot be re-read"
+            )
+        if from_page and repeated:
+            # A hidden default and a ticked checkbox share a name: only the
+            # occurrence that is the page's own value is re-read.
             if secret:
-                fixed.add(name)
+                return {}, [], (
+                    f"{raw} is posted more than once and is a per-session field: the"
+                    " occurrences cannot be told apart"
+                )
+            from_page = a == hidden[raw] and name not in fixed
+        if from_page:
+            fields.append({"name": name, "from": "page"})
+            fixed.add(name)
         elif secret:
             # The name is the page's own; a value is never part of the message.
             shown = raw if not any(s in raw for s in secrets) else "(a field)"
@@ -195,10 +236,25 @@ def build(
         elif a == b:
             fields.append({"name": name, "value": a})
         elif (a, b) in named:
+            # Bound to the record's id: an argument of its own could name another record.
             fields.append({"name": name, "value": "{" + named[(a, b)] + "}"})
+            fixed.add(name)
+        elif repeated:
+            return {}, [], (
+                f"{raw} is posted more than once with values that differ between the two"
+                " captures, and a repeated field cannot be given as an argument"
+            )
         else:
             fields.append({"name": name})
             required.add(name)
+    stale = [
+        raw for name, (raw, _) in zip(names, first.pairs) if raw in hidden and name not in fixed
+    ]
+    if stale:
+        return {}, [], (
+            f"{stale[0]} is posted more than once and none of its values is the one the page"
+            " holds, so it cannot be re-read"
+        )
     query = urlsplit(first.page).query + "&" + urlsplit(first.url).query
     if _SECRET_NAME.search(query) or any(s in first.page + first.url for s in secrets):
         return {}, [], "the form's page or target URL carries a credential-like value"
@@ -243,9 +299,8 @@ def literal_ids(captured: dict) -> str:
     names = [f["name"] for f in captured["fields"] if _NUMBER.search(f["name"])]
     if names:
         parts.append(f"fixed in field name(s) {', '.join(names)}")
-    same = [f["name"] for f in captured["fields"] if f.get("value") in defaults.values()]
-    if same:
-        parts.append(f"field(s) {', '.join(same)} hold the URL's id and must be passed with it")
+    # No guess at which field "holds the id": an equal value is a coincidence
+    # as often as not. Run on another record, no captured value is sent at all.
     return "; ".join(parts) or "none found"
 
 
@@ -276,29 +331,68 @@ def fill(text: str, captured: dict, params: dict, *, encode: bool = False) -> st
     return _SLOT.sub(value, text)
 
 
+def _current(html: str, wanted: set[str]) -> dict[str, list[str]]:
+    """What the page's own form would send now, per field name: the form that
+    shares the most names with ``wanted``."""
+    forms = [(len(wanted & {c.name for c in form.controls}), form) for form in parse_forms(html)]
+    best = max(forms, key=lambda scored: scored[0], default=(0, None))
+    values: dict[str, list[str]] = {}
+    if best[0]:
+        for name, value in submission(best[1], {})[0]:
+            values.setdefault(name, []).append(value)
+    return values
+
+
 def replay_pairs(
-    captured: dict, html: str, params: dict
-) -> tuple[list[tuple[str, str]], set[str], str]:
-    """The pairs to send now: ``(pairs, names re-read from the page, error)``.
+    captured: dict, html: str, params: dict, *, moved: bool = False
+) -> tuple[list[tuple[str, str]], set[str], str, str]:
+    """The pairs to send now: ``(pairs, names re-read from the page, error,
+    missing)``. Nothing may be sent when ``error`` or ``missing`` is set.
 
     ``html`` is the form's page as just fetched: every field stored as
-    ``from: page`` takes the value of the hidden input of that name there.
+    ``from: page`` takes the value of the hidden input of that name there,
+    whatever the caller gave.
+
+    ``moved`` says a single capture is being run on another record than the
+    captured one. The captured values are that other record's content, so none
+    is sent: a field that was not given takes the value the fresh page's own
+    form holds for it, and one the page does not hold is ``missing``.
     """
+    # ponytail: only fields the captured request had are sent; a box ticked on
+    # the target record but not on the captured one is left out, and a field the
+    # target leaves unticked is reported missing. Upgrade: a second capture.
     hidden = hidden_inputs(html)
+    names = [fill(item["name"], captured, params) for item in captured["fields"]]
+    current = _current(html, set(names)) if moved else {}
     pairs: list[tuple[str, str]] = []
     reread: set[str] = set()
     gone: list[str] = []
-    for item in captured["fields"]:
-        name = fill(item["name"], captured, params)
-        if item["name"] in params:
-            pairs.append((name, str(params[item["name"]])))
-        elif item.get("from") == "page":
+    absent: list[str] = []
+    for item, name in zip(captured["fields"], names):
+        if item.get("from") == "page":
             reread.add(name)
-            if name in hidden:
-                pairs.append((name, hidden[name]))
-            else:
+            if hidden.get(name) is None:
                 gone.append(name)
-        else:
+            else:
+                pairs.append((name, hidden[name]))
+        elif item["name"] in params:
+            pairs.append((name, str(params[item["name"]])))
+        elif not moved:
             pairs.append((name, fill(item.get("value", ""), captured, params)))
-    error = f"The form's page no longer holds hidden field(s): {', '.join(gone)}" if gone else ""
-    return pairs, reread, error
+        elif current.get(name):
+            pairs.append((name, current[name].pop(0)))
+        else:
+            absent.append(name)
+    error = (
+        f"The form's page does not hold hidden field(s) {', '.join(gone)} with one value"
+        if gone
+        else ""
+    )
+    missing = (
+        "This action was captured on another record, and its captured values are that"
+        f" record's. The page of this record does not hold field(s) {', '.join(absent)}:"
+        " pass them explicitly. Nothing was sent."
+        if absent
+        else ""
+    )
+    return pairs, reread, error, missing

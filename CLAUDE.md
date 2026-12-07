@@ -118,12 +118,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1185 unit/integration tests (no network)
+pytest                    # 1196 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1191 tests (1185 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1202 tests (1196 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -201,7 +201,7 @@ pytest -v                 # Verbose output
 - `test_serve.py` — `serve`: loopback bind, bearer token, Host check, writes refused by default, unknown action/argument, credentials scrubbed (13 tests)
 - `test_form_submit_actions.py` — `discover --form-submit` / `run --submit`: a form submitted over HTTP only when confirmed, sent once, never retried or handed to another tier; login page or error after it is not success (12 tests)
 - `test_form_submit_evidence.py` — After a submit (#123): a `Domain=localhost` cookie from the page read reaches the POST and no other host:port; a redirect away without a success message is `unexpected_response`; hidden or static error markup is not an error (7 tests)
-- `test_captured_form_submit.py` — `discover --interactive` (#122): a form POST made by a script-built form is captured and offered as a write action; session and secret values never stored, key re-read per run, ids become arguments after a second record; text-only multipart sent as multipart, file parts refused; named by POST target, replacement asks; a single capture's path id can be given (19 tests; 5 use real Chromium and skip if absent)
+- `test_captured_form_submit.py` — `discover --interactive` (#122): a form POST made by a script-built form is captured and offered as a write action; session and secret values never stored, key re-read per run, ids become arguments after a second record; text-only multipart sent as multipart, file parts refused; named by POST target, replacement asks; a single capture's path id can be given, and then the target record's own values are sent; page-held fields are never arguments; not exported to the spec or clients (30 tests; 5 use real Chromium and skip if absent)
 - `test_scrape_cookies.py` — `scrape` sends stored cookies (path-scoped, dropped on a redirect to another host or port); a login page exits 1 with a warning
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 

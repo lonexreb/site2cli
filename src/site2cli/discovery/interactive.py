@@ -501,8 +501,17 @@ async def register_form_post(
     GET; nothing is submitted), to learn which posted fields it holds as hidden
     inputs. Returns the action and a note, or ``None`` and why not.
     """
-    from site2cli.tiers.direct_api import DirectAPIExecutor
+    from site2cli.tiers.direct_api import DirectAPIExecutor, _origin
 
+    for post in posts[:2]:
+        for url in (post.page, post.url):
+            # site_key drops the scheme: a form captured on https would be replayed
+            # from a relative path on an http base URL, credentials in cleartext.
+            if (urlsplit(url).scheme, site_key(url)) != (urlsplit(base_url).scheme, domain):
+                return None, (
+                    f"Not registered: the form was captured on {_origin(url)}, but the site is"
+                    f" registered as {_origin(base_url)}. Run discover on the URL the form is on."
+                )
     site = registry.get_site(domain)
     if site is None or site.domain != domain:  # a bare host may resolve to another port's site
         site = SiteEntry(
@@ -520,7 +529,9 @@ async def register_form_post(
             "Not registered: the form's page could not be read over HTTP"
             f" ({got.get('outcome')}: {got.get('error')})"
         )
-    html = got["data"]["text"]
+    html = got["data"].get("text") if isinstance(got.get("data"), dict) else None
+    if not isinstance(html, str):
+        return None, "Not registered: over HTTP the form's page came back without a page."
     if _PASSWORD_FIELD.search(html):
         # ponytail: a form page that itself has a password input is refused too.
         return None, (
@@ -610,7 +621,10 @@ async def offer_form_actions(
     names: list[str] = []
     secrets = session.typed_secrets | session.trace.secrets
     for posts in group_posts(session.form_posts):
-        target = urlsplit(posts[0].url).path
+        # Masked before it reaches a prompt: a terminal prints the prompt as it is.
+        target = session._clean(urlsplit(posts[0].url).path)
+        for secret in session.trace.secrets:
+            target = target.replace(secret, MASK).replace(quote(secret, safe=""), MASK)
         answer = session.read_answer(
             f"Register the captured form POST {target} as a write action"
             " (it runs only with --submit)? [y/N] "

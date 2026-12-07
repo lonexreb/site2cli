@@ -278,6 +278,18 @@ class HarRecorder:
             mime = next((v for k, v in headers if k.lower() == "content-type"), "")
             entry["request"]["bodySize"] = len(body)
             entry["request"]["postData"] = {"mimeType": mime, "text": self._body(body, mime)}
+            if "multipart" in mime.lower():
+                from site2cli.content.captured_forms import parse_multipart
+
+                # Text parts are listed, redacted like urlencoded fields; a body
+                # with a file part stays withheld as a whole.
+                parts = parse_multipart(mime, body.decode("utf-8", errors="replace"))
+                if parts is not None:
+                    entry["request"]["postData"] = {
+                        "mimeType": mime,
+                        "params": [{"name": k, "value": self._value(k, v)} for k, v in parts],
+                        "text": "",
+                    }
         self._entries.append(entry)
         return entry
 

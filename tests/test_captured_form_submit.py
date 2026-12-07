@@ -68,6 +68,25 @@ add('input', 'tracking', 'Tracking', '');"""
     )
 
 
+def _review_page(review: int, key: str, record: dict) -> str:
+    """A review's edit form, in the page's HTML, holding that record's content."""
+    options = "".join(
+        f'<option value="{v}"{" selected" * (record["status_id"] == v)}>{v}</option>'
+        for v in ("1", "2")
+    )
+    return f"""<html><body><form id="edit" method="post" action="/reviews/{review}/save">
+<input type="hidden" name="form_key" value="{key}"><input type="hidden" name="id" value="{review}">
+<input name="nickname" value="{record['nickname']}"><input name="title" value="{record['title']}">
+<textarea name="detail">{record['detail']}</textarea>
+<select name="status_id">{options}</select></form></body></html>"""
+
+
+def _record(review: int) -> dict:
+    return {
+        "nickname": f"nick{review}", "title": f"Title {review}", "detail": "d", "status_id": "1"
+    }
+
+
 UPLOAD = "<html><body>" + SCRIPT % {
     "action": "/upload/save", "enctype": "f.enctype = 'multipart/form-data';",
     "fields": "add('input', 'title', 'Title', 'x'); add('textarea', 'body', 'Body', 'a\\nb');",
@@ -90,6 +109,7 @@ class _Shop(BaseHTTPRequestHandler):
     requests: list[tuple[str, str]] = []
     posts: list[dict] = []
     keys: list[str] = []  # every form key handed out
+    reviews: dict[int, dict] = {}  # review id -> its content, changed by a save
     mode = "ok"
 
     def _send(self, status: int, body: str = "", kind: str = "text/html", **headers: str) -> None:
@@ -122,10 +142,17 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, ACCOUNT)
         elif path == "/login" or (self.mode == "logged_out" and parts[-1] == "ship"):
             self._send(200, LOGIN)
+        elif self.mode == "empty" and parts[-1] == "ship":
+            self._send(204)
         elif parts[-1] == "ship" or parts[0] == "reviews":
             sid = self._sid() or f"s{len(self.keys) + 1}"
             type(self).keys.append(f"fk-{sid}-Zq9")
-            self._send(200, _ship(int(parts[1]), self.keys[-1]), Set_Cookie=f"sid={sid}; Path=/")
+            number = int(parts[1])
+            page = _ship(number, self.keys[-1])
+            if parts[0] == "reviews":
+                record = self.reviews.get(number, _record(number))
+                page = _review_page(number, self.keys[-1], record)
+            self._send(200, page, Set_Cookie=f"sid={sid}; Path=/")
         else:
             self._send(200, '<html><body><div class="message-success">Done.</div></body></html>')
 
@@ -151,6 +178,9 @@ class _Shop(BaseHTTPRequestHandler):
         elif fields.get("form_key") != f"fk-{self._sid()}-Zq9":
             self._send(302, Location="/login")  # a key from another session
         elif parts[0] == "reviews":
+            if int(parts[1]) in self.reviews and parts[2] == "save":
+                kept = {k: v for k, v in fields.items() if k not in ("form_key", "id")}
+                self.reviews[int(parts[1])].update(kept)
             self._send(302, Location="/saved")
         elif (
             f"shipment[items][{_item(int(parts[1]))}]" not in fields
@@ -170,6 +200,10 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     reset_config()
     _Shop.requests, _Shop.posts, _Shop.keys, _Shop.mode = [], [], [], "ok"
+    _Shop.reviews = {
+        1: {"nickname": "Ann", "title": "Great", "detail": "Loved it", "status_id": "1"},
+        2: {"nickname": "Bob", "title": "Poor", "detail": "Broke", "status_id": "1"},
+    }
     yield tmp_path
     extra_headers.set({})
     reset_config()
@@ -277,9 +311,8 @@ def test_one_capture_stores_names_and_literal_ids_but_no_session_value(
     action, note = _register(base_url, _post(base_url, 230))
     assert action is not None, note
     assert "captured once" in note and "already ran" in note and "same record" in note
-    # The literal ids are named: the one in the URL, the one in a field name, and
-    # the field that holds the URL's id.
-    assert "orders_id=230" in note and "shipment[items][1565]" in note and "order_id" in note
+    # The literal ids are named: the one in the URL and the one in a field name.
+    assert "orders_id=230" in note and "shipment[items][1565]" in note
     endpoint = action.endpoint
     captured = endpoint.html_form_submit["captured"]
     assert (endpoint.method, endpoint.path_pattern, action.tier) == (
@@ -330,6 +363,7 @@ def test_unknown_or_missing_arguments_are_rejected_before_any_request(base_url: 
         ("orders_id=232", "items_id=1569"),  # tracking varied between captures: required
         ("orders_id=../x", "items_id=1569", "tracking=T"),
         ("orders_id=232", "items_id=1569", "tracking=T", "form_key=mine"),
+        ("orders_id=232", "items_id=1569", "tracking=T", "order_id=231"),  # bound to orders_id
     ):
         result = _run(base_url, action.name, *args, "--submit")
         assert result["invalid_arguments"] and result["dispatched"] is False, (args, result)
@@ -381,14 +415,18 @@ def test_one_capture_runs_on_another_record_when_its_ids_are_given(base_url: str
     assert same["outcome"] == "success" and _Shop.posts[-1]["path"] == "/reviews/353/save"
 
     _Shop.requests.clear()
-    other = _run(base_url, action.name, "reviews_id=354", "id=354", "--submit")
+    other = _run(base_url, action.name, "reviews_id=354", "--submit")
     assert other["outcome"] == "success", other
     assert _Shop.requests[:2] == [("GET", "/reviews/354"), ("POST", "/reviews/354/save")]
+    # Not the captured record's title ("Fine"): what review 354's own page holds.
     assert _Shop.posts[-1]["fields"] == {
-        "form_key": _Shop.keys[-1], "id": "354", "title": "Fine",
+        "form_key": _Shop.keys[-1], "id": "354", "title": "Title 354",
     }
     _Shop.requests.clear()
-    for args in (("reviews_id=354", "nope=1"), ("reviews_id=../x",), ("reviews_id=",)):
+    for args in (
+        ("reviews_id=354", "nope=1"), ("reviews_id=../x",), ("reviews_id=",),
+        ("reviews_id=354", "id=354"),  # read from the page, never given
+    ):
         result = _run(base_url, action.name, *args, "--submit")
         assert result["invalid_arguments"] and result["dispatched"] is False, (args, result)
     assert _Shop.requests == []
@@ -537,6 +575,7 @@ def test_script_built_form_is_captured_and_registered(
     assert "may submit or change something" in out  # the existing confirmation
     assert "Form POST /orders/230/ship/save (5 fields)" in out
     assert "captured once" in out and "--submit" in out
+    assert "No spec, client or report was written" in out
     assert _Shop.posts[0]["fields"]["carrier"] == "fedex"  # really sent, once, by the browser
     assert len(_Shop.posts) == 1
 
@@ -630,3 +669,212 @@ def test_password_typed_into_a_script_built_form_is_not_saved_or_shown(
     assert "Not registered" in out and "current" in out
     assert SECRET not in out and SECRET not in _stored(data_dir)
     assert _get_registry().get_site(site_key(base_url)) is None
+
+
+# --- review findings on the template itself ---------------------------------
+
+
+def _form(pairs: list[tuple[str, str]], page: str = "http://h/p"):
+    from site2cli.content.captured_forms import FormPost
+
+    return FormPost(page=page, url=f"{page}/save", pairs=pairs)
+
+
+def _hidden(*pairs: tuple[str, str]) -> str:
+    return "".join(f'<input type="hidden" name="{n}" value="{v}">' for n, v in pairs)
+
+
+def test_write_actions_are_not_exported_to_the_spec_or_generated_clients(base_url: str) -> None:
+    from site2cli.discovery.client_generator import generate_client_code
+    from site2cli.discovery.js_client_generator import generate_js_client
+    from site2cli.discovery.spec_generator import generate_openapi_spec
+    from site2cli.models import DiscoveredAPI, EndpointInfo
+
+    action, _ = _register(base_url, _post(base_url, 230))
+    api = DiscoveredAPI(
+        site_url=site_key(base_url),
+        base_url=base_url,
+        endpoints=[EndpointInfo(method="GET", path_pattern="/api/items"), action.endpoint],
+    )
+    spec = generate_openapi_spec(api)
+    # A plain POST to the path would skip the page read and the --submit gate.
+    assert list(spec["paths"]) == ["/api/items"]
+    assert spec["x-form-submit-actions"] == [
+        {"operationId": action.name, "path": "/orders/{orders_id}/ship/save"}
+    ]
+    assert "ship" not in generate_client_code(spec) and "ship" not in generate_js_client(spec)
+
+
+def test_hidden_name_the_page_holds_with_two_values_is_refused() -> None:
+    from site2cli.content.captured_forms import build, hidden_inputs, replay_pairs
+
+    twice = _hidden(("state_key", "a"), ("state_key", "b"))
+    _, _, error = build([_form([("state_key", "a"), ("t", "x")])], hidden_inputs(twice))
+    assert "state_key" in error and "different values" in error  # not kept as a literal
+    captured, _, error = build(
+        [_form([("state_key", "a")])], hidden_inputs(_hidden(("state_key", "a")))
+    )
+    assert not error
+    pairs, _, problem, _ = replay_pairs(captured, twice, {})
+    assert pairs == [] and "state_key" in problem  # nor guessed at run time
+
+
+def test_repeated_name_keeps_the_source_of_each_occurrence() -> None:
+    from site2cli.content.captured_forms import build, hidden_inputs, replay_pairs
+
+    # A hidden default and a ticked checkbox share a name.
+    page = _hidden(("enabled", "0"))
+    captured, parameters, error = build(
+        [_form([("enabled", "0"), ("enabled", "1")])], hidden_inputs(page)
+    )
+    assert not error and parameters == []
+    assert captured["fields"] == [
+        {"name": "enabled", "from": "page"}, {"name": "enabled", "value": "1"},
+    ]
+    assert replay_pairs(captured, page, {})[0] == [("enabled", "0"), ("enabled", "1")]
+    # A repeated per-session field cannot be told apart by value: refused.
+    _, _, error = build(
+        [_form([("form_key", "k"), ("form_key", "k")])], hidden_inputs(_hidden(("form_key", "z")))
+    )
+    assert "form_key" in error and "more than once" in error
+
+
+def test_page_sourced_field_is_never_an_argument_and_is_always_reread() -> None:
+    from site2cli.content.captured_forms import build, hidden_inputs, replay_pairs
+
+    captured, parameters, error = build(
+        [_form([("__VIEWSTATE", "old"), ("t", "x")])],
+        hidden_inputs(_hidden(("__VIEWSTATE", "v1"))),
+    )
+    assert not error and [p.name for p in parameters] == ["t"]
+    pairs, reread, _, _ = replay_pairs(
+        captured, _hidden(("__VIEWSTATE", "fresh")), {"__VIEWSTATE": "stale", "t": "y"}
+    )
+    assert pairs == [("__VIEWSTATE", "fresh"), ("t", "y")]
+    assert reread == {"__VIEWSTATE"}  # the names a HAR redacts
+
+
+def test_repeated_field_that_varies_between_captures_is_refused() -> None:
+    from site2cli.content.captured_forms import build
+
+    first = _form([("tag", "red"), ("tag", "blue")])
+    _, _, error = build([first, _form([("tag", "green"), ("tag", "blue")])], {})
+    assert "tag" in error and "more than once" in error  # never replayed empty
+    captured, parameters, error = build([first, _form([("tag", "red"), ("tag", "blue")])], {})
+    assert not error and parameters == []
+    assert [f["value"] for f in captured["fields"]] == ["red", "blue"]  # fixed: kept in order
+
+
+def test_capture_on_another_scheme_than_the_registered_site_is_refused(base_url: str) -> None:
+    # The site is registered as http: a relative path would be replayed there,
+    # sending the site's stored credentials in cleartext.
+    post = _post(base_url.replace("http://", "https://"), 230)
+    action, why = _register(base_url, post)
+    assert action is None and "https://" in why and "not registered" in why.lower()
+    assert _Shop.keys == []  # the page was not even fetched
+    assert _get_registry().get_site(site_key(base_url)) is None
+
+
+def test_registration_prompt_masks_a_secret_in_the_post_path(base_url: str) -> None:
+    from rich.console import Console
+
+    from site2cli.content.captured_forms import FormPost
+    from site2cli.discovery.interactive import InteractiveSession, offer_form_actions
+
+    stored = "tok-stored-77"
+    out = io.StringIO()
+    asked: list[str] = []
+
+    def read(prompt: str) -> str | None:
+        asked.append(prompt)
+        return "y"
+
+    session = InteractiveSession(None, base_url, read, Console(file=out, width=500))
+    session.typed_secrets.add(SECRET)
+    session.trace.secrets.add(stored)
+    session.form_posts = [
+        FormPost(f"{base_url}/reviews/1", f"{base_url}/reviews/{value}/save", [("t", "x")])
+        for value in (SECRET, stored)
+    ]
+    domain = site_key(base_url)
+    assert asyncio.run(offer_form_actions(session, _get_registry(), domain, base_url)) == []
+    shown = "".join(asked) + out.getvalue()
+    assert len(asked) == 2 and "/reviews/********/save" in asked[0]
+    assert SECRET not in shown and stored not in shown
+
+
+def test_empty_form_page_is_unexpected_response_and_sends_nothing(base_url: str) -> None:
+    action, _ = _register(base_url, _post(base_url, 230))
+    _Shop.mode = "empty"
+    result = _run(base_url, action.name, "--submit")
+    assert result["outcome"] == "unexpected_response" and result["submitted"] is False, result
+    assert _Shop.posts == []
+    refused, why = _register(base_url, _post(base_url, 231))
+    assert refused is None and "Not registered" in why
+
+
+# --- found on the real admin after the second commit ------------------------
+
+
+def _saved_review(base_url: str, review: int, **kwargs: bool):
+    from site2cli.content.captured_forms import FormPost
+
+    return FormPost(
+        page=f"{base_url}/reviews/{review}",
+        url=f"{base_url}/reviews/{review}/save",
+        pairs=[
+            ("form_key", BROWSER_KEY), ("id", str(review)), *_Shop.reviews[review].items()
+        ],
+        **kwargs,
+    )
+
+
+def test_another_record_keeps_its_own_content_when_only_its_id_is_given(base_url: str) -> None:
+    action, note = _register(base_url, _saved_review(base_url, 1))
+    # status_id is "1" like the review's id: a coincidence, and the note does not
+    # claim otherwise.
+    assert "status_id" not in note and "hold the URL" not in note
+    assert "reviews_id=1" in note
+
+    result = _run(base_url, action.name, "reviews_id=2", "status_id=2", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["path"] == "/reviews/2/save"
+    # Review 1's nickname, title and detail were captured; none of them was sent.
+    assert _Shop.reviews[2] == {
+        "nickname": "Bob", "title": "Poor", "detail": "Broke", "status_id": "2",
+    }
+    assert _Shop.reviews[1]["nickname"] == "Ann"
+    # On the captured record itself the captured values are still the defaults.
+    assert _run(base_url, action.name, "title=Good", "--submit")["outcome"] == "success"
+    assert _Shop.reviews[1] == {
+        "nickname": "Ann", "title": "Good", "detail": "Loved it", "status_id": "1",
+    }
+
+
+def test_another_record_whose_page_lacks_a_field_is_refused_by_name(base_url: str) -> None:
+    # The ship form is built by script: order 232's page does not say what its
+    # fields hold, and order 230's captured values are not order 232's.
+    action, _ = _register(base_url, _post(base_url, 230))
+    sent = len(_Shop.posts)
+    result = _run(base_url, action.name, "orders_id=232", "tracking=T", "--submit")
+    assert result["invalid_arguments"] and result["submitted"] is False, result
+    assert "carrier" in result["error"] and "order_id" in result["error"]
+    assert "tracking" not in result["error"].split("field(s)")[1]  # it was given
+    assert len(_Shop.posts) == sent
+
+
+def test_har_lists_the_fields_of_a_multipart_submit(base_url: str, data_dir: Path) -> None:
+    action, _ = _register(base_url, _saved_review(base_url, 1, multipart=True))
+    har = data_dir / "run.har"
+    result = _run(base_url, action.name, "title=Good", "--submit", "--har", str(har))
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["multipart"] and _Shop.reviews[1]["title"] == "Good"
+    entries = json.loads(har.read_text())["log"]["entries"]
+    sent = next(e["request"] for e in entries if e["request"]["method"] == "POST")
+    assert sent["postData"]["mimeType"].startswith("multipart/form-data")
+    params = {p["name"]: p["value"] for p in sent["postData"]["params"]}
+    assert params == {
+        "form_key": "[redacted]", "id": "[redacted]", "nickname": "Ann", "title": "Good",
+        "detail": "Loved it", "status_id": "1",
+    }
+    assert _Shop.keys[-1] not in har.read_text()
