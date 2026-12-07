@@ -90,6 +90,30 @@ class TrafficCapture:
         self._pending: dict[str, tuple[CapturedRequest, float]] = {}
         self._config = get_config()
         self.stats = CaptureStats()
+        self._in_flight: dict[str, float] = {}  # request id -> when it started
+        self._last_start = [time.monotonic()]
+
+    async def wait_quiet(self, page: object, shortest: float, longest: float) -> str:
+        """Wait until the network has gone quiet (issue #100), at least ``shortest``
+        and at most ``longest`` seconds. Returns why it ended: "quiet" or "max"."""
+        wait = self._config.capture_wait
+        started = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if (
+                now - started >= shortest
+                and now - self._last_start[0] >= wait.quiet_seconds
+                and all(
+                    now - began >= wait.long_request_seconds
+                    for began in self._in_flight.values()
+                )
+            ):
+                return "quiet"
+            if now - started >= longest:
+                return "max"
+            await page.wait_for_timeout(
+                min(QUIET_POLL_MS, max(1.0, (longest - (now - started)) * 1000))
+            )
 
     def _should_capture(self, url: str) -> bool:
         """Filter to only capture relevant API-like requests."""
@@ -273,6 +297,7 @@ class TrafficCapture:
             # appear here; event streams are removed once recognised.
             in_flight: dict[str, float] = {}
             last_start = [time.monotonic()]
+            self._in_flight, self._last_start = in_flight, last_start  # for wait_quiet
 
             def on_request_will_be_sent(params: dict) -> None:
                 req = params.get("request", {})
@@ -482,24 +507,7 @@ class TrafficCapture:
                     if fixed_wait is not None:
                         shortest = longest = fixed_wait
                     started = time.monotonic()
-                    while True:
-                        now = time.monotonic()
-                        if (
-                            now - started >= shortest
-                            and now - last_start[0] >= wait.quiet_seconds
-                            and all(
-                                now - began >= wait.long_request_seconds
-                                for began in in_flight.values()
-                            )
-                        ):
-                            visit.wait_stopped = "quiet"
-                            break
-                        if now - started >= longest:
-                            visit.wait_stopped = "max"
-                            break
-                        await page.wait_for_timeout(
-                            min(QUIET_POLL_MS, max(1.0, (longest - (now - started)) * 1000))
-                        )
+                    visit.wait_stopped = await self.wait_quiet(page, shortest, longest)
                     if fixed_wait is not None:
                         visit.wait_stopped = "fixed"
                     visit.waited_seconds = round(time.monotonic() - started, 2)

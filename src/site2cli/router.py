@@ -416,7 +416,12 @@ def _write_evidence(result: dict) -> dict:
     """What a finished replay of steps that may write is evidence of, under the
     ``outcome`` and ``submitted`` keys a captured form action answers with."""
     saw = [f"{s['saw']} ({s['status']})" for s in result.get("results") or [] if s.get("saw")]
-    if saw:
+    if result.get("nothing_sent"):
+        evidence = (
+            "The record already had the requested values, so its save was not clicked and"
+            " nothing was sent."
+        )
+    elif saw:
         evidence = (
             "Success means the save request recorded for these steps was sent and answered: "
             f"{'; '.join(saw)}. The saved values were not read back."

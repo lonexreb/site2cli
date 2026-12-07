@@ -176,9 +176,28 @@ class WorkflowPlayer:
                 except Exception:
                     pass
 
+            # A may-write workflow whose value steps all found the record as asked
+            # does not click its save (issue #127): a save rewrites the record.
+            # ponytail: judged over every value step of the run so far, not per
+            # form; a `select` counts as a change, its value is not compared.
+            changed: list[bool] = []
+            clicked = skipped = False
             for i, step in enumerate(workflow.steps):
+                confirmed = step.action == "click" and bool(step.may_write or step.expect)
+                if confirmed and workflow.may_write and not cached and changed and not any(changed):
+                    skipped = True
+                    results.append({
+                        "step": i,
+                        "action": step.action,
+                        "success": True,
+                        "skipped": "no value step changed anything, so this was not clicked",
+                    })
+                    continue
                 try:
                     result = await self._execute_step(page, step, params, lenient=cached)
+                    clicked = clicked or confirmed
+                    if step.action in ("check", "fill", "select"):
+                        changed.append(result.get("changed", True))
                     results.append({"step": i, "action": step.action, "success": True, **result})
                 except Exception as e:
                     results.append({
@@ -198,6 +217,8 @@ class WorkflowPlayer:
                 pass
 
             outcome: dict = {}
+            if skipped and not clicked and len(results) == len(workflow.steps):
+                outcome = {"nothing_sent": True}
             if cached:
                 outcome = await self._check_cached(page, workflow, params, results)
             elif (
@@ -361,9 +382,18 @@ class WorkflowPlayer:
             return {}
 
         elif step.action == "fill":
-            _, held = await fill_exactly(page, page.locator(step.selector or ""), value or "", 5000)
+            box = page.locator(step.selector or "")
+            try:
+                was = await box.input_value(timeout=5000)
+            except Exception:
+                was = None  # no value to read (a contenteditable): counted as a change
+            _, held = await fill_exactly(page, box, value or "", 5000)
             # The value itself is not repeated here: it may be one the page masks.
-            return {"filled": value, **({"differs": True} if held != (value or "") else {})}
+            return {
+                "filled": value,
+                "changed": was != (value or ""),
+                **({"differs": True} if held != (value or "") else {}),
+            }
 
         elif step.action == "select":
             await page.select_option(step.selector or "", value or "", timeout=5000)
@@ -428,7 +458,7 @@ class WorkflowPlayer:
                 request.method == method
                 and url.netloc == site
                 and wanted.fullmatch(unquote(url.path)) is not None
-                and (method == "POST" or request.is_navigation_request())
+                and (method != "GET" or request.is_navigation_request())
             )
             if found:
                 commits[:] = [0]
@@ -460,6 +490,19 @@ class WorkflowPlayer:
         status = response.status if response else None
         if status is None or status >= 400:
             raise RuntimeError(f"{method} {urlsplit(request.url).path} was answered with {status}")
+        if request.resource_type in ("fetch", "xhr"):
+            # A script's save answers in JSON: a 2xx with an error flag is a refusal.
+            from site2cli.content.captured_forms import json_error
+
+            try:
+                said = json_error(await response.text())
+            except Exception:
+                said = None  # no body to read: the status is all there is
+            if said:
+                raise RuntimeError(
+                    f"{method} {urlsplit(request.url).path} was answered with {status} and an"
+                    f" error: {said}"
+                )
         try:
             await self._settle(page, lenient)
         except Exception:

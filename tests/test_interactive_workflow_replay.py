@@ -93,6 +93,24 @@ BOTH = """<html><head><title>Both</title></head><body>
   body: new URLSearchParams({a: '1'})})">Send</button>
 <script>fetch('/api/attributes');</script></body></html>"""
 
+# A Save that sends JSON by fetch (issue #127); an empty title is never sent.
+ITEM = """<html><head><title>Item</title></head><body>
+<input name="title" aria-label="Title" value="%s"><button id="save" type="button">Save</button>
+<script>fetch('/api/attributes');
+document.getElementById('save').onclick = () => {
+  const title = document.querySelector('input').value;
+  if (title) fetch('/admin/item/save/id/%s', {method: 'PUT',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title})});
+};
+</script></body></html>"""
+
+# A Save whose form is posted 2 s after the click.
+SLOW = """<html><head><title>Slow</title></head><body>
+<form method="post" action="/slow/save/id/7/"><input name="note" aria-label="Note" value="a">
+</form><button type="button"
+  onclick="setTimeout(() => document.forms[0].submit(), 2000)">Save</button>
+<script>fetch('/api/attributes');</script></body></html>"""
+
 # Two boxes share a name and have generated ids; the third has nothing a replay could use.
 TWINS = """<html><body>
 <input id="A1B2C3" name="qty" aria-label="First quantity">
@@ -108,6 +126,8 @@ class _Shop(BaseHTTPRequestHandler):
     validations: list[str] = []
     pause = 100  # ms between the answered check and the form POST
     keyed = False  # the form's action ends in a key that is new on every load
+    items: dict[str, str] = {}
+    put_answer: tuple[int, str] = (200, "{}")
 
     def _send(self, body: str, kind: str = "text/html") -> None:
         data = body.encode()
@@ -125,6 +145,10 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(json.dumps({"attributes": [{"code": "price"}]}), "application/json")
         elif self.path == "/both":
             self._send(BOTH)
+        elif self.path.startswith("/admin/item/edit/id/"):
+            self._send(ITEM % (self.items[parts[5]], parts[5]))
+        elif self.path.startswith("/slow/"):
+            self._send(SLOW)
         elif self.path.startswith("/late/"):
             self._send(LATE % (LATE_CLICK if parts[2] == "id" else ""))
         elif self.path.startswith("/admin/rule/edit/id/"):
@@ -144,6 +168,10 @@ class _Shop(BaseHTTPRequestHandler):
         if self.path == "/both/save":
             type(self).saves.append("both")
             self._send("{}", "text/json")
+            return
+        if parts[1] == "slow":
+            type(self).saves.append("slow")
+            self._send("<html><body>Saved</body></html>")
             return
         if parts[3] == "validate":
             type(self).validations.append(parts[5])
@@ -166,6 +194,19 @@ class _Shop(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_PUT(self) -> None:  # noqa: N802
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        status, answer = type(self).put_answer
+        if status == 200 and "error" not in answer:
+            self.items[self.path.split("/")[-1]] = json.loads(body)["title"]
+        type(self).saves.append("put")
+        data = answer.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def log_message(self, *args: object) -> None:
         pass
 
@@ -178,6 +219,7 @@ def base_url() -> Iterator[str]:
     }
     _Shop.rules = {"3": False, "4": True, "5": False}
     _Shop.saves, _Shop.validations, _Shop.pause, _Shop.keyed = [], [], 100, False
+    _Shop.items, _Shop.put_answer = {"7": "Old", "8": "Other"}, (200, "{}")
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Shop)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -616,12 +658,14 @@ def test_switch_is_saved_as_a_state_and_a_replay_does_not_flip_one_already_there
             router.execute(site_key(base_url), "enable_rule", params, confirm_submit=True)
         )
 
-    # Rule 4 is already on: its switch is left alone, and the save keeps it on.
+    # Rule 4 is already on: its switch is left alone, and Save is not clicked.
     kept = run(id="4", active="true")
     assert kept["results"][1] == {
         "step": 1, "action": "check", "success": True, "checked": True, "changed": False,
     }, kept
-    assert _Shop.rules == {"3": True, "4": True, "5": False} and _Shop.saves[-1] == "4"
+    assert _Shop.rules == {"3": True, "4": True, "5": False} and _Shop.saves == ["3"]
+    assert (kept["outcome"], kept["submitted"]) == ("success", False), kept
+    assert "already had the requested values" in kept["evidence"]
     # Rule 5 is off: toggled, through the label as in the session, and saved.
     assert run(id="5", active="on")["results"][1]["changed"] is True
     assert _Shop.rules["5"] is True
@@ -630,3 +674,125 @@ def test_switch_is_saved_as_a_state_and_a_replay_does_not_flip_one_already_there
 
     _no_browser(monkeypatch)
     assert "Give true or false for: active" in run(id="4", active="maybe")["error"]
+
+
+# --- issue #127 leftovers ---------------------------------------------------------
+
+
+def _two_values(base_url: str) -> str:
+    """`set_price` with a second value step: the name is filled before the price."""
+    site = _saved_by_hand(base_url)
+    workflow = load_workflow(get_config().workflows_dir / "wf-set-price.json")
+    name = WorkflowStep(
+        action="fill", selector='input[name="product[name]"]', value="{name}", parameterized=True
+    )
+    workflow.steps.insert(1, name)
+    workflow.parameters.append(ParameterInfo(name="name", location="body", required=True))
+    save_workflow(workflow, get_config().workflows_dir)
+    return site
+
+
+def test_run_that_changes_no_value_does_not_click_save(base_url: str, chromium: None) -> None:
+    site = _two_values(base_url)
+    same = _run(site, {"id": "872", "name": "Yoga Pant", "price": "45.00"}, confirm_submit=True)
+    # Not even the page's own check before the save was sent.
+    assert _Shop.saves == [] and _Shop.validations == [], same
+    assert (same["outcome"], same["submitted"]) == ("success", False), same
+    assert "already had the requested values" in same["evidence"]
+    assert "nothing was sent" in same["evidence"]
+    assert [r.get("changed") for r in same["results"][1:3]] == [False, False]
+    assert same["results"][3]["skipped"] and same["steps_executed"] == 4
+
+
+def test_run_that_changes_one_of_two_values_still_saves(base_url: str, chromium: None) -> None:
+    site = _two_values(base_url)
+    one = _run(site, {"id": "872", "name": "Yoga Pant", "price": "46.00"}, confirm_submit=True)
+    assert _Shop.saves == ["872"] and _Shop.products["872"]["price"] == "46.00", one
+    assert (one["outcome"], one["submitted"]) == ("success", True), one
+    assert [r.get("changed") for r in one["results"][1:3]] == [False, True]
+
+
+def _rename(base_url: str, data_dir: Path) -> tuple[RecordedWorkflow, str]:
+    """A person retitles item 7; its Save PUTs JSON by fetch."""
+    script = data_dir / "commands.txt"
+    # [1] Title, [2] Save. Then the workflow's name, and: save it.
+    script.write_text("fill 1 New\n2\ny\ndone\nrename\ny\n")
+    url = f"{base_url}/admin/item/edit/id/7/"
+    done = CliRunner().invoke(
+        app, ["discover", url, "--interactive", "--commands", str(script), "--no-enhance"]
+    )
+    assert done.exit_code == 0 and _Shop.items["7"] == "New", done.output
+    return load_workflow(next(get_config().workflows_dir.glob("*.json"))), done.output
+
+
+def _renamed(base_url: str, title: str) -> dict:
+    router = Router(_registry())
+    params = {"id": "8", "title": title}
+    return asyncio.run(router.execute(site_key(base_url), "rename", params, confirm_submit=True))
+
+
+def test_save_sent_as_json_is_expected_and_awaited(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    workflow, out = _rename(base_url, data_dir)
+    assert workflow.steps[-1].expect == "PUT /admin/item/save/id/{id}", out
+    assert "A replay fails unless it sees: PUT /admin/item/save/id/{id}" in " ".join(out.split())
+
+    result = _renamed(base_url, "Newer")
+    assert (result["outcome"], result["submitted"]) == ("success", True), result
+    assert result["results"][-1]["saw"] == "PUT /admin/item/save/id/8"
+    assert _Shop.items == {"7": "New", "8": "Newer"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "title", "said"),
+    [
+        ((422, "{}"), "Newer", "answered with 422"),
+        ((200, '{"error": true, "message": "Title taken"}'), "Newer", "Title taken"),
+        ((200, "{}"), "", "was not followed"),  # the page sends nothing for an empty title
+    ],
+)
+def test_json_save_that_is_refused_or_never_sent_fails(
+    base_url: str,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chromium: None,
+    answer: tuple[int, str],
+    title: str,
+    said: str,
+) -> None:
+    workflow, out = _rename(base_url, data_dir)
+    assert workflow.steps[-1].expect, out
+    _Shop.put_answer = answer
+    monkeypatch.setattr(cached_workflow, "SAVE_WAIT_MS", 2000)
+    result = _renamed(base_url, title)
+    assert result["outcome"] == "failed" and result["requires_review"] is True, result
+    assert said in result["error"] and _Shop.items["8"] == "Other"
+    assert "PUT /admin/item/save/id/8" in result["error"]
+
+
+def test_save_that_starts_after_done_is_waited_for(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    script = data_dir / "commands.txt"
+    # [1] Note, [2] Save: the form is posted 2 s after the click, `done` comes at
+    # once. Then: no write action; the workflow's name; save it.
+    script.write_text("2\ny\ndone\nn\nslow_save\ny\n")
+    done = CliRunner().invoke(
+        app,
+        ["discover", f"{base_url}/slow/edit/id/7/", "--interactive", "--commands", str(script),
+         "--no-enhance"],
+    )
+    flat = " ".join(done.output.split())
+    assert done.exit_code == 0 and _Shop.saves == ["slow"], done.output
+    assert "Register the captured form POST /slow/save/id/7/" in flat, done.output
+    assert "waited for the page to become quiet" in flat
+    workflow = load_workflow(next(get_config().workflows_dir.glob("*.json")))
+    assert workflow.steps[-1].expect == "POST /slow/save/id/{id}/", done.output
+
+
+def test_done_does_not_wait_when_the_confirmed_click_showed_its_effect(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    _, out = _record(base_url, data_dir)
+    assert "waited for the page to become quiet" not in " ".join(out.split())
