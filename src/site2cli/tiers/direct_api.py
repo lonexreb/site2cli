@@ -302,8 +302,12 @@ class DirectAPIExecutor:
         if unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
             return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
-        if captured and argument_error(captured, endpoint.parameters, params):
-            return _invalid_arguments(argument_error(captured, endpoint.parameters, params))
+        if captured:
+            # A literal id of a single capture, unless the caller gave another.
+            params = {**(captured.get("defaults") or {}), **params}
+            error = argument_error(captured, endpoint.parameters, params)
+            if error:
+                return _invalid_arguments(error)
         fields = {
             p.name: params[p.name]
             for p in endpoint.parameters
@@ -384,6 +388,9 @@ class DirectAPIExecutor:
             request: dict = {"headers": {k: v for k, v in extra.items() if k.lower() not in given}}
             if method == "GET":
                 target = urlsplit(target)._replace(query=urlencode(pairs)).geturl()
+            elif captured and captured.get("enctype") == "multipart":
+                # Text parts only; httpx writes the boundary and the Content-Type.
+                request["files"] = [(name, (None, value)) for name, value in pairs]
             else:
                 request["content"] = urlencode(pairs).encode()
                 request["headers"]["Content-Type"] = "application/x-www-form-urlencoded"

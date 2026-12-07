@@ -32,7 +32,15 @@ from site2cli.browser.a11y import (
     locator_for_node,
 )
 from site2cli.config import get_config
-from site2cli.content.captured_forms import FormPost, _relative, build, group_posts, hidden_inputs
+from site2cli.content.captured_forms import (
+    FormPost,
+    _relative,
+    build,
+    group_posts,
+    hidden_inputs,
+    literal_ids,
+    parse_multipart,
+)
 from site2cli.content.tables import _PASSWORD_FIELD
 from site2cli.discovery.spec_generator import make_unique_operation_ids
 from site2cli.har import _SECRET_NAME
@@ -72,8 +80,8 @@ class InteractiveSession:
     trace: StepTrace = field(default_factory=StepTrace)
     typed_secrets: set[str] = field(default_factory=set)
     final_path: str | None = None
-    form_posts: list[FormPost] = field(default_factory=list)  # urlencoded form POSTs seen
-    _multipart: list[str] = field(default_factory=list)  # paths of multipart ones
+    form_posts: list[FormPost] = field(default_factory=list)  # form POSTs of text fields seen
+    _multipart: list[str] = field(default_factory=list)  # paths of those with a file part
     _posts_reported: int = 0
     _before: str = ""  # the page the current step was performed on
     _password_names: set[str] = field(default_factory=set)
@@ -177,18 +185,30 @@ class InteractiveSession:
                 return
             if site_key(request.url) != site_key(self.start_url):
                 return
-            kind = (request.headers.get("content-type") or "").lower()
-            if "multipart" in kind:
-                self._multipart.append(urlsplit(request.url).path)
-            elif "x-www-form-urlencoded" in kind:
-                self.form_posts.append(
-                    FormPost(
-                        page=self._before,
-                        url=request.url,
-                        pairs=parse_qsl(request.post_data or "", keep_blank_values=True),
-                        password_names=set(self._password_names),
-                    )
+            kind = request.headers.get("content-type") or ""
+            multipart = "multipart" in kind.lower()
+            if multipart:
+                try:
+                    body = request.post_data
+                except Exception:  # a binary body is not text
+                    body = None
+                pairs = parse_multipart(kind, body)
+                if pairs is None:
+                    self._multipart.append(urlsplit(request.url).path)
+                    return
+            elif "x-www-form-urlencoded" in kind.lower():
+                pairs = parse_qsl(request.post_data or "", keep_blank_values=True)
+            else:
+                return
+            self.form_posts.append(
+                FormPost(
+                    page=self._before,
+                    url=request.url,
+                    pairs=pairs,
+                    password_names=set(self._password_names),
+                    multipart=multipart,
                 )
+            )
         except Exception:
             self.trace.problems.append("a form POST could not be read")
 
@@ -307,13 +327,14 @@ class InteractiveSession:
         for post in self.form_posts[self._posts_reported :]:
             self._say(
                 f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"
-                f" ({len(post.pairs)} fields): offered as a write action at 'done'"
+                f" ({len(post.pairs)} fields{', multipart' * post.multipart}):"
+                " offered as a write action at 'done'"
             )
         self._posts_reported = len(self.form_posts)
         for path in self._multipart:
             self._say(
-                f"  [yellow]Form POST {escape(path)} is multipart (file upload):[/yellow]"
-                " it cannot be registered as a write action; only urlencoded forms are replayed."
+                f"  [yellow]Form POST {escape(path)} carries a file upload:[/yellow]"
+                " it cannot be registered as a write action; only text fields are replayed."
             )
         self._multipart.clear()
         if site_key(page.url) != site_key(self.start_url):
@@ -461,9 +482,20 @@ def offer_workflow(session: InteractiveSession, registry: SiteRegistry, domain: 
 
 
 async def register_form_post(
-    registry: SiteRegistry, domain: str, base_url: str, posts: list[FormPost], secrets: set[str]
+    registry: SiteRegistry,
+    domain: str,
+    base_url: str,
+    posts: list[FormPost],
+    secrets: set[str],
+    *,
+    confirm: Callable[[str], bool] | None = None,
 ) -> tuple[SiteAction | None, str]:
     """Register one captured step (one or two posts of it) as a write action.
+
+    The action is named after the POST's target path, so two buttons of one
+    page (save, delete) are two actions. An action that already submits to a
+    different target under the same path (another query string) is replaced
+    only when ``confirm`` says so.
 
     The form's page is fetched once over HTTP, the way a run will read it (a
     GET; nothing is submitted), to learn which posted fields it holds as hidden
@@ -498,7 +530,7 @@ async def register_form_post(
     captured, parameters, error = build(posts, hidden_inputs(html), secrets)
     if error:
         return None, f"Not registered: {error}."
-    path = captured["page"].split("?")[0]
+    path = captured["target"].split("?")[0]
     spec = {
         "select": "",
         "fields": [f["name"] for f in captured["fields"] if f.get("from") != "page"],
@@ -524,7 +556,18 @@ async def register_form_post(
         # ponytail: one write action per page; a static --form-submit action or an
         # API endpoint on the same path is not replaced. Upgrade: a kind suffix.
         return None, f"Not registered: POST {path} is already registered as '{here[0].name}'"
+    replaced = ""
     if existing is not None:
+        old = existing.endpoint.html_form_submit["captured"]["target"]
+        if old != captured["target"]:
+            if confirm is None or not confirm(
+                f"Action '{existing.name}' already submits to {old}. Replace it with the form"
+                f" POST to {captured['target']}? [y/N] "
+            ):
+                return None, (
+                    f"Not registered: action '{existing.name}', which submits to {old}, was kept."
+                )
+            replaced = f"; it replaced the action that submitted to {old}"
         action = existing.model_copy(update={"endpoint": endpoint})
     else:
         known = [a.endpoint for a in site.actions if a.endpoint]
@@ -534,7 +577,8 @@ async def register_form_post(
         action = SiteAction(
             name=name,
             description=(
-                f"Submits the form captured at {path} (POST; a write: runs only with --submit)"
+                f"Submits the form captured on {captured['page']} to {path}"
+                " (POST; a write: runs only with --submit)"
             ),
             tier=Tier.API,
             endpoint=endpoint,
@@ -543,18 +587,20 @@ async def register_form_post(
     registry.add_site(site.model_copy(update={"actions": [*others, action]}))
     # ponytail: ids become arguments only from two captures in one session; a
     # capture in a later session replaces the action instead of merging into it.
-    if captured["captures"] == 2:
+    if captured.get("defaults") or not captured["params"]:
+        # A delete or cancel captured once has already happened: say so plainly.
         note = (
-            f"captured for 2 records: {', '.join(captured['params']) or 'no id'} differed and"
-            " became required arguments"
+            "captured once: the step already ran on this record during the capture, and the"
+            " action repeats it for the same record only, which may no longer exist."
+            f" Literal ids: {literal_ids(captured)}. Perform the same step on a second record"
+            " in one session to turn every id into an argument"
         )
     else:
         note = (
-            "captured once: ids in the URL and in field names stay literal, so it writes to"
-            " this record only. Perform the same step on a second record in one session to"
-            " turn them into arguments"
+            f"captured for 2 records: {', '.join(captured['params'])} differed and"
+            " became required arguments"
         )
-    return action, note
+    return action, note + replaced
 
 
 async def offer_form_actions(
@@ -572,7 +618,15 @@ async def offer_form_actions(
         if (answer or "").strip().lower() not in ("y", "yes"):
             session._say("Not registered.")
             continue
-        action, note = await register_form_post(registry, domain, base_url, posts, secrets)
+        action, note = await register_form_post(
+            registry,
+            domain,
+            base_url,
+            posts,
+            secrets,
+            confirm=lambda question: (session.read_answer(question) or "").strip().lower()
+            in ("y", "yes"),
+        )
         if action is None:
             session._say(f"[yellow]{escape(note)}[/yellow]")
             continue

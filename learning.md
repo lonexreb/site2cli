@@ -233,10 +233,21 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   page on every run, on the same client, so its cookie goes with it. Ids stay literal after one
   capture; the same step on a second record in the same session turns every differing path
   segment and number in a field name into an argument (the same pair of values is the same
-  argument). Limits: only a navigating POST (not fetch/XHR), no multipart, no typed password,
+  argument). Limits: only a navigating POST (not fetch/XHR), no file upload, no typed password,
   a token kept only in a script variable or `<meta>` is not found, a page with a password input
   is taken for a login page, and a per-session key in the URL path is stored as captured.
-  Tested on a local fixture only, never on the admin site that raised the issue.
+  The first run on a real Magento admin showed three things the fixture had not. (1) Its CMS
+  page and product save forms post `multipart/form-data` with text fields only, so "multipart
+  means upload" refused the forms that mattered most: a multipart body of text parts is now
+  kept and sent as multipart; only a file part is refused (an empty file input still posts
+  one). (2) One page has several writes (Save Review, Delete Review); naming the action after
+  the page made the second silently replace the first. Actions are named after the POST's
+  target path, and replacing one whose target differs asks first. (3) Capturing a delete or
+  cancel performs it, and with one capture the id is literal, so the action could only repeat
+  the step on a record that no longer existed while the server still answered success. The
+  registration now says so and names the literal ids, and a path id of a single capture is an
+  optional argument defaulting to the captured id. These fixes were tested on the local
+  fixture; they have not been re-run on that admin.
 
 ## Process notes
 

@@ -14,6 +14,8 @@ request.
 
 from __future__ import annotations
 
+import email
+import email.policy
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -32,12 +34,34 @@ _SLOT = re.compile(r"\{([^{}]+)\}")
 
 @dataclass
 class FormPost:
-    """One urlencoded form POST a page made, and the page it was made from."""
+    """One form POST a page made (text fields only), and the page it was made from."""
 
     page: str
     url: str
     pairs: list[tuple[str, str]]
     password_names: set[str] = field(default_factory=set)  # type=password inputs on the page
+    multipart: bool = False  # sent as multipart/form-data rather than urlencoded
+
+
+def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
+    """The fields of a multipart form body, or ``None`` when it cannot be
+    replayed: a part is a file, or the browser gave no readable body."""
+    # ponytail: a file input left empty still posts a part with filename="", so a
+    # form that has one is refused even when no file was chosen. Upgrade: replay
+    # an empty file part as the browser sends it.
+    if body is None:
+        return None
+    head = f"Content-Type: {content_type}\r\n\r\n".encode()
+    message = email.message_from_bytes(head + body.encode(), policy=email.policy.HTTP)
+    if not message.is_multipart():
+        return None
+    pairs: list[tuple[str, str]] = []
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if name is None or part.get_param("filename", header="content-disposition") is not None:
+            return None
+        pairs.append((str(name), (part.get_payload(decode=True) or b"").decode("utf-8", "replace")))
+    return pairs
 
 
 def _relative(url: str) -> str:
@@ -52,6 +76,7 @@ def _shape(post: FormPost) -> tuple:
         page.query,
         _normalize_path(target.path),
         target.query,
+        post.multipart,
         tuple(_NUMBER.sub("0", name) for name, _ in post.pairs),
     )
 
@@ -98,8 +123,11 @@ def build(
     With two, every part of the page path, the target path and the field names
     that differs between them becomes a parameter; the same pair of values is
     the same parameter wherever it appears. A field whose value differs and is
-    no such pair is a required argument, and no value is kept for it. With one
-    capture everything stays literal.
+    no such pair is a required argument, and no value is kept for it.
+
+    With one capture everything stays literal, with one way out: each id in the
+    page or target path is an optional argument whose default is the captured
+    id (``defaults``), so the step can be pointed at another record by hand.
 
     ``hidden`` are the hidden inputs of the page as fetched over HTTP now: a
     posted field among them is per-session, so only its name is stored.
@@ -109,6 +137,9 @@ def build(
     # ponytail: a third capture of the step is not read, and a typed password
     # cannot be supplied later. Upgrade: an argument read from the keyring.
     first, second = posts[0], posts[min(1, len(posts) - 1)]
+    # ponytail: with one capture only path ids can be given; a number inside a
+    # field name stays fixed. Upgrade: capture the step for a second record.
+    single = (first.page, first.url) == (second.page, second.url)
     named: dict[tuple[str, str], str] = {}
     examples: dict[str, str] = {}
     taken = {name for name, _ in first.pairs}
@@ -127,15 +158,18 @@ def build(
             examples[name] = pair[0]
         return "{" + named[pair] + "}"
 
-    def template(a: str, b: str, split: re.Pattern[str]) -> str:
+    def template(a: str, b: str, split: re.Pattern[str], ids: bool = False) -> str:
         parts = split.split(a)
         return "".join(
-            x if x == y else parameter((x, y), "".join(parts[:i]))
+            parameter((x, y), "".join(parts[:i]))
+            if x != y or (ids and single and _normalize_path(f"/{x}") == "/{id}")
+            else x
             for i, (x, y) in enumerate(zip(parts, split.split(b)))
         )
 
-    page = template(urlsplit(first.page).path, urlsplit(second.page).path, _SLASH)
-    target = template(urlsplit(first.url).path, urlsplit(second.url).path, _SLASH)
+    page = template(urlsplit(first.page).path, urlsplit(second.page).path, _SLASH, ids=True)
+    target = template(urlsplit(first.url).path, urlsplit(second.url).path, _SLASH, ids=True)
+    defaults = {name: pair[0] for pair, name in named.items() if pair[0] == pair[1]}
     names = [template(a, b, _NUMBER) for (a, _), (b, _) in zip(first.pairs, second.pairs)]
     secrets = [s for s in secrets if s]
     fields: list[dict] = []
@@ -175,11 +209,15 @@ def build(
         "captures": len(posts[:2]),
         "fields": fields,
     }
+    if defaults:
+        captured["defaults"] = defaults
+    if first.multipart:
+        captured["enctype"] = "multipart"
     parameters = [
         ParameterInfo(
             name=name,
-            location="path" if "{" + name + "}" in page else "body",
-            required=True,
+            location="path" if "{" + name + "}" in page + target else "body",
+            required=name not in defaults,
             example=examples[name],
         )
         for name in named.values()
@@ -193,6 +231,22 @@ def build(
         for n in once
     ]
     return captured, parameters, ""
+
+
+def literal_ids(captured: dict) -> str:
+    """The ids a one-capture action holds literally, for the note at registration."""
+    defaults = captured.get("defaults") or {}
+    parts = [
+        f"{name}={value} in the URL (pass {name}=<id> to run on another record)"
+        for name, value in defaults.items()
+    ]
+    names = [f["name"] for f in captured["fields"] if _NUMBER.search(f["name"])]
+    if names:
+        parts.append(f"fixed in field name(s) {', '.join(names)}")
+    same = [f["name"] for f in captured["fields"] if f.get("value") in defaults.values()]
+    if same:
+        parts.append(f"field(s) {', '.join(same)} hold the URL's id and must be passed with it")
+    return "; ".join(parts) or "none found"
 
 
 def argument_error(captured: dict, parameters: list[ParameterInfo], params: dict) -> str:
