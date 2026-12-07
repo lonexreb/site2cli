@@ -19,7 +19,7 @@ import json
 import re
 import threading
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urljoin, urlsplit
@@ -173,6 +173,9 @@ class InteractiveSession:
     read_secret: Callable[[str], str | None] | None = None  # hidden prompt on a terminal
     trace: StepTrace = field(default_factory=StepTrace)
     typed_secrets: set[str] = field(default_factory=set)
+    # Of those, values typed into a box that could not be inspected (issue #148):
+    # hidden and never stored like a secret, but no proof that any field is one.
+    uninspected: set[str] = field(default_factory=set)
     final_path: str | None = None
     form_posts: list[FormPost] = field(default_factory=list)  # form POSTs of text fields seen
     _multipart: list[str] = field(default_factory=list)  # paths of those with a file part
@@ -601,10 +604,20 @@ class InteractiveSession:
         if not text:
             self._say(HELP)
             return
+        if info is None and text not in self.typed_secrets:
+            self.uninspected.add(text)
+        elif info is not None and secret:
+            self.uninspected.discard(text)  # typed into a known password box as well
         if secret:
             self.typed_secrets.add(text)
         if self.scripted and verb == "fill":
             self._say(escape(f"site2cli> fill {number} {MASK if secret else text}"))
+        if info is None:
+            self._say(
+                f"[yellow]{escape(_label(node))} could not be inspected because the page was"
+                " changing, so it is not known whether it is a password box: what was typed is"
+                " not shown and not saved.[/yellow]"
+            )
         told: list[str] = []
 
         async def fill(value: str, timeout: int) -> None:
@@ -1266,6 +1279,7 @@ async def register_form_post(
     secrets: set[str],
     *,
     confirm: Callable[[str], bool] | None = None,
+    uninspected: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[SiteAction | None, str]:
     """Register one captured step (one or more posts of it) as a write action.
 
@@ -1280,8 +1294,14 @@ async def register_form_post(
     for that, being what the submitted form held, and is all there is when the
     page no longer serves the form after the step (issue #127). Returns the
     action and a note, or ``None`` and why not.
+
+    ``uninspected`` are values typed into a box that could not be inspected
+    (issue #148). A field is refused for its own name or type, never for
+    posting one: it becomes a required argument and the value is not kept.
     """
     from site2cli.tiers.direct_api import _origin
+
+    uninspected = {s for s in uninspected if s} - secrets  # a known secret stays one
 
     for post in posts:
         for url in (post.page, post.url):
@@ -1317,7 +1337,7 @@ async def register_form_post(
         )
     held = hidden_inputs(html if before is None else before, posts[0].url, posts[0].page)
     meta_fields, meta_headers = meta_sources(posts, html)
-    captured, parameters, error = build(posts, held, secrets, meta_fields)
+    captured, parameters, error = build(posts, held, secrets, meta_fields, uninspected)
     if error:
         return None, f"Not registered: {error}."
     if meta_headers:
@@ -1341,6 +1361,14 @@ async def register_form_post(
     )
     if any(secret and secret in endpoint.model_dump_json() for secret in secrets):
         return None, "Not registered: the request carries a value typed or stored as a secret."
+    if any(value in endpoint.model_dump_json() for value in uninspected):
+        # ponytail: a plain substring test, so a short value ("9") also matches an
+        # id in the path. Upgrade: compare path segments and field names whole.
+        return None, (
+            "Not registered: a value typed while the page was changing could not be inspected,"
+            " and the request carries it where it cannot be left out (its path, a field name"
+            " or a field posted more than once)."
+        )
     here = [
         a
         for a in site.actions
@@ -1421,7 +1449,12 @@ async def register_form_post(
             + ", ".join(name for _, name in captured["empty_files"])
         )
     note += _meta_note(posts, captured, meta_fields)
-    return action, note + _edits_note(posts, captured) + _changes_note(posts, html) + replaced
+    unseen = {
+        name for post in posts for name, value in post.pairs if any(s in value for s in uninspected)
+    }
+    return action, (
+        note + _edits_note(posts, captured) + _changes_note(posts, html, unseen) + replaced
+    )
 
 
 def _meta_note(posts: list[FormPost], captured: dict, matched: dict[str, str]) -> str:
@@ -1462,9 +1495,18 @@ def _edits_note(posts: list[FormPost], captured: dict) -> str:
     """Which posted values were the capture session's own edits (issue #127):
     they are no defaults of the action. Also what could not be told."""
     posted = {name: value for post in reversed(posts) for name, value in post.pairs}
-    required = [f["name"] for f in captured["fields"] if f.get("edited")]
+    unseen = [f["name"] for f in captured["fields"] if f.get("uninspected")]
+    required = [
+        f["name"] for f in captured["fields"] if f.get("edited") and f["name"] not in unseen
+    ]
     kept = sorted(multi_select_edits(posts))
     note = ""
+    if unseen:
+        note += (
+            ". Field(s) that carried a value typed while the page was changing:"
+            f" {', '.join(unseen)}. The box it was typed into could not be inspected, so the"
+            " value is not kept: they are required arguments and must be passed on every run"
+        )
     if required:
         shown = [
             f"{name} (captured: {_short(posted[name])})" if name in posted else name
@@ -1506,13 +1548,18 @@ def _edits_note(posts: list[FormPost], captured: dict) -> str:
     return note
 
 
-def _changes_note(posts: list[FormPost], html: str) -> str:
+def _changes_note(posts: list[FormPost], html: str, unseen: Iterable[str] = ()) -> str:
     """What the captured step changed on its record, as far as it can be told
     (issue #133): a note only, never a reason not to register."""
     try:
         found, why = step_changes(posts)
     except Exception:
         found, why = {}, "the form's page from before the step could not be read as a form"
+    # A "changed" entry is "name (old -> new)": an uninspected value is not repeated.
+    found["changed"] = [
+        entry.split(" (")[0] if entry.split(" (")[0] in unseen else entry
+        for entry in found.get("changed", [])
+    ]
     cleared = found.get("cleared", [])
     cleared += [name for name in cleared_fields(posts, html) if name not in cleared]
     said = []
@@ -1546,7 +1593,7 @@ async def offer_form_actions(
 ) -> list[str]:
     """After `done`: offer each captured form POST as a write action. Returns the names."""
     names: list[str] = []
-    secrets = session.typed_secrets | session.trace.secrets
+    secrets = (session.typed_secrets - session.uninspected) | session.trace.secrets
     # Once more over the whole session: a POST may have arrived after the last report.
     checks = prechecks(session.form_posts)
     session.form_posts[:] = [p for i, p in enumerate(session.form_posts) if i not in checks]
@@ -1570,6 +1617,7 @@ async def offer_form_actions(
             base_url,
             posts,
             secrets,
+            uninspected=session.uninspected,
             confirm=lambda question: (session.read_answer(question) or "").strip().lower()
             in ("y", "yes"),
         )

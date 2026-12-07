@@ -533,7 +533,11 @@ def _review(base_url: str, review: int, target: str, multipart: bool = False):
 
 
 def _register(
-    base_url: str, *posts: object, secrets: frozenset[str] = frozenset(), confirm: object = None
+    base_url: str,
+    *posts: object,
+    secrets: frozenset[str] = frozenset(),
+    confirm: object = None,
+    **more: object,
 ):
     from site2cli.discovery.interactive import register_form_post
 
@@ -541,7 +545,7 @@ def _register(
     found = asyncio.run(
         register_form_post(
             _get_registry(), domain, base_url, list(posts), set(secrets),
-            **({"confirm": confirm} if confirm else {}),
+            **({"confirm": confirm} if confirm else {}), **more,
         )
     )
     _Shop.requests.clear()
@@ -1026,6 +1030,8 @@ def test_password_typed_into_a_script_built_form_is_not_saved_or_shown(
     )
     assert _Shop.posts[0]["fields"]["current"] == SECRET  # it was really typed and sent
     assert "Not registered" in out and "current" in out
+    assert "password or secret-named field" in " ".join(out.split())
+    assert "could not be inspected" not in out  # a confirmed password box, said as before
     assert SECRET not in out and SECRET not in _stored(data_dir)
     assert _get_registry().get_site(site_key(base_url)) is None
 
@@ -2626,3 +2632,75 @@ def test_edited_multi_select_of_merged_captures_is_named_as_it_was_posted(base_u
     assert action is not None, note
     assert "items[1561][tags][], items[1565][tags][] was edited, but a multi-select" in note
     assert "could not tell" not in note, note
+
+
+# --- issue #148: a fill whose element could not be inspected ---------------------
+
+TYPED = "62.10"
+
+
+def test_value_of_an_uninspected_fill_is_a_required_argument_and_is_kept_nowhere(
+    base_url: str, data_dir: Path, chromium: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # [1] Name  [2] Price  [3] Status  [4] Save. The inspection of the Price box is
+    # made to fail, as it does when the page is leaving while the fill is typed.
+    from site2cli.tiers.step_cache import StepTrace
+
+    inspect = StepTrace.inspect
+
+    async def failing(self: StepTrace, target: object, role: object = None) -> dict | None:
+        return None if role and role[1] == "Price" else await inspect(self, target, role)
+
+    monkeypatch.setattr(StepTrace, "inspect", failing)
+    code, out = _session(
+        f"{base_url}/goods/7/edit", data_dir, f"fill 2 {TYPED}", "4", "y", "done", "y"
+    )
+    assert code == 0, out
+    assert _Shop.posts[0]["fields"][PRICE] == TYPED  # it was really typed and sent
+    flat = " ".join(out.split())
+    assert "could not be inspected because the page was changing" in flat, out
+    assert "password or secret-named" not in flat and "Not registered" not in flat, out
+    assert f"typed while the page was changing: {PRICE}" in flat, out
+    assert TYPED not in out and TYPED not in _stored(data_dir)  # registry, workflows, traces
+
+    action = _action(base_url)
+    assert {"name": PRICE, "edited": True, "uninspected": True} in (
+        action.endpoint.html_form_submit["captured"]["fields"]
+    )
+    assert PRICE in [p.name for p in action.endpoint.parameters if p.required]
+    assert TYPED not in action.model_dump_json()
+
+    refused = _run(base_url, action.name, "--submit")
+    assert refused["invalid_arguments"] and PRICE in refused["error"], refused
+    assert len(_Shop.posts) == 1  # nothing was sent
+    result = _run(base_url, action.name, f"{PRICE}=5.00", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"][PRICE] == "5.00"
+
+
+def test_uninspected_value_is_judged_by_the_posted_field_not_called_a_password(
+    base_url: str, data_dir: Path
+) -> None:
+    seen = {"uninspected": {TYPED}}
+    # A plain field: registered, required, and the note neither blames a password
+    # field nor repeats the value.
+    action, note = _register(base_url, _post(base_url, 230, tracking=TYPED), **seen)
+    assert action is not None, note
+    assert "typed while the page was changing: tracking" in note and TYPED not in note
+    assert "tracking" in [p.name for p in action.endpoint.parameters if p.required]
+    assert TYPED not in _stored(data_dir)
+    # Its own name is secret-like, or the page showed it as a password box: as before.
+    boxed = _post(base_url, 231, note=TYPED)
+    boxed.password_names = {"note"}
+    for post in (_post(base_url, 231, api_token=TYPED), boxed):
+        action, why = _register(base_url, post, **seen)
+        assert action is None and "password or secret-named field" in why, why
+    # A value also typed into a confirmed password box stays a secret.
+    action, why = _register(base_url, _post(base_url, 232, tracking=TYPED), secrets={TYPED}, **seen)
+    assert action is None and "password or secret-named field" in why, why
+    # Where it cannot be left out (a path), the refusal says what is true.
+    moved = _post(base_url, 233)
+    moved.url += f"/{TYPED}"
+    action, why = _register(base_url, moved, **seen)
+    assert action is None and "could not be inspected" in why and "password" not in why, why
+    assert TYPED not in _stored(data_dir)

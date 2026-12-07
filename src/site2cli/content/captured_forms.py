@@ -566,6 +566,7 @@ def build(
     hidden: dict[str, list[str] | None],
     secrets: Iterable[str] = (),
     metas: dict[str, str] | None = None,
+    uninspected: Iterable[str] = (),
 ) -> tuple[dict, list[ParameterInfo], str]:
     """What an action stores for a captured step: ``(captured, parameters, error)``.
 
@@ -589,6 +590,9 @@ def build(
     is never an argument: a caller's old value must not replace the fresh one.
     ``secrets`` are values typed as secrets or stored as credentials. A secret
     field the page does not hold cannot be supplied at run time: an error.
+    ``uninspected`` are values typed into a box that could not be inspected
+    (issue #148): possibly secret, so never stored, but no evidence against the
+    field that posts one. It is a required argument with no value kept.
     ``metas`` (:func:`meta_sources`) are fields the page holds in a meta tag
     instead: stored as the field's and the meta tag's names, and no argument.
     """
@@ -637,6 +641,7 @@ def build(
     passwords = set().union(*(p.password_names for p in posts))
     marks = edited_fields(posts)
     secrets = [s for s in secrets if s]
+    uninspected = [s for s in uninspected if s]
     fields: list[dict] = []
     required: set[str] = set()
     # Names that are no argument: re-read from the page, or bound to a record id.
@@ -648,6 +653,7 @@ def build(
             or any(s in text for s in secrets for text in (*values, *raws))
         )
         repeated = names.count(name) > 1
+        unseen = not repeated and any(s in text for s in uninspected for text in values)
         from_page = raw in hidden
         if from_page and hidden[raw] is None:
             return {}, [], (
@@ -702,6 +708,11 @@ def build(
             # only when passed.
             # (So an edit of it leaves nothing behind either, and it stays optional.)
             fields.append({"name": name, "optional": True})
+        elif unseen:
+            # ponytail: a repeated name is no argument, so one that posts such a
+            # value keeps it and the caller refuses the action (the value is in it).
+            fields.append({"name": name, "edited": True, "uninspected": True})
+            required.add(name)
         elif marks.intersection(raws) and not repeated and not (
             len(set(values)) > 1 and values in named
         ):
