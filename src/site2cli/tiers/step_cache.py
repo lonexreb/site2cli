@@ -48,13 +48,23 @@ _ACTING_INPUT_TYPES = frozenset(
 )
 
 # Describes an element: what kind of control it is and which selectors find
-# exactly it. Selector order: id, name, test id, aria-label, then a short CSS
-# path (at most 4 levels below <body> or an ancestor with an id). An id with a
-# run of 4+ digits is treated as generated and skipped.
+# exactly it. Selector order: name, id, test id, aria-label, then a short CSS
+# path (at most 4 levels below <body> or an ancestor with an id). A candidate is
+# kept only when it matches that one element on the page as it is then; the
+# first kept one is the step's selector, and a step with none is not replayable.
+# A name comes before an id because a script-built form gives its inputs a new
+# id on every load (issue #138: "#F0O998T") and the name is what it posts.
+# An id counts as generated, and is skipped, when it has a run of 4+ digits, or
+# has an upper-case letter and a digit and none of the separators - _ : .
+# ("F0O998T", "GT05Y7G"; "save-button", "q", "Step_2" and "h1" are kept).
+# ponytail: a guess from one read of the page. A lower-case generated id
+# ("ember42x") passes, a hand-written "H1" does not. Upgrade: read the page a
+# second time and drop every id that differs.
 _DESCRIBE_JS = r"""
 const describe = (el) => {
   const q = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const stableId = (id) => !!id && !/\d{4,}/.test(id);
+  const stableId = (id) => !!id && !/\d{4,}/.test(id)
+    && !(/[A-Z]/.test(id) && /\d/.test(id) && !/[-_:.]/.test(id));
   const cands = [];
   const push = (kind, selector) => {
     try {
@@ -63,9 +73,9 @@ const describe = (el) => {
     } catch (e) {}
   };
   const tag = el.tagName.toLowerCase();
-  if (stableId(el.id)) push('id', '#' + CSS.escape(el.id));
   const name = el.getAttribute('name');
   if (name) push('name', `${tag}[name="${q(name)}"]`);
+  if (stableId(el.id)) push('id', '#' + CSS.escape(el.id));
   for (const a of ['data-testid', 'data-test', 'data-qa']) {
     const v = el.getAttribute(a);
     if (v) push('testid', `[${a}="${q(v)}"]`);
@@ -100,6 +110,7 @@ const describe = (el) => {
   return {
     tag: ctag,
     type,
+    field: el.getAttribute('name') || (stableId(el.id) ? el.id : ''),
     names: [ctl.getAttribute('name'), ctl.id, ctl.getAttribute('autocomplete')]
       .filter(Boolean).join(' '),
     in_form: !!form,
@@ -178,6 +189,8 @@ class StepTrace:
     extract: dict[str, str] = field(default_factory=dict)
     # Steps that submit a non-GET form: a write whatever the action's endpoint says.
     certain_writes: list[WorkflowStep] = field(default_factory=list)
+    # The name (or stable id) of the field each fill or check step set, by id(step).
+    fields: dict[int, str] = field(default_factory=dict)
 
     async def inspect(self, target: Any, role: tuple[str, str] | None = None) -> dict | None:
         """Describe a locator's element before it is acted on; None if it cannot be."""
@@ -219,7 +232,7 @@ class StepTrace:
         """
         text = None if value is None else str(value)
         may_write = False
-        if action in ("click", "fill", "select"):
+        if action in ("click", "check", "fill", "select"):
             if info is None:
                 self.problems.append(f"the element of a {action} step could not be inspected")
                 return
@@ -234,7 +247,7 @@ class StepTrace:
                 # The tag locator_for_node puts on an element lasts one page load.
                 self.problems.append("a step's selector only exists for one page load")
                 return
-            if action == "click":
+            if action in ("click", "check"):
                 may_write = _click_may_write(info)
             elif info["type"] == "password" or _SECRET_NAME.search(info["names"]):
                 self.problems.append("a value was typed into a password or credential field")
@@ -255,6 +268,8 @@ class StepTrace:
             may_write=may_write,
         )
         self.steps.append(step)
+        if action in ("fill", "check") and info:
+            self.fields[id(step)] = info.get("field") or ""
         if action == "click" and info and info["submit"] and may_write:
             self.certain_writes.append(step)
 

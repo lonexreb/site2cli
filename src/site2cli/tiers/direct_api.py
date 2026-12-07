@@ -300,10 +300,13 @@ class DirectAPIExecutor:
         spec = endpoint.html_form_submit or {}
         captured = spec.get("captured")
         if not confirmed:
+            # Not `invalid_arguments`: a go-ahead is missing, the arguments are unread.
             return {
-                **_invalid_arguments(
+                **failure(
+                    Outcome.FAILED,
                     "This action submits a form, which may change something on the site."
-                    " Nothing was sent. Re-run with --submit to send it."
+                    " Nothing was sent. Re-run with --submit to send it.",
+                    dispatched=False,
                 ),
                 "confirmation_required": True,
             }

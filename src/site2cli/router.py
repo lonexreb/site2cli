@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from site2cli.browser.session import SessionError
 from site2cli.config import get_config
 from site2cli.har import HarRecorder
-from site2cli.models import SiteAction, SiteEntry, Tier, Transport
+from site2cli.models import RecordedWorkflow, SiteAction, SiteEntry, Tier, Transport
 from site2cli.outcome import (
     REJECTED,
     Outcome,
@@ -20,7 +20,13 @@ from site2cli.outcome import (
 )
 from site2cli.registry import SiteRegistry, site_key
 from site2cli.tiers.browser_explorer import BrowserExplorer
-from site2cli.tiers.cached_workflow import WorkflowPlayer, load_workflow, save_workflow
+from site2cli.tiers.cached_workflow import (
+    WorkflowPlayer,
+    as_switch,
+    load_workflow,
+    save_workflow,
+    slots,
+)
 from site2cli.tiers.direct_api import DirectAPIExecutor
 
 # Per-run notes for remembering Tier 1 steps (issue #16): whether writes may be
@@ -139,9 +145,11 @@ class Router:
                     requires_review=True,
                 )
 
-            if result.get("invalid_arguments"):
+            if result.get("invalid_arguments") or result.get("confirmation_required"):
                 # A caller error says nothing about the action and must not be
                 # retried on a tier that would act on the same arguments.
+                if failures:
+                    break  # a fallback's refusal does not hide why the first tier failed
                 return result
 
             outcome = outcome_of(result)
@@ -191,10 +199,28 @@ class Router:
                     # came from; replaying them would drop or miss one silently.
                     notes["refresh_reason"] = "the arguments differ from the remembered run"
                     raise TierUnavailableError("Cached steps take other arguments")
+                used = dict(params)
+                if not workflow.auto_cached:
+                    refused = _workflow_refusal(workflow, params, bool(notes.get("confirm_submit")))
+                    if refused:
+                        return refused  # before a browser is opened
+                    # Only steps that read fall back on the session's values: a write
+                    # with a value nobody gave would change a record with it.
+                    defaults = {
+                        p.name: p.example
+                        for p in workflow.parameters
+                        if p.example is not None and not workflow.may_write
+                    }
+                    used = {**defaults, **{k: str(v) for k, v in params.items()}}
                 result = await self._workflow_player.replay(
-                    workflow, params, start_url=site.base_url
+                    workflow, used, start_url=site.base_url
                 )
-                return {**result, "transport": "workflow"}
+                # Which record and values the steps ran with, defaults included.
+                said: dict = {"arguments": used} if used and not workflow.auto_cached else {}
+                if workflow.may_write and not workflow.auto_cached and "outcome" not in result:
+                    if outcome_of(result) is Outcome.SUCCESS:
+                        said.update(_write_evidence(result))
+                return {**result, "transport": "workflow", **said}
 
         elif tier == Tier.BROWSER:
             from site2cli.tiers.step_cache import CacheRequest, cache_request
@@ -333,6 +359,76 @@ class Router:
             self._registry.update_action_tier(domain, action.name, new_tier)
 
 
+def _workflow_refusal(workflow: RecordedWorkflow, params: dict, confirmed: bool) -> dict | None:
+    """Why a recorded workflow is not replayed with these arguments, or ``None`` (issue #138).
+
+    Nothing has been opened yet. The rules are the ones of a captured form
+    action: one that may write runs only with ``--submit``, and an argument
+    the steps have no place for is an error, not ignored (the steps would run
+    on the record they were recorded on).
+    """
+    # ponytail: steps remembered from an LLM-driven run (`auto_cached`) keep
+    # their own rule: `--cache-steps` was the opt-in, and a refusal here would
+    # only hand the same write to the LLM-driven tier.
+    known = sorted({p.name for p in workflow.parameters} | slots(workflow))
+    takes = {"known_arguments": known}
+    if workflow.may_write and not confirmed:
+        # The very dict a captured form action answers with when --submit is
+        # missing (direct_api._submit_form). Not `invalid_arguments`: the
+        # arguments were not looked at, a go-ahead is what is missing.
+        return {
+            **failure(
+                Outcome.FAILED,
+                "This workflow's steps may submit or change something on the site. Nothing"
+                " was opened. Re-run with --submit to replay them.",
+                dispatched=False,
+            ),
+            "confirmation_required": True,
+        }
+    unknown = sorted(set(params) - set(known))
+    examples = {p.name: p.example for p in workflow.parameters if p.example is not None}
+    if workflow.may_write:
+        # Every argument must be given: one left out would be written with the
+        # value of the recording session, on whatever record was asked for.
+        said = {n: f" (for example {v}, the recording's value)" for n, v in examples.items()}
+        missing = [name + said.get(name, "") for name in known if name not in params]
+    else:
+        missing = sorted(slots(workflow) - set(params) - set(examples))
+    switches = {p.name for p in workflow.parameters if p.param_type == "boolean"}
+    unclear = sorted(n for n in switches & set(params) if as_switch(str(params[n])) is None)
+    if unknown or missing or unclear:
+        return {
+            **failure(
+                Outcome.FAILED,
+                (f"Unknown argument(s): {', '.join(unknown)}. " if unknown else "")
+                + (f"Missing argument(s): {', '.join(missing)}. " if missing else "")
+                + (f"Give true or false for: {', '.join(unclear)}. " if unclear else "")
+                + f"This workflow takes: {', '.join(known) or 'no arguments'}. Nothing was opened.",
+                dispatched=False,
+                invalid_arguments=True,
+            ),
+            **takes,
+        }
+    return None
+
+
+def _write_evidence(result: dict) -> dict:
+    """What a finished replay of steps that may write is evidence of, under the
+    ``outcome`` and ``submitted`` keys a captured form action answers with."""
+    saw = [f"{s['saw']} ({s['status']})" for s in result.get("results") or [] if s.get("saw")]
+    if saw:
+        evidence = (
+            "Success means the save request recorded for these steps was sent and answered: "
+            f"{'; '.join(saw)}. The saved values were not read back."
+        )
+    else:
+        evidence = (
+            "Every step ran, but no save request was recorded for these steps, so nothing"
+            " shows that anything was saved."
+        )
+    return {"outcome": Outcome.SUCCESS.value, "submitted": bool(saw), "evidence": evidence}
+
+
 def _no_all_pages(why: str) -> dict:
     """`--all-pages` refused before anything was dispatched."""
     return failure(
@@ -413,6 +509,8 @@ def _may_try_next_tier(
     """
     if outcome is Outcome.RATE_LIMITED:
         return False
+    if tier is Tier.WORKFLOW and result.get("requires_review"):
+        return False  # a recorded step that may write was reached (issue #138)
     if result.get("dispatched") is False:
         return True
     if action.endpoint is not None and is_replay_safe(action.endpoint):

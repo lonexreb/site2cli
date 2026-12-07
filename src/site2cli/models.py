@@ -284,6 +284,11 @@ class WorkflowStep(BaseModel):
     description: str = ""
     parameterized: bool = False  # If True, value is a template like "{departure_city}"
     may_write: bool = False  # cached Tier 1 step that may submit or change something
+    # What a click confirmed as a write caused in the recording session (issue
+    # #138): "POST /save/id/{id}/set/{}" (a form POST) or "GET /done/{id}" (a
+    # navigation). "{name}" is an argument, "{}" any one segment. A replay waits
+    # for it after the click and fails without it.
+    expect: str | None = None
 
 
 class RecordedWorkflow(BaseModel):
