@@ -71,6 +71,24 @@ PRECHECK = """<html><body><form id="f" method="post" action="/catalog/5/save">
   fetch('/catalog/5/validate', {method: 'POST', body}).then(() => f.submit());
 }</script></body></html>"""
 LOGIN = '<html><body><form method="post"><input name="pw" type="password"></form></body></html>'
+# An order's comment block as a shop admin draws it (issue #133): its controls
+# are inside no form, a script posts them; a filter form shares a field name.
+HISTORY = """<html><body><input type="hidden" name="form_key" value="%(key)s">
+<form method="get" action="/orders"><select name="history[status]">
+<option value="closed" selected>Closed</option></select></form>
+<div id="order_history_block"><select name="history[status]">
+<option value="pending">Pending</option><option value="%(status)s" selected>Now</option></select>
+<textarea name="history[comment]"></textarea>
+<input type="checkbox" name="history[notify]" value="1"></div>%(more)s</body></html>"""
+# Saving navigates to a page that loads its data with a form-encoded XHR POST.
+WIZARD = """<html><body><form method="post" action="/wizard/save">
+<input name="title" aria-label="Title" value="T"><button type="submit">Save</button></form>
+</body></html>"""
+WIZARD_NEXT = """<html><body><div id="out"></div><script>
+fetch('/wizard/id/7', {method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'},
+  body: new URLSearchParams({step: '1'})}).then(r => r.text())
+  .then(t => { document.getElementById('out').innerHTML = t; });
+</script></body></html>"""
 
 
 def _item(order: int) -> int:
@@ -224,6 +242,10 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, UPLOAD_FILE)
         elif path == "/account":
             self._send(200, ACCOUNT)
+        elif path == "/wizard/next":
+            self._send(200, WIZARD_NEXT)
+        elif parts[0] == "wizard":
+            self._send(200, WIZARD)
         elif parts[0] == "catalog" and self.mode == "late_save":
             self._send(200, PRECHECK.replace("f.submit()", "setTimeout(() => f.submit(), 900)"))
         elif parts[0] == "catalog":
@@ -258,7 +280,7 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, LOGIN)
         elif self.mode == "empty" and parts[-1] == "ship":
             self._send(204)
-        elif parts[-1] in ("ship", "comment", "json-comment") or parts[0] == "reviews":
+        elif parts[-1] in ("ship", "comment", "json-comment", "history") or parts[0] == "reviews":
             sid = self._sid() or f"s{len(self.keys) + 1}"
             type(self).keys.append(f"fk-{sid}-Zq9")
             number = int(parts[1])
@@ -266,6 +288,14 @@ class _Shop(BaseHTTPRequestHandler):
             if "comment" in parts[-1]:
                 json_body = "true" if parts[-1] == "json-comment" else "false"
                 page = COMMENT % {"order": number, "key": self.keys[-1], "json": json_body}
+            if parts[-1] == "history":
+                block = HISTORY.split("<div")[1].split("</div>")[0].replace("Now", "Then")
+                page = HISTORY % {
+                    "key": self.keys[-1],
+                    "status": f"status-{number}",
+                    # A second such block: which one the script reads is not known.
+                    "more": f"<div{block}</div>" % {"status": "other"} * (self.mode == "twice"),
+                }
             if parts[0] == "reviews":
                 record = self.reviews.get(number, _record(number))
                 page = _review_page(number, self.keys[-1], record)
@@ -294,6 +324,15 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(429, "slow down", Retry_After="0")
         elif parts[-2:] == ["comment", "json"] or parts[-1] == "validate":
             self._send(200, '{"ok": true}', "application/json")
+        elif path == "/wizard/save":
+            self._send(302, Location="/wizard/next")
+        elif parts[0] == "wizard":
+            self._send(200, "<ul><li>Step 1</li></ul>")
+        elif parts[-2:] == ["history", "add"]:
+            ok = fields.get("form_key") == f"fk-{self._sid()}-Zq9"
+            self._send(200, json.dumps({"error": not ok}), "application/json")
+        elif parts[0] == "product" and self.mode == "strict" and "product[price]" not in fields:
+            self._send(500)  # a required field is missing: nothing is created, nothing is said
         elif parts[-2:] == ["comment", "add"]:
             sent["requested_with"] = self.headers.get("X-Requested-With")
             if fields.get("form_key") != f"fk-{self._sid()}-Zq9":
@@ -840,6 +879,8 @@ def test_form_posted_by_fetch_is_offered_registered_and_judged_by_its_json(
     assert code == 0, out
     assert "may submit or change something" in out  # confirmed before the step
     assert "Form POST /orders/230/comment/add (2 fields, sent by fetch/XHR)" in out
+    # Nothing tells a save from a call that loads data (issue #133): said twice.
+    assert " ".join(out.split()).count("it may only load data: register it only if") == 2
     assert "Registered write action" in out and "--submit" in out
     # The POST answered JSON, yet it is this write action only: no plain API endpoint.
     assert "No spec, client or report was written" in out
@@ -884,6 +925,28 @@ def test_form_posted_by_fetch_that_answers_a_fragment_is_still_offered(
     result = _run(base_url, _action(base_url).name, "comment=Again", "--submit")
     assert result["outcome"] == "success", result
     assert _Shop.posts[-1]["fields"]["comment"] == "Again"
+
+
+def test_form_post_sent_by_the_page_a_confirmed_click_opened_is_not_offered(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #133: [2] Save navigates; the page it lands on loads its data with a
+    # form-encoded XHR POST while the confirmed click is still being watched.
+    code, out = _session(f"{base_url}/wizard", data_dir, "2", "y", "done", "y", "y")
+    assert code == 0, out
+    assert [p["path"] for p in _Shop.posts] == ["/wizard/save", "/wizard/id/7"]
+    flat = " ".join(out.split())
+    assert (
+        "POST /wizard/id/7 was sent by fetch/XHR by the page the click opened, not by the"
+        " click: it is not offered as a write action." in flat
+    )
+    assert flat.count("Register the captured form POST") == 1
+    assert "it may only load data" not in flat  # the save navigated: no doubt about it
+    targets = [
+        a.endpoint.html_form_submit["captured"]["target"]
+        for a in _get_registry().get_site(site_key(base_url)).actions
+    ]
+    assert targets == ["/wizard/save"]
 
 
 def test_json_body_posted_by_fetch_is_named_but_not_offered(
@@ -1338,11 +1401,12 @@ def test_overridden_body_id_never_carries_the_captured_records_content(base_url:
     assert clash["invalid_arguments"] and len(_Shop.posts) == sent, clash
 
 
-def _product(base_url: str, price: str = ""):
+def _product(base_url: str, price: str = "", page: str = "edit?id=7"):
     from site2cli.content.captured_forms import FormPost
 
+    # An edit form: its URL names the record (issue #133 tells it from a new one).
     return FormPost(
-        page=f"{base_url}/product/edit",
+        page=f"{base_url}/product/{page}",
         url=f"{base_url}/product/save",
         pairs=[("product[name]", "Tee"), ("product[price]", price), ("product[sku]", "T-1")],
     )
@@ -1372,6 +1436,83 @@ def test_empty_value_the_fresh_form_holds_enabled_is_still_sent(base_url: str) -
     result = _run(base_url, action.name, "--submit")
     assert result["outcome"] == "success" and "omitted_fields" not in result, result
     assert _Shop.posts[-1]["fields"]["product[price]"] == ""
+
+
+def test_create_form_sends_its_captured_empty_fields(base_url: str) -> None:
+    # Issue #133: a "new record" form built by script. Its URLs name no record,
+    # so there is no value to protect, and the server requires the field.
+    action, _ = _register(base_url, _product(base_url, page="new"))
+    _Shop.mode = "strict"
+    result = _run(base_url, action.name, "product[name]=Polo", "--submit")
+    assert result["outcome"] == "success" and "omitted_fields" not in result, result
+    assert _Shop.posts[-1]["fields"] == {
+        "product[name]": "Polo", "product[price]": "", "product[sku]": "T-1",
+    }
+
+
+@pytest.mark.parametrize("page", ["edit?id=7", "edit/7"])
+def test_server_error_after_omitted_fields_says_they_may_be_required(
+    base_url: str, page: str
+) -> None:
+    # The edit form still leaves the empty field out; when the server then
+    # answers 500, the result names what was left out and how to pass it.
+    action, _ = _register(base_url, _product(base_url, page=page))
+    _Shop.mode = "strict"
+    result = _run(base_url, action.name, "--submit")
+    assert result["outcome"] != "success" and result["submitted"] is True, result
+    assert result["omitted_fields"] == ["product[price]"]
+    assert "product[price] were captured empty and left out" in result["error"]
+    assert "name=" in result["error"]
+    assert "product[price]" not in _Shop.posts[-1]["fields"]
+    # Without omitted fields a 500 is said as before.
+    plain = _run(base_url, action.name, "product[price]=", "--submit")
+    assert plain["outcome"] == "success", plain
+
+
+# --- issue #133: a block of controls outside any form, posted by script -------
+
+
+def _history(base_url: str, order: int, xhr: bool = True):
+    return FormPost(
+        page=f"{base_url}/orders/{order}/history",
+        url=f"{base_url}/orders/{order}/history/add",
+        pairs=[
+            ("form_key", BROWSER_KEY),
+            ("history[status]", f"status-{order}"),
+            ("history[comment]", "Hello"),
+        ],
+        xhr=xhr,
+        requested_with=xhr,
+    )
+
+
+def test_another_record_takes_fields_that_are_outside_any_form(base_url: str) -> None:
+    action, _ = _register(base_url, _history(base_url, 230))
+    result = _run(base_url, action.name, "orders_id=232", "history[comment]=Hi", "--submit")
+    assert result["outcome"] == "success", result
+    # Order 232's own status, from its comment block: not the captured order's,
+    # and not the filter form's "closed".
+    assert _Shop.posts[-1]["fields"] == {
+        "form_key": _Shop.keys[-1], "history[status]": "status-232", "history[comment]": "Hi",
+    }
+    # On the captured order the captured values are still the defaults.
+    assert _run(base_url, action.name, "--submit")["outcome"] == "success"
+    assert _Shop.posts[-1]["fields"]["history[comment]"] == "Hello"
+
+    # Two blocks holding the name with different values: which is meant is not known.
+    _Shop.mode, sent = "twice", len(_Shop.posts)
+    refused = _run(base_url, action.name, "orders_id=232", "history[comment]=Hi", "--submit")
+    assert refused["invalid_arguments"] and "history[status]" in refused["error"], refused
+    assert len(_Shop.posts) == sent
+
+
+def test_fields_outside_a_form_are_not_read_for_a_form_that_navigated(base_url: str) -> None:
+    # Not sent by script: the form was built by script, and the page's loose
+    # controls are not known to be it.
+    action, _ = _register(base_url, _history(base_url, 230, xhr=False))
+    refused = _run(base_url, action.name, "orders_id=232", "history[comment]=Hi", "--submit")
+    assert refused["invalid_arguments"] and "history[status]" in refused["error"], refused
+    assert _Shop.posts == []
 
 
 def test_unpassed_field_takes_the_fresh_pages_value_not_the_captured_one(base_url: str) -> None:

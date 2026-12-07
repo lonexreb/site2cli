@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from site2cli.discovery.capture import TrafficCapture
     from site2cli.registry import SiteRegistry
 
+_MAY_LOAD = "it may only load data: register it only if this step saved something"
 PAGE_SIZE = 20
 MASK = "********"
 HELP = (
@@ -217,6 +218,17 @@ class InteractiveSession:
                         " it is not offered as a write action."
                     )
                 return
+            if xhr and _document(_sender(request)) != _document(self._before):
+                # Sent by the page the confirmed click opened, while it loaded,
+                # not by the click (issue #133): a page's own loading call.
+                # ponytail: a script that changes the address (pushState) before it
+                # posts the save is refused too. Upgrade: the request's initiator.
+                if "x-www-form-urlencoded" in kind.lower() or "multipart" in kind.lower():
+                    self._notices.append(
+                        f"POST {path} was sent by fetch/XHR by the page the click opened,"
+                        " not by the click: it is not offered as a write action."
+                    )
+                return
             multipart = "multipart" in kind.lower()
             if multipart:
                 try:
@@ -333,7 +345,12 @@ class InteractiveSession:
             self.typed_secrets.add(text)
         if self.scripted and verb == "fill":
             self._say(escape(f"site2cli> fill {number} {MASK if secret else text}"))
-        act = locator.fill if verb == "fill" else locator.select_option
+        told: list[str] = []
+
+        async def fill(value: str, timeout: int) -> None:
+            told.append(await _fill(page, locator, value, timeout, show=not secret))
+
+        act = fill if verb == "fill" else locator.select_option
         chosen: object = text
         several = False
         if verb == "select" and node.role == "listbox":
@@ -368,6 +385,8 @@ class InteractiveSession:
                 # For a password or credential field this records no value, only
                 # the reason the steps cannot be saved.
                 self.trace.add(verb, info=info, value=text, description=_label(node), resolve=True)
+            if told and told[0]:
+                self._say(escape(told[0]))
             await self._after(page, f"{verb.capitalize()} on {_label(node)}")
 
     async def _perform(self, page: Page, act: Callable[[], Awaitable[object]]) -> bool:
@@ -449,7 +468,7 @@ class InteractiveSession:
                     " was seen and skipped: a pre-check of the form POST to"
                     f" {escape(urlsplit(real.url).path)}"
                     if real
-                    else ": offered as a write action at 'done'"
+                    else ": offered as a write action at 'done'" + f" ({_MAY_LOAD})" * post.xhr
                 )
                 + (
                     " (it was sent in an earlier step; the POST it checked for came later)"
@@ -625,6 +644,49 @@ async def _click(locator: Locator, info: dict | None) -> str:
     return told(
         "Set directly: the box is hidden or covered and has no label to click.", await checked()
     )
+
+
+async def _fill(page: Page, locator: Locator, text: str, timeout: int, *, show: bool) -> str:
+    """Fill the box so that it holds exactly ``text``. Returns ``""``, or what to say.
+
+    A fill focuses the box, selects its text and inserts the new one. A page
+    script that writes the box on focus or on input (a SKU mirrored from the
+    name until it is edited) drops that selection, and the text lands after
+    what the script wrote (issue #133). So the value is read back, and when it
+    differs the text is selected and inserted once more, by key this time.
+    """
+    await locator.fill(text, timeout=timeout)
+    try:
+        if await locator.input_value(timeout=1000) == text:
+            return ""
+    except Exception:
+        return ""  # no value to read (a contenteditable): nothing to compare
+    await locator.press("ControlOrMeta+a", timeout=2000)
+    await page.keyboard.insert_text(text)
+    held = await locator.input_value(timeout=1000)
+    if held == text:
+        return (
+            "The page's script changed the box while it was filled; its text was selected"
+            " and typed again, and it now holds exactly the given text."
+        )
+    # ponytail: one retry; a script that rewrites every input (a mask, an
+    # upper-casing field) is reported, not fought.
+    return (
+        "The box does not hold the given text: the page's script rewrites what is typed."
+        + (f" It now holds {held!r}." if show else "")
+    )
+
+
+def _sender(request: object) -> str:
+    """The address of the document that sent the request, or ``""``."""
+    try:
+        return request.frame.url
+    except Exception:  # a request with no frame (a service worker's)
+        return ""
+
+
+def _document(url: str) -> str:
+    return url.split("#")[0]
 
 
 def _label(node: A11yNode) -> str:
@@ -899,9 +961,11 @@ async def offer_form_actions(
         target = session._clean(urlsplit(posts[0].url).path)
         for secret in session.trace.secrets:
             target = target.replace(secret, MASK).replace(quote(secret, safe=""), MASK)
+        # Nothing tells a fetch/XHR POST that saves from one that loads data (#133).
+        doubt = f" Sent by fetch/XHR, {_MAY_LOAD}." if all(post.xhr for post in posts) else ""
         answer = session.read_answer(
             f"Register the captured form POST {target} as a write action"
-            " (it runs only with --submit)? [y/N] "
+            f" (it runs only with --submit)?{doubt} [y/N] "
         )
         if (answer or "").strip().lower() not in ("y", "yes"):
             session._say("Not registered.")

@@ -481,6 +481,10 @@ class DirectAPIExecutor:
             result = classify_response(response, expects_json=False)
             if result.get("outcome") != Outcome.SUCCESS.value:
                 # The error page is not returned: it may echo what was sent.
+                if response.status_code >= 500 or (
+                    result.get("outcome") == Outcome.UNEXPECTED_RESPONSE.value
+                ):
+                    result = _omitted_hint(result, omitted)
                 return {**result, "data": None, **sent}
             said = json_error(response.text) if captured else None
             if said:
@@ -535,6 +539,8 @@ class DirectAPIExecutor:
                         **result["data"],
                     },
                 }
+            elif result.get("outcome") == Outcome.UNEXPECTED_RESPONSE.value:
+                result = _omitted_hint(result, omitted)
             return {**result, **sent}
 
     def _client_kwargs(self, site: SiteEntry, headers: dict[str, str]) -> dict:
@@ -851,6 +857,18 @@ def _not_a_stream(response: httpx.Response) -> dict:
         **base,
         **failure(Outcome.UNEXPECTED_RESPONSE, f"Expected an event stream but got {got}"),
     }
+
+
+def _omitted_hint(result: dict, omitted: list[str]) -> dict:
+    """A failed submission's result, saying which fields were left out (issue
+    #133): a server that requires one answers 500 with nothing to go on."""
+    if not omitted:
+        return result
+    hint = (
+        f" Field(s) {', '.join(omitted)} were captured empty and left out, and the server"
+        " may require them: pass each as name= (or name=value) to send it."
+    )
+    return {**result, "error": f"{result.get('error') or ''}{hint}".strip()}
 
 
 def _captured_page(got: dict) -> dict:

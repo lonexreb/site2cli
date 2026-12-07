@@ -22,9 +22,9 @@ import secrets as _random
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 
-from site2cli.content.forms import HtmlForm, parse_forms, submission
+from site2cli.content.forms import HtmlForm, loose_controls, parse_forms, submission
 from site2cli.discovery.analyzer import _normalize_path
 from site2cli.har import _SECRET_NAME
 from site2cli.models import ParameterInfo
@@ -508,6 +508,21 @@ def id_fields(captured: dict) -> dict[str, str]:
     return found
 
 
+def names_record(captured: dict) -> bool:
+    """Whether the step's page or target URL identifies a record (issue #133): an
+    edit form has one to protect, a "new record" form has none."""
+    # ponytail: a record is an id in the path (a parameter, or the literal id of a
+    # single capture) or a numeric query value. A create form whose URL carries
+    # some other id (/new/set/4/) reads as an edit form and keeps the omission;
+    # an edit form whose record is known only to the session reads as a create
+    # form. Upgrade: capture the step on a second record, or a per-action flag.
+    urls = captured["page"] + captured["target"]
+    if any("{" + name + "}" in urls for name in captured["params"]):
+        return True
+    queries = urlsplit(captured["page"]).query + "&" + urlsplit(captured["target"]).query
+    return any(value.isdigit() for _, value in parse_qsl(queries))
+
+
 def argument_error(captured: dict, parameters: list[ParameterInfo], params: dict) -> str:
     """Why ``params`` cannot be sent, or ``""``. Checked before any request."""
     missing = [p.name for p in parameters if p.required and p.name not in params]
@@ -535,16 +550,27 @@ def fill(text: str, captured: dict, params: dict, *, encode: bool = False) -> st
     return _SLOT.sub(value, text)
 
 
-def _current(html: str, target: str, page: str) -> dict[str, list[str]]:
+def _current(html: str, target: str, page: str, loose: bool = False) -> dict[str, list[str]]:
     """What the submitted form would send now, per field name. Only the one
     form in the HTML that posts to ``target`` is read: when the captured form
     is built by script, another form with the same field names (a search form)
-    is not it, and nothing is known."""
+    is not it, and nothing is known.
+
+    ``loose`` (issue #133): when no form posts to ``target``, the page's controls
+    that are inside no form element are read instead, as a script that posts by
+    fetch/XHR reads them. A name they hold with different values is not known."""
     posting = _posting(html, target, page)
     values: dict[str, list[str]] = {}
     if len(posting) == 1:
         for name, value in submission(posting[0], {})[0]:
             values.setdefault(name, []).append(value)
+    elif loose and not posting:
+        # ponytail: by exact name only, and one value per name; a block that posts
+        # a name several times (name[]) is not read. Upgrade: scope the lookup to
+        # the element the script serialises, read in the browser at capture.
+        for name, value in submission(loose_controls(html), {})[0]:
+            values.setdefault(name, []).append(value)
+        values = {n: v[:1] for n, v in values.items() if len(set(v)) == 1}
     return values
 
 
@@ -592,11 +618,14 @@ def replay_pairs(
     was captured may be stale by now. A name sent several times takes all the
     form's values for it, as many as there are now, never some of them beside
     captured ones. One the
-    page does not hold takes the captured value, unless that is empty: the
-    browser sent an empty value for a control the page shows disabled or fills
-    by script, and sending it again would blank what the record holds. Such a
-    field is left out and named in ``omitted``. (An enabled, empty control of
-    the fresh form is held by the page, and is sent empty.)
+    page does not hold takes the captured value, unless that is empty and the
+    step's URLs name a record (:func:`names_record`): the browser sent an empty
+    value for a control the page shows disabled or fills by script, and sending
+    it again would blank what the record holds. Such a field is left out and
+    named in ``omitted``. (An enabled, empty control of the fresh form is held
+    by the page, and is sent empty.) A step with no record in its URLs is a
+    "new record" form: nothing is there to blank, the server may require the
+    field, and it is sent empty as captured (issue #133).
 
     ``moved`` says a single capture is being run on another record than the
     captured one. The captured values are that other record's content, so none
@@ -613,6 +642,10 @@ def replay_pairs(
     ``record_fields``. A value given for a captured name is never moved to
     another name: it is ``missing``, as is a name in ``own`` that is not such
     a field of this record. A captured number is never sent to another record.
+
+    On another record, a step that was sent by fetch/XHR and that no form of the
+    page posts also takes values from the page's controls outside any form
+    element (issue #133, see :func:`_current`); never from another form.
     """
     # ponytail: only fields the captured request had are sent; a box ticked on
     # the target record but not on the captured one is left out, and a field the
@@ -621,7 +654,12 @@ def replay_pairs(
     names = [fill(item["name"], captured, params) for item in captured["fields"]]
     reads = [n for item, n in zip(captured["fields"], names) if item.get("from") == "page"]
     fresh = {n: list(v) for n, v in hidden.items() if v is not None and len(v) == reads.count(n)}
-    current = _current(html, target, page)
+    # ponytail: only on another record, where no captured value may be sent; on
+    # the captured record the captured values stay the defaults, as they were.
+    # "xhr" is stored for a POST sent with X-Requested-With: a bare fetch() is
+    # not covered. Upgrade: store how the POST was sent for every capture.
+    current = _current(html, target, page, loose=moved and bool(captured.get("xhr")))
+    record = names_record(captured)
     for name in set(reads):
         # A hidden value re-read as such is not this name's other occurrence too
         # (a hidden default and its checkbox share a name).
@@ -672,6 +710,8 @@ def replay_pairs(
             absent.append(name)
         elif item.get("value"):
             pairs.append((name, fill(item["value"], captured, params)))
+        elif "value" in item and not record:
+            pairs.append((name, ""))  # a create form: captured empty, sent empty
         else:
             omitted.append(name)
     error = (

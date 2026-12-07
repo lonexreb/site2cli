@@ -439,6 +439,49 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   have switched it back). These clicks now return once dispatched (`no_wait_after`), the
   state is read with a short bound after any timeout, and a changed or unreadable state ends
   the step with what is known instead of another try.
+- A rule that protects a record has nothing to protect on a create form (#133). Since #128 a
+  field captured empty that the fresh page does not hold is left out, so an edit cannot blank
+  a value. On a "new cart price rule" form built by script that dropped ten fields the server
+  requires: HTTP 500, empty body, nothing created, and no word about why. The omission now
+  applies only when the step's page or target URL names a record: an id in the path (a
+  parameter, or the literal id of a single capture) or a numeric query value. With none, the
+  empty fields go as captured. And a 5xx (or an unexpected response) after fields were left
+  out now names them and says to pass `name=`. Limits: a create URL that carries some other
+  id (`/new/set/4/`) still reads as an edit form and gets only the hint; an edit form whose
+  record lives only in the session reads as a create form. Fixture only.
+- Not every field lives in a form (#133). An order's comment block is inputs and a select
+  in a div, posted by XHR; the fresh-page read, scoped since #128 to the one form posting to
+  the target, found nothing, and another order was refused for `history[status]`. Now, for a
+  step sent with X-Requested-With that no form of the page posts, and only when run on
+  another record, the captured names are looked up among the controls outside every form
+  element, by exact name. A name those controls hold with different values stays refused,
+  and another form's field of the same name is never read. On the captured record the
+  captured values remain the defaults, as before. A bare `fetch()` without the header is
+  not covered (the stored flag is the header). Fixture only.
+- "During a confirmed click" was wider than the click (#133). The watch stays on until the
+  page is quiet, so when the click navigated, the XHR form POSTs the next page sent while
+  loading were kept as posts of the click and offered as write actions. A fetch/XHR POST is
+  now kept only when the document that sent it is the one that was clicked on (fragment
+  aside); otherwise it is named and not offered. Whether this is how the configurations
+  wizard's loading call got offered on the admin is not known: a button that opens a wizard
+  is itself confirmed as a possible write, and a POST it sends from the same page cannot be
+  told from a save. So an offer made only of fetch/XHR posts now says it "may only load
+  data: register it only if this step saved something". A script that changes the address
+  before it posts the save loses the offer. Fixture with real Chromium.
+- A fill is focus, select, insert; a page can get in between (#133). The product page copies
+  the name into the SKU until the SKU is edited. Written on focus or on the first input,
+  that copy drops the selection, and the typed text lands after it: "site2cli capture
+  b2site2cli-capture-b2", reproduced exactly on a fixture with both kinds of script. `fill`
+  now reads the value back; when it differs, select-all and insert once more, then say what
+  the box holds if it still differs (a field that upper-cases its input is reported, not
+  fought; a secret's value is not shown). Fixture with real Chromium.
+- SQLite's busy timeout does not cover the switch to WAL (#133). Python's default timeout
+  was already 5 s, yet eight processes opening a fresh registry failed in about one round in
+  five, always on `PRAGMA journal_mode=WAL`: SQLite answers "locked" at once there. The
+  pragma is now retried for up to 30 s (once another process has switched, it needs no lock),
+  the connection's timeout is 30 s, and the migration swallows only "duplicate column", no
+  longer every OperationalError (a lock there used to pass silently). Test: 25 rounds of
+  eight processes; without the fix it fails almost always, not always.
 
 ## Process notes
 
