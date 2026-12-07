@@ -381,3 +381,47 @@ def test_fetch_save_with_a_csrf_header_from_the_meta_tag_is_captured_and_runs_tw
     assert result["outcome"] == "success", result
     assert _Blog.posts[-1]["fields"] == {"note": "Again"}
     assert _Blog.posts[-1]["token"] == _Blog.issued[-1] and _Blog.refused == 0
+
+
+# --- review of #144 ---------------------------------------------------------
+
+
+def test_token_held_by_two_browser_meta_names_is_ambiguous_whatever_http_holds() -> None:
+    from site2cli.content.captured_forms import meta_sources
+
+    token = "tok-" + "a1B2" * 6
+    post = FormPost("http://h/p", "http://h/save", [("_token", token)], xhr=True)
+    post.headers = {"x-csrf-token": token}
+    post.metas = [("csrf-token", token), ("other-token", token)]
+    # Only one of the two names is in the HTTP copy: that does not make it the source.
+    post.page_html = '<meta name="csrf-token" content="another-token-0123456789">'
+    assert meta_sources([post], "") == ({}, {})
+
+
+def test_aligned_fields_read_from_different_meta_tags_are_not_page_sourced() -> None:
+    from site2cli.content.captured_forms import build, meta_sources
+    from site2cli.discovery.interactive import _meta_note
+
+    left, right = "left-" + "a1B2" * 5, "right-" + "z9Y8" * 5
+    html = f'<meta name="left" content="{left}"><meta name="right" content="{right}">'
+    posts = [
+        FormPost(f"http://h/p/{n}", f"http://h/save/{n}", [(f"proof[{n}]", value)], page_html=html)
+        for n, value in ((7, left), (8, right))
+    ]
+    metas = meta_sources(posts, html)[0]
+    assert metas == {"proof[7]": "left", "proof[8]": "right"}
+    captured, _, error = build(posts, {}, (), metas)
+    assert error == "", error
+    assert not any(f.get("meta") or f.get("from") for f in captured["fields"]), captured
+    assert left not in json.dumps(captured) and right not in json.dumps(captured)
+    # Registration says the field is not re-read.
+    note = _meta_note(posts, captured, metas)
+    assert "proof[7]" in note and "not the same meta tag in every capture" in note
+    assert left not in note and right not in note
+
+    # The same meta tag for every aligned name is still re-read.
+    posts[1].pairs = [("proof[8]", left)]
+    metas = meta_sources(posts, html)[0]
+    captured, _, error = build(posts, {}, (), metas)
+    assert error == "" and captured["fields"][0]["meta"] == "left", captured
+    assert "not the same meta tag" not in _meta_note(posts, captured, metas)

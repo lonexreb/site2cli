@@ -118,12 +118,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1336 unit/integration tests (no network)
+pytest                    # 1338 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1342 tests (1336 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1344 tests (1338 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -207,7 +207,7 @@ pytest -v                 # Verbose output
 - The same three files also cover #133's menu and Save notes: role-less items with a click handler that appear after a step are listed as `clickable` and clicked, `find` reads the page again, and registration says what a confirmed Save changed against the page read before it (line endings only, another value, posted empty) or that no comparison could be made
 - The same two files cover #133: a create form (a `new`/`create`/`add` segment in its page path; anything else, a session-identified edit included, still omits) sends its captured-empty fields while an edit form still omits them, and a 5xx after omitted fields names them; on another record a fetch/XHR step reads controls outside any `<form>`, never another form's; a fetch/XHR form POST sent by the page a confirmed click opened is not offered, and an offered one is worded as possibly only loading data; `fill` reads the value back and retypes once when the page's script changed it, also when a saved workflow replays it; a POST sent after pushState is still the click's; a loose name held with different values or owned by a form through `form=` is refused; the 5xx hint offers `name=` only for fields that take an argument
 - `test_scrape_cookies.py` — `scrape` sends stored cookies (path-scoped, dropped on a redirect to another host or port); a login page exits 1 with a warning
-- `test_meta_tag_token.py` — A CSRF token the page keeps in a `<meta name=...>` tag (#133): a posted field or an `X-CSRF-Token`/`X-XSRF-TOKEN` header of a captured form POST whose value is that tag's content is stored as the meta name and re-read on every run; never stored or in the HAR; a page without exactly one such tag refuses before sending; short or coincidental values are not tokens (10 tests; 2 use real Chromium and skip if absent)
+- `test_meta_tag_token.py` — A CSRF token the page keeps in a `<meta name=...>` tag (#133): a posted field or an `X-CSRF-Token`/`X-XSRF-TOKEN` header of a captured form POST whose value is that tag's content is stored as the meta name and re-read on every run; never stored or in the HAR; a page without exactly one such tag refuses before sending; short or coincidental values are not tokens, nor is a value two meta names hold or one that aligned captures read from different tags (12 tests; 2 use real Chromium and skip if absent)
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 

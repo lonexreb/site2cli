@@ -440,12 +440,18 @@ def meta_sources(posts: list[FormPost], html: str) -> tuple[dict[str, str], dict
             contents = {}
             for name, content in post.metas:
                 contents.setdefault(name, set()).add(content)
-        contents = {n: held for n, held in contents.items() if meta_value(http, n) is not None}
+
+        def source(value: str, contents: dict = contents, http: str = http) -> str | None:
+            # Unique among all the meta tags the sender held first; only then
+            # whether a run can read that one over HTTP.
+            name = _meta_of(value, contents)
+            return name if name and meta_value(http, name) is not None else None
+
         for name, value in post.pairs:
-            fields.setdefault(name, set()).add(_meta_of(value, contents))
+            fields.setdefault(name, set()).add(source(value))
         for name, value in post.headers.items():
             if CSRF_HEADER.search(name):
-                headers.setdefault(name, set()).add(_meta_of(value, contents))
+                headers.setdefault(name, set()).add(source(value))
 
     def agreed(found: dict[str, set[str | None]]) -> dict[str, str]:
         one = {name: next(iter(metas)) for name, metas in found.items() if len(metas) == 1}
@@ -633,7 +639,14 @@ def build(
         if from_page:
             fields.append({"name": name, "from": "page"})
             fixed.add(name)
-        elif raw in (metas or {}) and not repeated and not partial:
+        elif (
+            raw in (metas or {})
+            and not repeated
+            and not partial
+            # Captures line up fields whose names differ in a number: one meta
+            # tag for all of them, or the field is not re-read.
+            and len({(metas or {}).get(r) for r in raws}) == 1
+        ):
             fields.append({"name": name, "from": "page", "meta": (metas or {})[raw]})
             fixed.add(name)
         elif secret:

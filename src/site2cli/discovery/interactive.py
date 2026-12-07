@@ -1404,12 +1404,13 @@ async def register_form_post(
             " sent only when passed, or when the record's own page form holds them: "
             f"{', '.join(partial)}"
         )
-    note += _meta_note(posts, captured)
+    note += _meta_note(posts, captured, meta_fields)
     return action, note + _edits_note(posts, captured) + _changes_note(posts, html) + replaced
 
 
-def _meta_note(posts: list[FormPost], captured: dict) -> str:
-    """Which field or request header is re-read from which meta tag (issue #133)."""
+def _meta_note(posts: list[FormPost], captured: dict, matched: dict[str, str]) -> str:
+    """Which field or request header is re-read from which meta tag (issue #133).
+    ``matched``: the posted names :func:`meta_sources` found a meta tag for."""
     sources = captured.get("meta_headers") or {}
     read = [
         f'field {f["name"]} from <meta name="{f["meta"]}">'
@@ -1419,6 +1420,17 @@ def _meta_note(posts: list[FormPost], captured: dict) -> str:
     note = ""
     if read:
         note = f". Re-read from the form's page on every run, never stored: {'; '.join(read)}"
+    # A name as the captures line fields up: any number or {parameter} alike.
+    held = {
+        re.sub(r"\d+|\{[^{}]+\}", "0", f["name"]) for f in captured["fields"] if f.get("meta")
+    }
+    skipped = sorted(name for name in matched if re.sub(r"\d+", "0", name) not in held)
+    if skipped:
+        note += (
+            f". {', '.join(skipped)} held a meta tag's content, but is not re-read from the"
+            " page: not the same meta tag in every capture, or the field is posted more than"
+            " once or not in every capture"
+        )
     unsent = sorted({name for post in posts for name in post.headers} - set(sources))
     if unsent:
         # ponytail: a CSRF header filled from a script variable, a cookie or a
