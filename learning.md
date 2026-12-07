@@ -520,7 +520,12 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   row header before it in its row or fieldset; `find` matches the hint. A disabled form
   control is listed in page order as `(disabled)`, so a page with one numbers its later
   elements one higher than before; a step on it is refused with the row's one enabled
-  checkbox named as the likely enabler. Unique names and pages without disabled controls
+  checkbox named as the likely enabler (one disabled through `aria-disabled` alone is not
+  named, and the refusal stands when the lookup fails). A control's own label is a hint
+  when an `aria-label` keeps it out of the accessible name. Numbers are not stable across
+  a step: on the real page a dropdown went from [105] to [103] once its box was ticked,
+  because the page changed other elements too (which ones was not established; on a local
+  page a select keeps its number when enabled). After a step, `find` again. Unique names and pages without disabled controls
   list as before, and the `[@N]` indexes and saved selectors are not touched. Not covered:
   a label laid out after the control, a column header, an enabler that is a select or a
   button, and disabled buttons and links (still unlisted). Checked on a local fixture

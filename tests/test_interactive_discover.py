@@ -137,6 +137,16 @@ BULK = (
   + document.querySelector('[name=price]').value)">Check</button></body></html>"""
 )
 
+# Review of #142: two boxes whose `aria-label` replaces their own (differing) label and
+# whose ids are generated, and a disabled input whose only neighbour is a checkbox
+# disabled through ARIA alone.
+LABELS = """<html><head><title>Sizes</title></head><body><table>
+<tr><td><label for="A1B2C3D">Width</label><input id="A1B2C3D" aria-label="Size"></td></tr>
+<tr><td><label for="E4F5G6H">Height</label><input id="E4F5G6H" aria-label="Size"></td></tr>
+<tr><td><input name="locked" aria-label="Locked" disabled>
+<input type="checkbox" aria-disabled="true" aria-label="Unlock"></td></tr>
+</table></body></html>"""
+
 
 class _Site(BaseHTTPRequestHandler):
     queries: list[str] = []
@@ -170,6 +180,8 @@ class _Site(BaseHTTPRequestHandler):
             self._send(PRODUCT, "text/html")
         elif url.path == "/bulk":
             self._send(BULK, "text/html")
+        elif url.path == "/labels":
+            self._send(LABELS, "text/html")
         elif url.path == "/menu":
             self._send(MENU, "text/html")
         elif url.path == "/sku":
@@ -553,6 +565,38 @@ def test_disabled_input_is_listed_refuses_and_is_filled_once_its_box_is_ticked(
     assert '[1] textbox "" (price)\n' in out, out
     assert '[3] textbox "" (sale) (disabled)' in out, out
     assert _Site.queries == ["9.99"], out  # the refused fill typed nothing; the second did
+
+
+def test_label_replaced_by_an_aria_label_is_the_hint_and_an_aria_disabled_box_no_enabler(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(f"{base_url}/labels", data_dir, "fill 3 x", "quit")
+    assert code == 0, out
+    # The control's own label is not in its accessible name, so it tells it apart.
+    assert '[1] textbox "Size" (Width)' in out and '[2] textbox "Size" (Height)' in out, out
+    refusal = next(line for line in out.splitlines() if "is disabled" in line)
+    assert 'textbox "Locked" is disabled' in refusal, out
+    assert "Unlock" not in refusal and "likely" not in refusal, out  # it is disabled too
+
+
+def test_disabled_control_is_refused_when_its_enabler_cannot_be_looked_up(
+    base_url: str, data_dir: Path, chromium: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from site2cli.discovery import interactive
+
+    ask = interactive.ask_nodes
+
+    async def failing(page: object, nodes: list, function: str, *, element: bool = False) -> list:
+        if element:
+            raise RuntimeError("no CDP session")
+        return await ask(page, nodes, function)
+
+    monkeypatch.setattr(interactive, "ask_nodes", failing)
+    code, out = _session(f"{base_url}/bulk", data_dir, "fill 1 9.99", "1", "quit")
+    assert code == 0, out
+    # Both the fill and the click are refused, without a suggestion; nothing was tried.
+    assert out.count('textbox "" (price) is disabled.') == 2, out
+    assert "likely" not in out and "TimeoutError" not in out and "Click it?" not in out, out
 
 
 def test_page_without_duplicates_or_disabled_controls_is_listed_as_before(

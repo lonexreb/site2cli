@@ -109,8 +109,8 @@ _HINT_JS = "function(own) {" + STABLE_ID_JS + r"""
   for (let up = 0; scope && up < 5; up++, scope = scope.parentElement) {
     const before = [...scope.querySelectorAll(
       'label, legend, h1, h2, h3, h4, h5, h6, th, [role=rowheader], [role=heading]'
-    )].filter((c) => !mine.has(c) && !c.contains(el) && (c.compareDocumentPosition(el) & 4)
-      && text(c) && text(c) !== own);
+    )].filter((c) => !c.contains(el) && (c.compareDocumentPosition(el) & 4) && text(c)
+      && text(c) !== own && !(mine.has(c) && own.includes(text(c))));
     if (before.length) return text(before[before.length - 1]);
     if (scope.matches('tr')) {
       const cell = scope.cells[0];
@@ -130,7 +130,7 @@ _ENABLER_JS = """function() {
   for (let up = 0; scope && up < 5; up++, scope = scope.parentElement) {
     const found = [...scope.querySelectorAll(
       'input[type=checkbox], input[type=radio], [role=checkbox], [role=switch]'
-    )].filter((c) => c !== this && !c.disabled);
+    )].filter((c) => c !== this && !c.disabled && c.getAttribute('aria-disabled') !== 'true');
     if (found.length) return found.length === 1 ? found[0] : null;
     if (scope.matches('tr, fieldset, [role=row], form, body')) break;
   }
@@ -457,9 +457,12 @@ class InteractiveSession:
         try:
             if not await locator.is_disabled(timeout=1000):
                 return False
-            enabler = (await ask_nodes(page, [node], _ENABLER_JS, element=True))[0]
         except Exception:
             return False  # not readable: the step itself reports what is wrong
+        try:
+            enabler = (await ask_nodes(page, [node], _ENABLER_JS, element=True))[0]
+        except Exception:
+            enabler = None  # refused all the same, without the suggestion
         text = f"[red]Not performed:[/red] {escape(self._named(node, mark=False))} is disabled."
         for at, item in enumerate(self._items, 1):
             if enabler is not None and item.backend_node_id == enabler:
