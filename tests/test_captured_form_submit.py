@@ -44,6 +44,21 @@ document.getElementById('app').appendChild(f);
 const b = document.createElement('button'); b.type = 'button'; b.textContent = '%(button)s';
 b.onclick = () => f.submit(); document.body.appendChild(b);
 </script>"""
+COMMENT = """<html><head><title>Order %(order)s</title></head><body>
+<input type="hidden" name="form_key" value="%(key)s">
+<textarea id="c" aria-label="Comment"></textarea>
+<button type="button" onclick="send()">Submit Comment</button><div id="out"></div>
+<script>function send() {
+  const text = document.getElementById('c').value;
+  const key = document.querySelector('[name=form_key]').value;
+  const json = %(json)s;
+  fetch('/orders/%(order)s/comment/' + (json ? 'json' : 'add'), {
+    method: 'POST',
+    headers: json ? {'Content-Type': 'application/json'} : {'X-Requested-With': 'XMLHttpRequest'},
+    body: json ? JSON.stringify({comment: text})
+               : new URLSearchParams({form_key: key, comment: text}),
+  }).then(r => r.text()).then(t => { document.getElementById('out').textContent = t; });
+}</script></body></html>"""
 LOGIN = '<html><body><form method="post"><input name="pw" type="password"></form></body></html>'
 
 
@@ -150,11 +165,14 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, LOGIN)
         elif self.mode == "empty" and parts[-1] == "ship":
             self._send(204)
-        elif parts[-1] == "ship" or parts[0] == "reviews":
+        elif parts[-1] in ("ship", "comment", "json-comment") or parts[0] == "reviews":
             sid = self._sid() or f"s{len(self.keys) + 1}"
             type(self).keys.append(f"fk-{sid}-Zq9")
             number = int(parts[1])
             page = _ship(number, self.keys[-1])
+            if "comment" in parts[-1]:
+                json_body = "true" if parts[-1] == "json-comment" else "false"
+                page = COMMENT % {"order": number, "key": self.keys[-1], "json": json_body}
             if parts[0] == "reviews":
                 record = self.reviews.get(number, _record(number))
                 page = _review_page(number, self.keys[-1], record)
@@ -181,6 +199,20 @@ class _Shop(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if self.mode == "rate_limited":
             self._send(429, "slow down", Retry_After="0")
+        elif parts[-2:] == ["comment", "json"]:
+            self._send(200, '{"ok": true}', "application/json")
+        elif parts[-2:] == ["comment", "add"]:
+            sent["requested_with"] = self.headers.get("X-Requested-With")
+            if fields.get("form_key") != f"fk-{self._sid()}-Zq9":
+                error = {"error": True, "message": "Invalid Form Key. Please refresh the page."}
+                self._send(200, json.dumps(error), "application/json")
+            elif not fields.get("comment"):
+                error = {"error": True, "message": "Please enter a comment."}
+                self._send(200, json.dumps(error), "application/json")
+            elif self.mode == "fragment":
+                self._send(200, f"<ul><li>{fields['comment']}</li></ul>")
+            else:
+                self._send(200, '{"error": false}', "application/json")
         elif parts[0] not in ("orders", "reviews"):
             self._send(302, Location="/saved")
         elif fields.get("form_key") != f"fk-{self._sid()}-Zq9":
@@ -686,6 +718,95 @@ def test_password_typed_into_a_script_built_form_is_not_saved_or_shown(
     assert "Not registered" in out and "current" in out
     assert SECRET not in out and SECRET not in _stored(data_dir)
     assert _get_registry().get_site(site_key(base_url)) is None
+
+
+# --- a form sent by fetch/XHR (issue #127) -----------------------------------
+
+
+def test_form_posted_by_fetch_is_offered_registered_and_judged_by_its_json(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # [1] Comment  [2] the button whose script posts the form with fetch.
+    code, out = _session(
+        f"{base_url}/orders/230/comment", data_dir, "fill 1 Hello", "2", "y", "done", "y"
+    )
+    assert code == 0, out
+    assert "may submit or change something" in out  # confirmed before the step
+    assert "Form POST /orders/230/comment/add (2 fields, sent by fetch/XHR)" in out
+    assert "Registered write action" in out and "--submit" in out
+    # The POST answered JSON, yet it is this write action only: no plain API endpoint.
+    assert "No spec, client or report was written" in out
+    assert [p["fields"]["comment"] for p in _Shop.posts] == ["Hello"]
+
+    actions = _get_registry().get_site(site_key(base_url)).actions
+    assert len(actions) == 1 and not is_replay_safe(actions[0].endpoint)
+    captured = actions[0].endpoint.html_form_submit["captured"]
+    assert captured["xhr"] is True
+    assert captured["fields"] == [
+        {"name": "form_key", "from": "page"}, {"name": "comment", "value": "Hello"},
+    ]
+    assert not any(key in _stored(data_dir) or key in out for key in _Shop.keys)
+
+    name = actions[0].name
+    refused = _run(base_url, name, "comment=Again")
+    assert refused["confirmation_required"] is True and len(_Shop.posts) == 1
+
+    result = _run(base_url, name, "comment=Again", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"] == {"form_key": _Shop.keys[-1], "comment": "Again"}
+    assert _Shop.posts[-1]["requested_with"] == "XMLHttpRequest"
+
+    # A 2xx whose JSON carries an error flag is not success, and is sent once.
+    result = _run(base_url, name, "comment=", "--submit")
+    assert result["outcome"] == "failed" and result["submitted"] is True, result
+    assert "Please enter a comment." in result["error"] and result["requires_review"] is True
+    assert len(_Shop.posts) == 3
+
+
+def test_form_posted_by_fetch_that_answers_a_fragment_is_still_offered(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # What the report came from: an HTML fragment is no API call, so nothing was said.
+    _Shop.mode = "fragment"
+    code, out = _session(
+        f"{base_url}/orders/230/comment", data_dir, "fill 1 Hello", "2", "y", "done", "y"
+    )
+    assert code == 0, out
+    after = out.split('Clicking button "Submit Comment" caused 0 API call(s)')[1]
+    assert "Form POST /orders/230/comment/add (2 fields, sent by fetch/XHR)" in after
+    result = _run(base_url, _action(base_url).name, "comment=Again", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["fields"]["comment"] == "Again"
+
+
+def test_json_body_posted_by_fetch_is_named_but_not_offered(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    code, out = _session(
+        f"{base_url}/orders/230/json-comment", data_dir, "fill 1 Hello", "2", "y", "done", "n"
+    )
+    assert "POST /orders/230/comment/json was sent by fetch/XHR with a JSON body" in out
+    assert "Register the captured form POST" not in out
+
+
+@pytest.mark.parametrize(
+    ("body", "verdict"),
+    [
+        ('{"error": false, "id": 3}', ""),
+        ('{"ok": true, "message": "Saved"}', ""),
+        ('{"error": true, "message": "Bad key"}', "Bad key"),
+        ('{"error": "Not allowed"}', "Not allowed"),
+        ('{"errors": ["Too long"]}', '["Too long"]'),
+        ('{"errors": []}', ""),
+        ('{"success": false}', "an error flag is set"),
+        ("<ul><li>Hello</li></ul>", None),
+        ("[1, 2]", None),
+    ],
+)
+def test_json_answer_is_an_error_only_with_an_explicit_flag(body: str, verdict: object) -> None:
+    from site2cli.content.captured_forms import json_error
+
+    assert json_error(body) == verdict
 
 
 # --- review findings on the template itself ---------------------------------

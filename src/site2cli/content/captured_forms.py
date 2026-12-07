@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import json
 import re
 import secrets as _random
 from collections.abc import Iterable
@@ -43,6 +44,8 @@ class FormPost:
     pairs: list[tuple[str, str]]
     password_names: set[str] = field(default_factory=set)  # type=password inputs on the page
     multipart: bool = False  # sent as multipart/form-data rather than urlencoded
+    xhr: bool = False  # sent by fetch/XHR rather than by a navigating form (issue #127)
+    requested_with: bool = False  # ... with an X-Requested-With header
 
 
 def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
@@ -82,6 +85,28 @@ def encode_multipart(pairs: list[tuple[str, str]], boundary: str = "") -> tuple[
         )
     body = "".join(parts) + f"--{boundary}--\r\n"
     return body.encode(), f"multipart/form-data; boundary={boundary}"
+
+
+def json_error(body: str) -> str | None:
+    """What a JSON answer to a submission says went wrong (issue #127).
+
+    ``None``: the body is not a JSON object, so the HTML rule applies. ``""``:
+    a JSON object with no error flag. Otherwise the error, in the site's words.
+    The flags: a truthy ``error``, a non-empty ``errors``, or ``success: false``.
+    """
+    # ponytail: only these top-level flags; a site that reports failure in other
+    # words (``status: "fail"``) reads as success. Upgrade: a per-action marker.
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not (data.get("error") or data.get("errors") or data.get("success") is False):
+        return ""
+    said = [data.get(k) for k in ("message", "messages", "error", "errors")]
+    text = next((v for v in said if v and v is not True), "an error flag is set")
+    return (text if isinstance(text, str) else json.dumps(text))[:200]
 
 
 def _relative(url: str) -> str:

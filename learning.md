@@ -277,6 +277,26 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   (10) A HAR's `postData.text` is what consumers read: for a multipart body it is rebuilt
   from the redacted parts with the same boundary, beside `params`.
   These fixes were tested on the local fixture; they have not been re-run on that admin.
+- **A control the list filters out must not be the only handle on its children (#127).**
+  Chromium reports `<select multiple>` (and `role=listbox`) as `listbox`, not `combobox`. Only
+  its options had an index, and the interactive list leaves options out, so Websites and
+  Customer Groups were invisible and unselectable. The listbox is now indexed and listed with
+  its options (`*` marks the chosen ones); `select N A,B` chooses exactly those (a native
+  select through `select_option`, a `role=listbox` by clicking the options whose state must
+  change). A step that selects several options is not saved to a workflow.
+- **"0 API calls" meant "no response that looks like an API", not "nothing was sent" (#127).**
+  A form sent by fetch/XHR was skipped twice: the form hook kept only navigating POSTs, and the
+  capture keeps a response by its content type or path, so a POST that answers an HTML fragment
+  on a path with no `/api/` in it was dropped as `non_api`. The request is the evidence, so the
+  hook now keeps a urlencoded or text-only multipart POST sent by fetch/XHR during a click the
+  user confirmed as a write, and offers it under the rules of #122 (it is sent with
+  `X-Requested-With` at run time only when the page sent it). A POST outside a confirmed click
+  and one with a JSON body are named and not offered. Once registered, the same POST is removed
+  from the captured exchanges: when it answers JSON it would otherwise also be written to the
+  spec as a plain endpoint with no `--submit`. After-submit evidence gets a JSON branch: a 2xx
+  JSON object with a truthy `error`, a non-empty `errors` or `success: false` is `failed` (to
+  review); a JSON object without one is success; anything else follows the HTML rule. Fixture
+  only: that the real admin's Submit Comment answers an HTML fragment was not re-checked there.
 
 ## Process notes
 
