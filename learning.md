@@ -800,6 +800,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   (rather than starting over) finished the task in one step. Check the worktree before relaunching.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
+
 - A flaky test's failing assertion says which stage failed: in #146 every assertion on the
   transcript had passed (the late save was seen and offered) and only the registry check failed,
   so the save was refused at registration, not lost. Why it was refused is inferred, not observed
@@ -810,3 +811,74 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   send a late request on events (the check answered, a scripted step ran), never on a timer
   raced against steps. Found on the way and fixed: `done` did not wait when the last click had
   only sent a fetch/XHR form POST, so a save following a slow pre-check was lost.
+
+## Open questions
+
+- Form submission evidence (#123): the fix is checked on a fixture imitating the Magento
+  behaviour, not re-run on the real admin. A site that confirms a save in plain words after
+  redirecting elsewhere is reported for review; a stylesheet-hidden error on a landing page
+  without a success element still fails the run; the cookie carry is on the submit path only.
+- Form submission (`--form-submit`): first exercised against a local fixture only (see #123).
+  The pressed button's name is not sent, a typed password cannot be supplied, multipart forms
+  are refused, error detection is by class name (`error`, `errorlist`, `invalid-feedback`...),
+  `run --session` and MCP callers cannot confirm, and a later full discover puts the action in
+  the generated client as a plain POST to the page path, which is not a submission.
+- Mutate and navigate tasks (96 of 182 on shop-admin) are untested.
+- Table actions: path parameters (#75) and header-aware selection (#74) landed; actions registered
+  earlier with literal paths are not upgraded. Review ratings live on the review edit page,
+  which is a form, not a table, so the 20 rating tasks are still unreachable.
+- Ties: "top-2 best-selling" with two products tied for second failed the scorer. The tool
+  returns rows in report order; how to answer a tie is the caller's decision.
+- Multi-page discover waits the full capture window on every page (about 15 s each).
+- If discovery itself runs logged out, the stub response is what gets recorded as "expected".
+- Stored cookies are one jar per host. Two apps on one host that use the same cookie name and
+  path overwrite each other, and `store_cookies` replaces the whole jar.
+- HAR export now covers all tiers and `--session`; URL-path secrets (Magento `/key/<hash>/`),
+  nested JSON bodies, popups and service-worker requests are not covered.
+- Stored headers are Chromium-only in the browser and are not sent by crawl, monitor or extract.
+- `--header` is sent by the browser to every host the page contacts, third parties included.
+- Colliding operation IDs (`_2` suffixes) fall back to raw HTTP because the executor is not given
+  the action name.
+- Shell completion: bash treats `:` as a word break, so nothing is offered after the colon of a
+  `host:port` site (zsh and fish are fine). Not tried in a real interactive shell.
+- Rate limits: `X-RateLimit-*` headers are read and reported, and a walk stops at `remaining: 0`,
+  but nothing throttles before a request. `--all-pages` covers page-number, offset, `Link` and
+  cursor styles on GET; Stripe-style `starting_after`, relative next URLs, MCP and table actions
+  are not covered, and a legitimately repeated page now stops the walk as incomplete.
+- Spec history has no retention limit and is not wired to self-healing.
+- GraphQL: checked against a public demo API through a replayed trace, not through a browser
+  capture of a real GraphQL site. No introspection, subscriptions, GET queries, persisted queries,
+  `--all-pages` or generated-client methods.
+- Generated tests: most parameterised reads skip, because discovery records no example for
+  `{id}` path parameters.
+- Response bodies: the wait for a body is capped at 10 s; a longer stream is recorded without one.
+- Path parameters: a JSON:API body (`{"type": "users"}`) echoes its own route name and would
+  still merge; two-letter values stay literal; a later single-value capture adds a literal action
+  beside a known pattern. Experiment 13's two-repo GitHub capture is too small to parameterise.
+- Streams: `fetch()`-based event streams are discovered without event names; WebSockets are
+  listed but not runnable, and a WebSocket-only page still reports no API traffic. An open event
+  stream makes the page load twice during capture.
+- Quiet wait: a call fired later than the minimum wait plus the quiet window after the last
+  activity is missed (use `--wait`); on a page holding an open event stream or long-poll the
+  navigation's own network-idle condition still costs about 30 s before the wait begins.
+- WebMCP: listing only, behind `--webmcp`, using a testing API the bundled Chromium 145 has and
+  later versions removed; execution waits for Playwright to bundle Chromium 150+.
+- Accessibility tree: Chromium main frame only, no iframes.
+- Step cache (#102): exercised with a scripted stand-in for the LLM against local pages only;
+  never run against a real site. Only flat text results are remembered.
+- Interactive discovery (#107): checked with a scripted session on a real site, never on a real
+  terminal; a real Ctrl-C at the prompt and the hidden-input path are untested. Calls arriving
+  more than about 3 s after a step are reported with the next step.
+- An intermittent test failure is unidentified: one failure in one full run while several
+  agents were driving browsers on the same machine; five consecutive full runs on the idle
+  machine afterwards all passed (1094 each). Most likely a timing assertion in a real-browser
+  test under load, but the test was never named, so it stays open.
+- Page and form actions: a path can now hold one action per kind, and `--har` records standard
+  non-credential headers given with `-H` (#117); no action reads JSON embedded in page scripts
+  (product material). A form action reads only controls inside a `<form>`; forms built
+  by JavaScript (the product edit page) yield nothing. A page can hold only one kind of HTML
+  action. The direct-API tier does not follow redirects, so a page action's URL is the one asked.
+- Local API server (#9): `serve` is tested against a local fixture only, never a real site. One
+  request at a time; loopback only (no team gateway, no TLS); actions without an endpoint take
+  no arguments; a credential the upstream returns transformed (base64, URL-encoded) is not
+  scrubbed. The issue's FastAPI code generator and webhooks are not built.
