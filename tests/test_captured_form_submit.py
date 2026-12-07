@@ -112,6 +112,36 @@ def _review_page(review: int, key: str, record: dict) -> str:
 <select name="status_id">{options}</select></form>{search}</body></html>"""
 
 
+QTY = "product[quantity_and_stock_status][qty]"
+SPECIAL = "product[special_price]"
+ATTRIBUTE_SET = {237: 9, 721: 4, 1573: 9}
+
+
+def _admin_save(product: int) -> str:
+    """A long target path with several id-like segments, as a shop admin has."""
+    return (
+        f"/admin/catalog/product/save/id/{product}/type/simple/store/0"
+        f"/set/{ATTRIBUTE_SET[product]}/back/edit"
+    )
+
+
+def _admin_fields(product: int) -> list[tuple[str, str]]:
+    """What each product's form posts: only product 237 has a quantity field."""
+    stock = [(QTY, "100")] if product == 237 else []
+    return [("product[name]", f"Tee {product}"), (SPECIAL, ""), *stock]
+
+
+def _admin_page(product: int) -> str:
+    """A product form built by script and sent as multipart: no field is in the HTML."""
+    fields = "".join(
+        f"add('input', '{name}', '{name}', '{value}');" for name, value in _admin_fields(product)
+    )
+    return "<html><body>" + SCRIPT % {
+        "action": _admin_save(product), "enctype": "f.enctype = 'multipart/form-data';",
+        "fields": fields, "button": "Save",
+    } + "</body></html>"
+
+
 def _record(review: int) -> dict:
     return {
         "nickname": f"nick{review}", "title": f"Title {review}", "detail": "d", "status_id": "1"
@@ -175,6 +205,8 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, ACCOUNT)
         elif parts[0] == "catalog":
             self._send(200, PRECHECK)
+        elif parts[0] == "admin":
+            self._send(200, _admin_page(int(parts[-1])))
         elif parts[0] == "cms":
             # The form is in the HTML only in mode "cms_html": else a script builds it.
             page = self.pages[int(parts[-1])]
@@ -188,6 +220,7 @@ class _Shop(BaseHTTPRequestHandler):
             price = {
                 "enabled": '<input name="product[price]" value="">',
                 "disabled": '<input name="product[price]" value="" disabled>',
+                "priced": '<input name="product[price]" value="70.00">',
             }.get(self.mode, "")
             self._send(
                 200,
@@ -591,11 +624,14 @@ def test_multipart_capture_is_sent_as_multipart(base_url: str) -> None:
     }
 
 
-def test_different_field_sets_are_not_merged(base_url: str) -> None:
+def test_different_field_sets_of_one_step_are_one_group(base_url: str) -> None:
     from site2cli.content.captured_forms import group_posts
 
+    # A script-built form posts another set of fields per record (issue #127);
+    # another target is still another step.
     a, b = _post(base_url, 230), _post(base_url, 231, extra="1")
-    assert [len(g) for g in group_posts([a, b, _post(base_url, 233)])] == [2, 1]
+    other = _review(base_url, 5, "save")
+    assert [len(g) for g in group_posts([a, b, other, _post(base_url, 233)])] == [3, 1]
 
 
 def test_rate_limited_submission_is_sent_once(base_url: str) -> None:
@@ -1272,13 +1308,13 @@ def test_overridden_body_id_never_carries_the_captured_records_content(base_url:
     assert clash["invalid_arguments"] and len(_Shop.posts) == sent, clash
 
 
-def _product(base_url: str):
+def _product(base_url: str, price: str = ""):
     from site2cli.content.captured_forms import FormPost
 
     return FormPost(
         page=f"{base_url}/product/edit",
         url=f"{base_url}/product/save",
-        pairs=[("product[name]", "Tee"), ("product[price]", ""), ("product[sku]", "T-1")],
+        pairs=[("product[name]", "Tee"), ("product[price]", price), ("product[sku]", "T-1")],
     )
 
 
@@ -1371,3 +1407,127 @@ def test_repeated_name_takes_the_fresh_values_as_a_group() -> None:
     captured, _, error = build([post], hidden_inputs(html, post.url, post.page))
     assert not error, error
     assert replay_pairs(captured, html, {}, **where)[0] == [("on", "0"), ("on", "1")]
+
+
+# --- several records in one session; fields as arguments; cleared fields (#127) ---
+
+
+def _admin(base_url: str, product: int) -> FormPost:
+    return FormPost(
+        page=f"{base_url}/admin/catalog/product/edit/id/{product}/",
+        url=base_url + _admin_save(product),
+        pairs=_admin_fields(product),
+        multipart=True,
+    )
+
+
+def _offer(base_url: str, *posts: FormPost):
+    """Register every group, in order, as answering `y` to each offer at `done` does."""
+    groups = group_posts(list(posts))
+    return groups, [_register(base_url, *group) for group in groups][-1]
+
+
+def test_three_records_with_different_field_sets_merge_into_one_action(base_url: str) -> None:
+    # Each product posts its own set of fields, so no two captures have the same
+    # names: each was a step of its own and replaced the one before.
+    groups, (action, note) = _offer(base_url, *(_admin(base_url, n) for n in (237, 721, 1573)))
+    assert [len(group) for group in groups] == [3] and action is not None, note
+    captured = action.endpoint.html_form_submit["captured"]
+    target = "/admin/catalog/product/save/id/{id}/type/simple/store/0/set/{set_id}/back/edit"
+    assert action.endpoint.path_pattern == target and captured["captures"] == 3
+    assert captured["page"] == "/admin/catalog/product/edit/id/{id}/"
+    assert "defaults" not in captured
+    assert len(_get_registry().get_site(site_key(base_url)).actions) == 1
+    assert captured["fields"] == [
+        {"name": "product[name]"},  # differed: no record's name is kept
+        {"name": SPECIAL, "value": ""},
+        {"name": QTY, "optional": True},  # only one record posted it
+    ]
+    required = {p.name for p in action.endpoint.parameters if p.required}
+    assert required == {"id", "set_id", "product[name]"}
+    assert "captured for 3 records: id, set_id differed" in note
+    assert "required arguments too, and no value is kept for them: product[name]" in note
+    assert f"sent only when passed: {QTY}" in note
+
+    missing = _run(base_url, action.name, "id=721", "set_id=4", "--submit")
+    assert missing["invalid_arguments"] and "product[name]" in missing["error"], missing
+    result = _run(base_url, action.name, "id=721", "set_id=4", "product[name]=Polo", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1] == {
+        "path": "/admin/catalog/product/save/id/721/type/simple/store/0/set/4/back/edit",
+        "multipart": True,
+        "fields": {"product[name]": "Polo"},
+    }
+    assert result["omitted_fields"] == [SPECIAL, QTY]
+
+
+def test_field_any_capture_posted_is_an_optional_argument(base_url: str) -> None:
+    # Product 237 posted the quantity, the later products did not: the action
+    # kept only the last capture, and the field was an unknown argument.
+    _, (action, note) = _offer(base_url, *(_admin(base_url, n) for n in (237, 721, 1573)))
+    assert action is not None, note
+    optional = {p.name for p in action.endpoint.parameters if not p.required}
+    assert optional == {QTY, SPECIAL}
+    result = _run(
+        base_url, action.name, "id=237", "set_id=9", "product[name]=Tee", f"{QTY}=5",
+        f"{SPECIAL}=3", "--submit",
+    )
+    assert result["outcome"] == "success" and "omitted_fields" not in result, result
+    # A field left out because its captured value was empty is sent when passed.
+    assert _Shop.posts[-1]["fields"] == {"product[name]": "Tee", SPECIAL: "3", QTY: "5"}
+
+
+def test_page_held_field_stays_no_argument_when_field_sets_differ() -> None:
+    from site2cli.content.captured_forms import build
+
+    a = _form([("form_key", "k1"), ("name", "A"), ("qty", "1")], page="http://h/p/1")
+    b = _form([("form_key", "k2"), ("name", "B")], page="http://h/p/2")
+    captured, parameters, error = build([a, b, b], {"form_key": ["k3"]})
+    assert not error, error
+    assert captured["fields"][0] == {"name": "form_key", "from": "page"}
+    assert [(p.name, p.required) for p in parameters] == [
+        ("p_id", True), ("name", True), ("qty", False),
+    ]
+
+
+def test_three_script_built_multipart_saves_in_one_session_are_one_action(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # 237: [1] name [2] special price [3] quantity [4] Save; the others have no quantity.
+    edit = "/admin/catalog/product/edit/id"
+    code, out = _session(
+        f"{base_url}{edit}/237/", data_dir,
+        "4", "y", f"go {edit}/721/", "3", "y", f"go {edit}/1573/", "3", "y", "done", "y",
+    )
+    assert code == 0, out
+    flat = " ".join(out.split())
+    assert len(_Shop.posts) == 3 and out.count("Register the captured form POST") == 1, out
+    assert "captured for 3 records" in flat and "product[name]" in flat
+    action = _action(base_url)
+    assert action.endpoint.html_form_submit["captured"]["captures"] == 3
+    result = _run(
+        base_url, action.name, "id=1573", "set_id=9", "product[name]=Cap", f"{QTY}=5", "--submit"
+    )
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["path"] == _admin_save(1573) and _Shop.posts[-1]["multipart"]
+    assert _Shop.posts[-1]["fields"] == {"product[name]": "Cap", QTY: "5"}
+
+
+def test_empty_value_posted_for_a_field_that_held_one_is_noted_at_registration(
+    base_url: str,
+) -> None:
+    said = "posted an empty value for product[price]"
+    # An earlier capture of the same record in the session posted a price.
+    action, note = _register(base_url, _product(base_url, "70.00"), _product(base_url))
+    assert action is not None and said in note and "may have cleared" in note, note
+    assert "70.00" not in note
+
+    # The page's own form holds a price (static HTML).
+    _Shop.mode = "priced"
+    action, note = _register(base_url, _product(base_url))
+    assert action is not None and said in note, note
+
+    # Nothing known about the field before the step: no note, and no guess.
+    _Shop.mode = "ok"
+    action, note = _register(base_url, _product(base_url))
+    assert action is not None and "empty value" not in note, note

@@ -36,6 +36,7 @@ from site2cli.content.captured_forms import (
     FormPost,
     _relative,
     build,
+    cleared_fields,
     group_posts,
     hidden_inputs,
     literal_ids,
@@ -604,7 +605,7 @@ async def register_form_post(
     *,
     confirm: Callable[[str], bool] | None = None,
 ) -> tuple[SiteAction | None, str]:
-    """Register one captured step (one or two posts of it) as a write action.
+    """Register one captured step (one or more posts of it) as a write action.
 
     The action is named after the POST's target path, so two buttons of one
     page (save, delete) are two actions. An action that already submits to a
@@ -617,7 +618,7 @@ async def register_form_post(
     """
     from site2cli.tiers.direct_api import DirectAPIExecutor, _origin
 
-    for post in posts[:2]:
+    for post in posts:
         for url in (post.page, post.url):
             # site_key drops the scheme: a form captured on https would be replayed
             # from a relative path on an http base URL, credentials in cleartext.
@@ -713,7 +714,7 @@ async def register_form_post(
         )
     others = [a for a in site.actions if a is not existing]
     registry.add_site(site.model_copy(update={"actions": [*others, action]}))
-    # ponytail: ids become arguments only from two captures in one session; a
+    # ponytail: ids become arguments only from captures of one session; a
     # capture in a later session replaces the action instead of merging into it.
     if captured.get("defaults") or not captured["params"]:
         # A delete or cancel captured once has already happened: say so plainly.
@@ -724,9 +725,29 @@ async def register_form_post(
             " in one session to turn every id into an argument"
         )
     else:
+        records = len({(post.page, post.url) for post in posts})
         note = (
-            f"captured for 2 records: {', '.join(captured['params'])} differed and"
+            f"captured for {records} records: {', '.join(captured['params'])} differed and"
             " became required arguments"
+        )
+    varied = [p.name for p in parameters if p.required and p.name not in captured["params"]]
+    if varied:
+        note += (
+            ". Field(s) whose values differed between the captures are required arguments"
+            f" too, and no value is kept for them: {', '.join(varied)}"
+        )
+    partial = [f["name"] for f in captured["fields"] if f.get("optional")]
+    if partial:
+        note += (
+            ". Field(s) not posted in every capture are optional and sent only when passed: "
+            f"{', '.join(partial)}"
+        )
+    cleared = cleared_fields(posts, html)
+    if cleared:
+        note += (
+            f". Note: the captured step posted an empty value for {', '.join(cleared)}, which"
+            " held a value before (on the form's page, or in an earlier capture of the same"
+            " record): the captured step itself may have cleared it on that record"
         )
     return action, note + replaced
 

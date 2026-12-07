@@ -343,6 +343,23 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   Not done: a pre-check that answers JSON is still a captured API call, so it is still
   registered as a plain POST action; a site that really saves twice (XHR, then the same
   fields elsewhere) loses the first offer. Tested on a local fixture only.
+- "The same step" was decided by the field names, and a script-built form has no fixed set of
+  them (#127). Saving three products in one session registered only the last: captures were
+  grouped by page, target and the exact list of field names, each product posts its own list,
+  so each was a step of its own; all three got the same templated path, and the later one
+  replaced the earlier without a word. The same loss explains an "unknown argument" for a
+  field an earlier capture had posted and the last one had not. Now a step is its page and
+  target (ids set aside); fields are lined up by name (numbers set aside) and occurrence over
+  any number of captures. A value that differs is a required argument with no value kept; a
+  field not every capture posted is an optional argument, sent only when passed; registration
+  names both lists. Cost: a product form captured on several records needs every differing
+  field (name, SKU, price) passed on each run, and a name posted several times with differing
+  values still refuses the merge. Registration also notes a field the step posted empty when
+  a value is known for it: from an earlier capture of the same record, or from the page's own
+  HTML form. The page is read after the step ran, so for a script-built form captured once
+  nothing is known and nothing is said. Reasoned from the code and shown on a local fixture
+  with real Chromium; the admin itself was not re-run, so that its captures differ in field
+  names is an inference, not an observation.
 
 ## Process notes
 
