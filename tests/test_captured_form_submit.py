@@ -840,6 +840,8 @@ def test_fetch_precheck_before_the_real_save_is_skipped_and_only_the_save_is_off
     assert code == 0, out
     assert [p["path"] for p in _Shop.posts] == ["/catalog/5/validate", "/catalog/5/save"]
     flat = " ".join(out.split())
+    # Counted when the response arrives: the page navigates at once, so whether the
+    # body read finishes within the step's wait is a matter of timing.
     assert 'Clicking button "Save" caused 1 API call(s) and 1 form POST:' in flat
     assert (
         "Form POST /catalog/5/validate (2 fields, sent by fetch/XHR) was seen and skipped:"
@@ -881,6 +883,48 @@ def test_only_an_earlier_fetch_post_of_the_same_fields_to_another_target_is_a_pr
     # The navigating POST is offered first, whatever order the two were sent in.
     lone = post("http://h/comment", "comment", xhr=True)
     assert group_posts([lone, save]) == [[save], [lone]]
+
+
+def test_group_holding_a_navigating_post_is_offered_before_an_all_xhr_group() -> None:
+    def post(url: str, name: str, xhr: bool) -> FormPost:
+        return FormPost(page="http://h/p", url=url, pairs=[(name, "v")], xhr=xhr)
+
+    comment = post("http://h/comment", "comment", True)
+    by_xhr, by_form = post("http://h/save", "name", True), post("http://h/save", "name", False)
+    # The two /save posts are one group whose first post was sent by XHR.
+    assert group_posts([comment, by_xhr, by_form]) == [[by_xhr, by_form], [comment]]
+
+
+def test_step_line_counts_a_response_that_arrived_even_if_its_body_is_still_unread() -> None:
+    # What CI showed once (#130): the page navigated right after a fetch answered, the
+    # body read did not finish within the step's wait, and the line said "0 API call(s)".
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from site2cli.discovery.interactive import InteractiveSession
+
+    class Page:
+        url = "http://h/saved"
+
+        async def wait_for_load_state(self, *args: object, **kwargs: object) -> None: ...
+
+        async def wait_for_timeout(self, ms: int) -> None: ...
+
+    exchange = SimpleNamespace(request=SimpleNamespace(method="POST", url="http://h/validate"))
+    capture = SimpleNamespace(stats=SimpleNamespace(seen=1, kept=1), exchanges=[])
+    out = io.StringIO()
+    console = Console(file=out, width=200)
+    session = InteractiveSession(capture, "http://h/p", lambda _: None, console)
+    asyncio.run(session._report(Page(), "Clicking Save"))
+    assert "Clicking Save caused 1 API call(s):" in out.getvalue()
+    assert "1 response(s) not read yet: named with a later step" in out.getvalue()
+
+    capture.exchanges.append(exchange)  # the read finishes during the next step
+    asyncio.run(session._report(Page(), "Fill on Name"))
+    later = out.getvalue().split("Fill on Name")[1]
+    assert later.startswith(" caused 0 API call(s):") and "POST /validate" in later
+    assert "(1 of these answered an earlier step)" in later
 
 
 @pytest.mark.parametrize(

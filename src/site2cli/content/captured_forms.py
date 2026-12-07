@@ -134,8 +134,9 @@ def group_posts(posts: list[FormPost]) -> list[list[FormPost]]:
     groups: dict[tuple, list[FormPost]] = {}
     for post in posts:
         groups.setdefault(_shape(post), []).append(post)
-    # A navigating POST is offered before one sent by fetch/XHR (the sort is stable).
-    return sorted(groups.values(), key=lambda group: group[0].xhr)
+    # A group holding a navigating POST is offered before one sent only by fetch/XHR
+    # (the sort is stable).
+    return sorted(groups.values(), key=lambda group: all(post.xhr for post in group))
 
 
 def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:

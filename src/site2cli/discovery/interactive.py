@@ -92,6 +92,8 @@ class InteractiveSession:
     _items: list[A11yNode] = field(default_factory=list)
     _offset: int = 0
     _reported: int = 0
+    _kept_reported: int = 0  # responses counted in a step line so far
+    _unread: int = 0  # ... of which the body had not been read at the last report
 
     def _say(self, text: str) -> None:
         text = self._clean(text)
@@ -376,6 +378,13 @@ class InteractiveSession:
                 break
         new = self.capture.exchanges[self._reported :]
         self._reported = len(self.capture.exchanges)
+        # A call is counted when its response arrives, not when its body has been
+        # read: a page that navigates right after a fetch answers can leave that
+        # read unfinished past the wait above, and the line then said 0 (PR #130).
+        count = self.capture.stats.kept - self._kept_reported
+        self._kept_reported = self.capture.stats.kept
+        late = min(len(new), self._unread)  # read only now: counted with an earlier step
+        self._unread = max(self.capture.stats.kept - len(self.capture.exchanges), 0)
         calls: dict[str, int] = {}
         for ex in new:
             key = f"{ex.request.method} {urlsplit(ex.request.url).path}"  # no query: may be secret
@@ -387,12 +396,18 @@ class InteractiveSession:
         self.form_posts[self._posts_reported :] = [p for p, c in zip(step, checks) if c is None]
         offered = len(step) - len(checks) + checks.count(None)
         self._say(
-            f"{escape(what)} caused {len(new)} API call(s)"
+            f"{escape(what)} caused {count} API call(s)"
             + (f" and {offered} form POST" if offered else "")
-            + (":" if new or step else ".")
+            + (":" if new or step or self._unread else ".")
         )
-        for key, count in calls.items():
-            self._say(f"  [bold]{escape(key)}[/bold]" + (f" x{count}" if count > 1 else ""))
+        for key, times in calls.items():
+            self._say(f"  [bold]{escape(key)}[/bold]" + (f" x{times}" if times > 1 else ""))
+        if late:
+            self._say(f"  [dim]({late} of these answered an earlier step)[/dim]")
+        if self._unread:
+            self._say(
+                f"  [dim]{self._unread} response(s) not read yet: named with a later step[/dim]"
+            )
         for post, real in zip(step, checks):
             self._say(
                 f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"

@@ -337,7 +337,9 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   the check and lost the save. Rule: within one confirmed step, a fetch/XHR POST whose field
   names all appear in a later POST to another path is a pre-check: said once, not offered.
   A navigating POST is offered before an XHR one. The step line now counts form POSTs
-  ("caused 0 API call(s) and 1 form POST") instead of contradicting the line under it.
+  ("caused 0 API call(s) and 1 form POST") instead of contradicting the line under it, and
+  counts an API call when its response arrives: CI once said 0 because the page navigated
+  before the body read finished within the wait (not reproduced locally; shown with a stand-in).
   Not done: a pre-check that answers JSON is still a captured API call, so it is still
   registered as a plain POST action; a site that really saves twice (XHR, then the same
   fields elsewhere) loses the first offer. Tested on a local fixture only.
