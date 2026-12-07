@@ -300,6 +300,16 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   A flash error is shown once, so it is not in the second GET and still fails the run.
   Not done: a save the server accepts with an empty required price is still a success here;
   an error a page shows on every visit beside a success message is taken for static.
+  Review of that fix found four ways the new evidence could itself be wrong, each reproduced
+  first. "The form sharing the most field names" let a search form stand in for a
+  script-built save form, so fresh values are read only from the one form that posts to the
+  captured target (as hidden fields already were), else nothing is known. A repeated name
+  took fresh values one by one and fell back to captured ones when they ran out (captured
+  A,B; now C; sent C,B): the form's values for a name now go as one group. The second GET's
+  body was used whatever its status, so an error page repeating the text made a real error
+  look static: only a 200 counts. Hidden text was matched by substring ("Required field
+  help" hid "Required"): whole messages only. Reading more from the page means every new
+  source needs the same question the first one got: is this the form, the page, the message?
   Tested on the local fixture only.
 
 ## Process notes

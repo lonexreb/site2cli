@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit
 
-from site2cli.content.forms import parse_forms, submission
+from site2cli.content.forms import HtmlForm, parse_forms, submission
 from site2cli.discovery.analyzer import _normalize_path
 from site2cli.har import _SECRET_NAME
 from site2cli.models import ParameterInfo
@@ -123,6 +123,18 @@ class _Hidden(HTMLParser):
             self.values.setdefault(attr["name"], set()).add(attr.get("value", ""))
 
 
+def _posting(html: str, target: str, page: str) -> list[HtmlForm]:
+    """The forms in the HTML that post to ``target`` (actions resolved against ``page``)."""
+    wanted = urlsplit(target).path.rstrip("/")
+    return [
+        form
+        for form in parse_forms(html)
+        if target
+        and form.method == "post"
+        and urlsplit(urljoin(page, form.action)).path.rstrip("/") == wanted
+    ]
+
+
 def hidden_inputs(html: str, target: str = "", page: str = "") -> dict[str, list[str] | None]:
     """The page's hidden inputs: ``{name: values}``.
 
@@ -139,14 +151,7 @@ def hidden_inputs(html: str, target: str = "", page: str = "") -> dict[str, list
     """
     # ponytail: a token kept only in a script variable or a <meta> tag is not
     # found. Upgrade: read meta[name=csrf-token] and named JS variables.
-    wanted = urlsplit(target).path.rstrip("/")
-    posting = [
-        form
-        for form in parse_forms(html)
-        if target
-        and form.method == "post"
-        and urlsplit(urljoin(page, form.action)).path.rstrip("/") == wanted
-    ]
+    posting = _posting(html, target, page)
     if len(posting) == 1:
         own: dict[str, list[str]] = {}
         for control in posting[0].controls:
@@ -385,14 +390,15 @@ def fill(text: str, captured: dict, params: dict, *, encode: bool = False) -> st
     return _SLOT.sub(value, text)
 
 
-def _current(html: str, wanted: set[str]) -> dict[str, list[str]]:
-    """What the page's own form would send now, per field name: the form that
-    shares the most names with ``wanted``."""
-    forms = [(len(wanted & {c.name for c in form.controls}), form) for form in parse_forms(html)]
-    best = max(forms, key=lambda scored: scored[0], default=(0, None))
+def _current(html: str, target: str, page: str) -> dict[str, list[str]]:
+    """What the submitted form would send now, per field name. Only the one
+    form in the HTML that posts to ``target`` is read: when the captured form
+    is built by script, another form with the same field names (a search form)
+    is not it, and nothing is known."""
+    posting = _posting(html, target, page)
     values: dict[str, list[str]] = {}
-    if best[0]:
-        for name, value in submission(best[1], {})[0]:
+    if len(posting) == 1:
+        for name, value in submission(posting[0], {})[0]:
             values.setdefault(name, []).append(value)
     return values
 
@@ -415,8 +421,11 @@ def replay_pairs(
     ``page``). A name stored several times takes the page's values in order;
     a page that holds another number of them than was captured is an error.
 
-    A field that was not given takes the value the fresh page's own form
-    holds for it (issue #126): what was captured may be stale by now. One the
+    A field that was not given takes the value the submitted form (the one
+    posting to ``target``) holds for it in the fresh page (issue #126): what
+    was captured may be stale by now. A name sent several times takes all the
+    form's values for it, as many as there are now, never some of them beside
+    captured ones. One the
     page does not hold takes the captured value, unless that is empty: the
     browser sent an empty value for a control the page shows disabled or fills
     by script, and sending it again would blank what the record holds. Such a
@@ -434,7 +443,14 @@ def replay_pairs(
     names = [fill(item["name"], captured, params) for item in captured["fields"]]
     reads = [n for item, n in zip(captured["fields"], names) if item.get("from") == "page"]
     fresh = {n: list(v) for n, v in hidden.items() if v is not None and len(v) == reads.count(n)}
-    current = _current(html, set(names))
+    current = _current(html, target, page)
+    for name in set(reads):
+        # A hidden value re-read as such is not this name's other occurrence too
+        # (a hidden default and its checkbox share a name).
+        for value in hidden.get(name) or []:
+            if value in current.get(name, []):
+                current[name].remove(value)
+    grouped: set[str] = set()
     pairs: list[tuple[str, str]] = []
     reread: set[str] = set()
     gone: list[str] = []
@@ -449,8 +465,11 @@ def replay_pairs(
                 gone.append(name)
         elif item["name"] in params:
             pairs.append((name, str(params[item["name"]])))
+        elif name in grouped:
+            continue  # sent with the name's first occurrence
         elif current.get(name):
-            pairs.append((name, current[name].pop(0)))
+            pairs += [(name, value) for value in current[name]]
+            grouped.add(name)
         elif moved:
             absent.append(name)
         elif item.get("value"):

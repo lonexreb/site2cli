@@ -75,8 +75,12 @@ class _Shop(BaseHTTPRequestHandler):
             # Not the form's page: the tooltip is new to the run. A flash message
             # is shown once, to the request right after the save.
             first = not any(c[1] == path for c in self.cookies[:-1])
+            if mode == "order_then_500" and not first:
+                # The check's own GET fails, on an error page that repeats the text.
+                error = '<div class="message message-error">Street is required.</div>'
+                return self._send(500, f"<html><body>{error}</body></html>")
             flash = '<div class="message message-success">You updated the address.</div>'
-            if mode == "order_invalid":
+            if mode in ("order_invalid", "order_then_500"):
                 flash += '<div class="message message-error">Street is required.</div>'
             self._send(200, f"<html><body>{ORDER_TOOLTIP}{flash * first}</body></html>")
         elif path == "/admin/dashboard/":
@@ -212,6 +216,28 @@ def test_error_the_landed_page_shows_only_after_the_submit_still_fails(
     assert code == 1 and out["outcome"] == "failed", out
     assert out["error"] == "The page shows an error: Street is required."
     assert [m for m, _, _ in _Shop.cookies].count("POST") == 1
+
+
+def test_failed_check_of_the_landed_page_does_not_hide_a_real_error(
+    server: ThreadingHTTPServer,
+) -> None:
+    server.mode = "order_then_500"  # type: ignore[attr-defined]
+    code, out = _submit(server)
+    assert code == 1 and out["outcome"] == "failed", out
+    assert "Street is required." in out["error"]
+
+
+def test_hidden_text_that_only_contains_the_error_text_does_not_hide_it() -> None:
+    ok = '<div class="message-success">Saved.</div>'
+    landed = {"outcome": "success", "headers": {}, "data": {"text": ""}}
+    landed["data"]["text"] = '<i class="error">Required</i><p hidden>Required field help</p>' + ok
+    assert submit_result(landed, {})["outcome"] == "failed"
+    landed["data"]["text"] = (
+        '<i class="error">Required</i><script type="text/x-t">Required field help</script>' + ok
+    )
+    assert submit_result(landed, {})["outcome"] == "failed"
+    landed["data"]["text"] = '<i class="error">Required</i><p hidden> Required </p>' + ok
+    assert submit_result(landed, {})["outcome"] == "success"
 
 
 def test_error_text_repeated_in_a_template_is_static_beside_a_success_message() -> None:

@@ -459,7 +459,10 @@ class DirectAPIExecutor:
                 # URL or the record) is taken for static too, but only beside a
                 # success message. Upgrade: a per-action success marker.
                 try:
-                    regardless = (await client.get(response.url)).text
+                    again = await client.get(response.url)
+                    # Only the page itself counts: an error page that repeats
+                    # the text says nothing about what is static.
+                    regardless = again.text if again.status_code == 200 else ""
                 except httpx.HTTPError:
                     pass  # no comparison: the errors stand
             result = submit_result(

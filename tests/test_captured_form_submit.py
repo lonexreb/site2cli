@@ -1083,3 +1083,60 @@ def test_unpassed_field_takes_the_fresh_pages_value_not_the_captured_one(base_ur
     _Shop.pages[3]["content"] = "Edited since the capture"
     assert _run(base_url, action.name, "title=T", "--submit")["outcome"] == "success"
     assert _Shop.pages[3] == {"title": "T", "content": "Edited since the capture"}
+
+
+# --- review of the #126 fix ---------------------------------------------------
+
+
+def _visible(action: str, *pairs: tuple[str, str]) -> str:
+    inputs = "".join(f'<input name="{n}" value="{v}">' for n, v in pairs)
+    return f'<form method="post" action="{action}">{inputs}</form>'
+
+
+def test_current_values_come_from_the_submitted_form_never_from_another() -> None:
+    from site2cli.content.captured_forms import build, replay_pairs
+
+    post = _form([("title", "T"), ("content", "C")])  # posts to http://h/p/save
+    captured, _, error = build([post], {})
+    assert not error, error
+    search = _visible("/search", ("title", "searched"), ("content", "for"))
+    save = _visible("/p/save", ("title", "Now"), ("content", "Fresh"))
+    where = {"target": post.url, "page": post.page}
+    # An equal score: the first form on the page is not the submitted one.
+    assert replay_pairs(captured, search + save, {}, **where)[0] == [
+        ("title", "Now"), ("content", "Fresh"),
+    ]
+    # The captured form is built by script: the search form does not stand in.
+    assert replay_pairs(captured, search, {}, **where)[0] == [("title", "T"), ("content", "C")]
+    moved = replay_pairs(captured, search, {}, moved=True, **where)
+    assert moved[0] == [] and "title, content" in moved[3]
+
+
+def test_repeated_name_takes_the_fresh_values_as_a_group() -> None:
+    from site2cli.content.captured_forms import build, replay_pairs
+
+    post = _form([("tags[]", "A"), ("tags[]", "B"), ("t", "x")])
+    captured, _, error = build([post], {})
+    assert not error, error
+    where = {"target": post.url, "page": post.page}
+
+    def page(*chosen: str) -> str:
+        options = "".join(f"<option selected>{v}</option>" for v in chosen)
+        return f'<form method="post" action="/p/save"><select name="tags[]" multiple>{options}</select></form>'  # noqa: E501
+
+    # Captured A,B; the record now holds C alone, or C,D,E: never a mix.
+    assert replay_pairs(captured, page("C"), {}, **where)[0] == [("tags[]", "C"), ("t", "x")]
+    assert replay_pairs(captured, page("C", "D", "E"), {}, **where)[0] == [
+        ("tags[]", "C"), ("tags[]", "D"), ("tags[]", "E"), ("t", "x"),
+    ]
+    # A hidden default re-read from the page is not sent again by its checkbox.
+    post = _form([("on", "0"), ("on", "1")])
+    html = (
+        '<form method="post" action="/p/save"><input type="hidden" name="on" value="0">'
+        '<input type="checkbox" name="on" value="1" checked></form>'
+    )
+    from site2cli.content.captured_forms import hidden_inputs
+
+    captured, _, error = build([post], hidden_inputs(html, post.url, post.page))
+    assert not error, error
+    assert replay_pairs(captured, html, {}, **where)[0] == [("on", "0"), ("on", "1")]

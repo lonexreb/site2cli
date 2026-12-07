@@ -452,8 +452,8 @@ class _MarkerParser(HTMLParser):
     # template/script/style content, on the element or an ancestor. An element
     # only a stylesheet hides looks visible here (see submit_result's `before`),
     # and a hidden element that is never closed hides the rest of the page.
-    # `hidden_text` is the raw text of hidden content: a template kept in a
-    # <script> is one string, so a message split by tags there is not matched.
+    # `hidden_text` is each run of text in hidden content: a message split by
+    # inline tags there is not matched (see _hidden_messages).
     # Upgrade: judge the landing page in the browser tier.
 
     def __init__(self, pattern: re.Pattern[str]) -> None:
@@ -507,6 +507,17 @@ def _markers(html: str, pattern: re.Pattern[str]) -> _MarkerParser:
     return parser
 
 
+def _hidden_messages(chunks: list[str]) -> set[str]:
+    """Whole messages kept in hidden content: each run of text, and the error
+    elements of a template a <script> holds as one string. Whole, so hidden
+    "Required field help" is not a visible "Required"."""
+    found = {_clean([chunk]) for chunk in chunks}
+    for chunk in chunks:
+        if "<" in chunk:
+            found.update(_markers(chunk, _ERROR_CLASS).messages)
+    return found
+
+
 def error_markers(html: str) -> list[str]:
     """Text of the page's visible error elements (at most five)."""
     parser = _markers(html, _ERROR_CLASS)
@@ -549,8 +560,8 @@ def submit_result(
     errors = found.messages[:5] or ["a field is marked invalid"] * found.invalid
     if errors and saved:
         static = set(error_markers(before)) | set(error_markers(regardless))
-        hidden = _clean(found.hidden_text)
-        errors = [e for e in errors if e not in static and e not in hidden]
+        static |= _hidden_messages(found.hidden_text)
+        errors = [e for e in errors if e not in static]
     if errors:
         what = "The form came back with an error" if returned else "The page shows an error"
         return {
