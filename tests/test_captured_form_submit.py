@@ -299,7 +299,10 @@ class _Shop(BaseHTTPRequestHandler):
         elif parts[0] == "notes":
             self._send(200, NOTE_SCRIPT if self.mode == "note_script" else NOTE % "")
         elif parts[0] == "catalog" and self.mode == "late_save":
-            self._send(200, PRECHECK.replace("f.submit()", "setTimeout(() => f.submit(), 900)"))
+            # The save waits for an event, not for a timer (issue #146): the form is
+            # sent when the user next types into Price, once the check has answered.
+            late = "f.elements.price.addEventListener('input', () => f.submit())"
+            self._send(200, PRECHECK.replace("f.submit()", late))
         elif parts[0] == "catalog":
             self._send(200, PRECHECK)
         elif parts[0] == "admin":
@@ -1958,14 +1961,13 @@ def test_unknown_argument_on_a_captured_action_says_how_to_make_it_one(base_url:
 def test_precheck_is_skipped_when_the_save_comes_after_the_steps_wait_has_ended(
     base_url: str, data_dir: Path, chromium: None
 ) -> None:
-    # The save navigates 0.9 s after the check answered: the step's wait on a quiet
-    # page is over by then (about 0.65 s), so the step saw only the check. The
-    # fills are the user doing something else meanwhile (no confirmed step): each
-    # takes at least 0.15 s, so the save has been sent before `done` is over.
+    # The save is sent when Price is next typed into, after the check answered: the
+    # click's step is over by then and saw only the check. No timer (issue #146):
+    # with one, a slow runner had the page leave while a fill was being looked at,
+    # so the fill's text was kept as a possible secret and the save was refused.
     _Shop.mode = "late_save"
     code, out = _session(
-        f"{base_url}/catalog/5/edit", data_dir,
-        "fill 1 Cap", "3", "y", "fill 2 9", "fill 2 9", "fill 2 9", "fill 2 9", "done", "y",
+        f"{base_url}/catalog/5/edit", data_dir, "fill 1 Cap", "3", "y", "fill 2 9", "done", "y"
     )
     assert code == 0, out
     assert [p["path"] for p in _Shop.posts] == ["/catalog/5/validate", "/catalog/5/save"]

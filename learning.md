@@ -800,6 +800,14 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   (rather than starting over) finished the task in one step. Check the worktree before relaunching.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
+- A flaky test's failing assertion says which stage failed: in #146 every assertion on the
+  transcript had passed (the late save was seen and offered) and only the registry check failed,
+  so the save was refused at registration, not lost. The fixture sent it on a 0.9 s timer while
+  the script filled a field to pass the time; on a slow runner the page left while a fill's
+  element was being inspected, an element that cannot be inspected is treated as a secret
+  field, so the typed `9` became a secret and the save (price=9) was refused. Fixtures now
+  trigger a late request by a scripted step's own event, never by a timer raced against steps.
+  Still open: `done` does not wait when the last click's only effect is a possible pre-check.
 
 ## Open questions
 
