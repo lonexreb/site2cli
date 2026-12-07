@@ -40,11 +40,11 @@ from site2cli.content.captured_forms import (
     _short,
     build,
     cleared_fields,
-    edited_fields,
     group_posts,
     hidden_inputs,
     id_name,
     literal_ids,
+    multi_select_edits,
     parse_multipart,
     prechecks,
     step_changes,
@@ -405,6 +405,8 @@ class InteractiveSession:
                         )
                     else:
                         self._note_edit(info, node)
+                        if may_write and self._clicks:
+                            self._clicks.pop()  # an edit that is known, not an unclear click
                         self.trace.add(
                             "check",
                             info=info,
@@ -1131,7 +1133,12 @@ async def register_form_post(
             f"captured for {records} records: {', '.join(captured['params'])} differed and"
             " became required arguments"
         )
-    varied = [p.name for p in parameters if p.required and p.name not in captured["params"]]
+    edited = {f["name"] for f in captured["fields"] if f.get("edited")}  # said by _edits_note
+    varied = [
+        p.name
+        for p in parameters
+        if p.required and p.name not in captured["params"] and p.name not in edited
+    ]
     if varied:
         note += (
             ". Field(s) whose values differed between the captures are required arguments"
@@ -1152,10 +1159,7 @@ def _edits_note(posts: list[FormPost], captured: dict) -> str:
     they are no defaults of the action. Also what could not be told."""
     posted = {name: value for post in reversed(posts) for name, value in post.pairs}
     required = [f["name"] for f in captured["fields"] if f.get("edited")]
-    kept = sorted(
-        edited_fields(posts)
-        & {f["name"] for f in captured["fields"] if f.get("value") is not None}
-    )
+    kept = sorted(multi_select_edits(posts))
     note = ""
     if required:
         shown = [
@@ -1169,11 +1173,16 @@ def _edits_note(posts: list[FormPost], captured: dict) -> str:
         )
     if kept:
         note += (
-            f". {', '.join(kept)} was edited too but is posted more than once (or names the"
-            " record), so it cannot be an argument and is sent as captured"
+            f". {', '.join(kept)} was edited, but a multi-select is sent as captured: a field"
+            " posted once per chosen option cannot be given as an argument (see"
+            " captured_values_sent in the run result)"
         )
     names = {name for post in posts for name, _ in post.pairs}
-    lost = sorted({name for post in posts for name in post.edited} - names)
+    lost = sorted(
+        {name for post in posts for name in post.edited}
+        - names
+        - {re.sub(r"\[\d*\]$", "", name) for name in kept}
+    )
     unclear = list(dict.fromkeys(label for post in posts for label in post.unclear))
     if lost or unclear:
         said = []

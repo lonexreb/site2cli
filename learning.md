@@ -619,10 +619,21 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 
   Not covered: an edit through a control with no name (a switch drawn as a div) cannot be
   matched to a field; registration says which steps it could not attribute and the value
-  stays a captured one. A repeated name (a multi-select) cannot be an argument, so its
-  edit stays captured too, and is said. On a static form a value the page's own script
-  rewrote before the save counts as an edit. Checked on a local script-built fixture in
-  real Chromium only, not on the real site.
+  stays a captured one. An edited multi-select cannot be an argument, so its edit stays
+  captured too, and is said; it is recognised by the control's name followed by `[]` or
+  `[<index>]` in the posted names (`website_ids` posts `website_ids[]`), or by a name
+  posted more than once. On a static form a value the page's own script rewrote before
+  the save counts as an edit.
+
+  The real-site run confirmed the rule (a status toggle is refused when only the price is
+  passed; an unedited capture needs nothing extra) and found three faults in the note, all
+  of the same kind: a sentence written for one case printed in another. A checkbox click
+  is confirmed like any click that may write, so the matched switch was also listed as a
+  click the session "could not tell" about; "differed between the captures" was printed
+  for an edited field after one capture; and an edited multi-select was reported as a
+  control no posted field is named like. A note that contradicts itself is read as a
+  fault of the action, so each sentence now has one condition and a test that it is
+  absent otherwise.
 
 ## Process notes
 

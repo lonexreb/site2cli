@@ -289,11 +289,32 @@ def edited_fields(posts: list[FormPost]) -> set[str]:
     # value the page's own script rewrote before the save counts as an edit.
     # Upgrade: read the form's values in the browser before and after each step.
     names = {name for post in posts for name, _ in post.pairs if name in post.edited}
+    names -= multi_select_edits(posts)
     try:
         names.update(step_changes(posts)[0]["differs"])
     except Exception:
         pass  # a page that cannot be read as a form gives no comparison
     return names
+
+
+def multi_select_edits(posts: list[FormPost]) -> set[str]:
+    """Posted names that are an edited control's name followed by ``[]`` or
+    ``[<index>]`` (``website_ids`` posts ``website_ids[]``), or an edited name
+    posted more than once: an edited multi-select (issue #127). It cannot be
+    given as an argument, so its values stay captured, and that is said."""
+    # ponytail: an indexed name (groups[0]) could be an argument of its own, but
+    # how many there are is the selection, so it is kept whole. Upgrade: a
+    # list-valued argument.
+    found: set[str] = set()
+    for post in posts:
+        names = [name for name, _ in post.pairs]
+        for name in names:
+            base = re.sub(r"\[\d*\]$", "", name)
+            if (base != name and base in post.edited) or (
+                name in post.edited and names.count(name) > 1
+            ):
+                found.add(name)
+    return found
 
 
 def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:
@@ -519,8 +540,7 @@ def build(
             # (So an edit of it leaves nothing behind either, and it stays optional.)
             fields.append({"name": name, "optional": True})
         elif marks.intersection(raws) and not repeated and values not in named:
-            # ponytail: a repeated name (a multi-select) is no argument, so an edit
-            # of one stays a captured value; registration says so.
+            # An edited multi-select is no mark: it stays captured (multi_select_edits).
             fields.append({"name": name, "edited": True})
             required.add(name)
         elif len(set(values)) == 1:
