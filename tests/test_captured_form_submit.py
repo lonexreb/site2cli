@@ -765,6 +765,16 @@ def test_multipart_body_is_read_only_when_it_holds_no_file() -> None:
     )
     assert parse_multipart(kind, file_part) is None  # a chosen file, even an empty one
     assert parse_multipart(kind, None) is None  # a body the browser would not hand over
+    # A part whose body is itself multipart has content, whatever its filename says.
+    nested = empty.replace(
+        "Content-Type: application/octet-stream\r\n\r\n\r\n",
+        "Content-Type: multipart/mixed; boundary=YY\r\n\r\n--YY\r\n\r\nx\r\n--YY--\r\n\r\n",
+    )
+    assert nested != empty and parse_multipart(kind, nested) is None
+    # Two file inputs next to each other keep their order.
+    two = encode_multipart([("title", "T")], [(1, "a"), (1, "b")], boundary="XX")[0].decode()
+    assert two.index('name="a"') < two.index('name="b"')
+    assert parse_multipart(kind, two) == ([("title", "T")], [(1, "a"), (1, "b")])
 
 
 def test_multipart_capture_is_sent_as_multipart(base_url: str) -> None:
@@ -988,6 +998,10 @@ def test_empty_file_part_is_kept_only_when_every_capture_of_the_step_had_it(
     assert action.endpoint.html_form_submit["captured"]["empty_files"] == [[0, "image"]]
     assert "sent empty on every run: image" in note
     _, (action, note) = _offer(base_url, one, _admin(base_url, 721))
+    assert action is None and "file field" in note
+    # The same name posted another number of times (docs[]) is not the same set.
+    twice = replace(two, empty_files=[(0, "image"), (0, "image")])
+    _, (action, note) = _offer(base_url, one, twice)
     assert action is None and "file field" in note
 
 

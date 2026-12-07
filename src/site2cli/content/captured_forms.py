@@ -95,8 +95,11 @@ def parse_multipart(content_type: str, body: str | None) -> Multipart | None:
     for part in message.iter_parts():
         name = part.get_param("name", header="content-disposition")
         filename = part.get_param("filename", header="content-disposition")
+        # A part that is itself multipart has no payload of its own, and is not empty.
+        if name is None or part.is_multipart():
+            return None
         content = part.get_payload(decode=True) or b""
-        if name is None or (filename is not None and (filename or content)):
+        if filename is not None and (filename or content):
             return None
         if filename is not None:
             empty.append((len(pairs), str(name)))
@@ -128,7 +131,8 @@ def encode_multipart(
     # ponytail: the position is a count of text fields, so it shifts when a run
     # sends fewer or more of them than the capture did. Upgrade: store the
     # neighbouring field's name.
-    for at, name in sorted(empty_files, key=lambda e: e[0], reverse=True):
+    # Last first, so that parts with the same position keep their order.
+    for at, name in reversed(sorted(empty_files, key=lambda e: e[0])):
         file = f'{head(name)}; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n'
         parts.insert(min(at, len(pairs)), file)
     body = "".join(parts) + f"--{boundary}--\r\n"
@@ -591,7 +595,8 @@ def build(
     # ponytail: a typed password cannot be supplied later. Upgrade: an argument
     # read from the keyring.
     first = posts[0]
-    if any({n for _, n in p.empty_files} != {n for _, n in first.empty_files} for p in posts):
+    files = sorted(n for _, n in first.empty_files)  # a name as often as it was posted
+    if any(sorted(n for _, n in p.empty_files) != files for p in posts):
         # ponytail: Upgrade: send it only for the records whose page has the input.
         return {}, [], "a file field was left empty in some captures and not posted in others"
     # ponytail: with one capture only path ids can be given; a number inside a
