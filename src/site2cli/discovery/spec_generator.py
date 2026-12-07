@@ -165,6 +165,14 @@ def generate_openapi_spec(api: DiscoveredAPI) -> dict:
                 }
             )
             continue
+        if endpoint.html_form_submit is not None:
+            # A form submission is not a plain POST to its path: it needs a fresh
+            # read of the form's page and the --submit gate, which only `run`
+            # has. Listed here, kept out of `paths` and so out of the clients.
+            spec.setdefault("x-form-submit-actions", []).append(
+                {"operationId": op_id, "path": endpoint.path_pattern}
+            )
+            continue
         path = endpoint.path_pattern
         if path not in spec["paths"]:
             spec["paths"][path] = {}

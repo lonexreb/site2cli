@@ -800,6 +800,11 @@ def discover(
         # field may reach the trace, spec, clients, report or console.
         guided.scrub_capture()
         exchanges, stats = capture.exchanges, capture.stats
+        # A form POST the page sent answers with a page, not an API response, so
+        # it is offered here, on its own, as a write action (#122).
+        from site2cli.discovery.interactive import offer_form_actions
+
+        form_actions = _run_async(offer_form_actions(guided, registry, domain, base_url))
     else:
         async def do_capture():
             goal = action or "explore the main features"
@@ -909,6 +914,15 @@ def discover(
             " still making requests. A longer --wait may capture more.[/yellow]"
         )
 
+    if not api_exchanges and interactive and form_actions:
+        console.print("No API traffic captured; the write action(s) above were registered.")
+        # Said outright: --output, --js-client and --report name files that are not made.
+        console.print(
+            "No spec, client or report was written: they describe API endpoints, and none"
+            " was captured."
+        )
+        console.print("Steps not saved as a workflow: no endpoint was discovered.")
+        return
     if not api_exchanges:
         if stats and stats.seen:
             console.print("[yellow]No API traffic captured.[/yellow]")

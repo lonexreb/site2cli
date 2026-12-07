@@ -225,6 +225,58 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   success element, or the run is `unexpected_response` with `requires_review`; hidden ancestors
   hide their error elements; and an error element the form page already showed word for word
   is passed over only beside a success element. The write is still sent once.
+- **A form built by script is replayed from the request, not from the page (#122).** Static
+  HTML cannot give the fields, options or button a script adds, so `discover --interactive`
+  keeps the urlencoded POST a step made and offers it as a write action. Stored: page and
+  target paths, field names, and the values of fields that are neither secret nor held by the
+  page as a hidden input. A hidden input's value (form key, CSRF token) is read from a fresh
+  page on every run, on the same client, so its cookie goes with it. Ids stay literal after one
+  capture; the same step on a second record in the same session turns every differing path
+  segment and number in a field name into an argument (the same pair of values is the same
+  argument). Limits: only a navigating POST (not fetch/XHR), no file upload, no typed password,
+  a token kept only in a script variable or `<meta>` is not found, a page with a password input
+  is taken for a login page, and a per-session key in the URL path is stored as captured.
+  The first run on a real Magento admin showed three things the fixture had not. (1) Its CMS
+  page and product save forms post `multipart/form-data` with text fields only, so "multipart
+  means upload" refused the forms that mattered most: a multipart body of text parts is now
+  kept and sent as multipart; only a file part is refused (an empty file input still posts
+  one). (2) One page has several writes (Save Review, Delete Review); naming the action after
+  the page made the second silently replace the first. Actions are named after the POST's
+  target path, and replacing one whose target differs asks first. (3) Capturing a delete or
+  cancel performs it, and with one capture the id is literal, so the action could only repeat
+  the step on a record that no longer existed while the server still answered success. The
+  registration now says so and names the literal ids, and a path id of a single capture is an
+  optional argument defaulting to the captured id.
+  A second run on that admin, and a review, showed what that override had opened.
+  (4) **A captured value is one record's content.** Pointing a single capture at another
+  record sent review 1's nickname, title and text into review 2. Run on another id, no
+  captured value is sent: each field takes what that record's own page holds, an argument
+  wins, and a field the page does not hold stops the run by name before anything is sent.
+  (5) **Equal values are not a binding.** The note claimed `status_id` "holds the URL's id"
+  because both were 1. With one capture nothing is inferred from equality; with two, a
+  field that follows the id is bound to it and is no longer an argument of its own.
+  (6) **A field the page holds is never an argument,** whatever its name (`__VIEWSTATE`
+  matches no secret pattern): it is re-read, and redacted in a HAR. A hidden name the page
+  holds with two values, a repeated per-session field, and a repeated field that varies
+  between captures are refused at registration rather than guessed; a hidden default and its
+  ticked checkbox keep one source each.
+  (7) **The site key is not an origin.** It drops the scheme, so a form captured on https
+  could be replayed from a relative path on an http base URL with the stored credentials. A
+  capture is registered only on the scheme the site is registered with.
+  (8) A write action is kept out of the OpenAPI `paths` and the generated clients (listed
+  under `x-form-submit-actions`): a plain POST there would skip the page read and `--submit`.
+  A prompt is printed raw by a terminal, so anything in it is masked first. A multipart body
+  built by the HTTP client is a stream the HAR hook cannot read; it is built here instead.
+  (9) **"Two values on the page" is not ambiguity when the form is known.** The refusal in
+  (6) broke the real Save Review capture: its form holds `stores[]` twice, and another form
+  holds it too. When exactly one form in the HTML posts to the captured target, only its
+  hidden inputs count, and a name it repeats is re-read occurrence by occurrence, in order.
+  The page-wide rule (and its refusal) is left for a form that is not in the HTML, and a
+  different number of occurrences than was captured is refused. A rule written for the
+  script-built case must be checked against the static case it also runs on.
+  (10) A HAR's `postData.text` is what consumers read: for a multipart body it is rebuilt
+  from the redacted parts with the same boundary, beside `params`.
+  These fixes were tested on the local fixture; they have not been re-run on that admin.
 
 ## Process notes
 
