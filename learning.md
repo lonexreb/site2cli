@@ -801,6 +801,17 @@ Newest entries at the bottom of each section. Tracking issue: #52.
 - `gh` shares a 5,000/hr API quota across all agents; avoid tight polling.
 - zsh does not word-split a variable holding a command; `--include=*.py` needs quoting.
 
+- A flaky test's failing assertion says which stage failed: in #146 every assertion on the
+  transcript had passed (the late save was seen and offered) and only the registry check failed,
+  so the save was refused at registration, not lost. Why it was refused is inferred, not observed
+  (the CI log has no transcript): the fixture sent the save on a 0.9 s timer while the script
+  filled a field to pass the time; if the page leaves while a fill's element is being inspected,
+  the element counts as a secret field, the typed `9` becomes a secret and the save (price=9)
+  is refused. Forcing that inspection to fail locally gives exactly the CI result. Fixtures now
+  send a late request on events (the check answered, a scripted step ran), never on a timer
+  raced against steps. Found on the way and fixed: `done` did not wait when the last click had
+  only sent a fetch/XHR form POST, so a save following a slow pre-check was lost.
+
 ## Open questions
 
 - Form submission evidence (#123): the fix is checked on a fixture imitating the Magento

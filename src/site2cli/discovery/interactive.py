@@ -275,19 +275,23 @@ class InteractiveSession:
                 # ponytail: only the last confirmed click is looked at, and a
                 # fetch/XHR sent during this wait is still not credited to it (it
                 # is outside the click's step); a form POST or navigation is.
+                # So may the save a fetch/XHR form POST only checked for (issue #146):
+                # a click whose form POSTs so far were all sent by fetch/XHR, and
+                # which has not left its page, is waited for the same way.
+                # ponytail: this costs a click that saved by fetch/XHR the minimum
+                # wait (3 s) at `done`; nothing tells its POST from a pre-check.
                 last = self._steps
-                if (
-                    last
-                    and last not in self._landed
-                    and last not in self._sent
-                    and not any(post.owner == last for post in self.form_posts)
+                mine = [post for post in self.form_posts if post.owner == last]
+                if last and last not in self._landed and (
+                    all(post.xhr for post in mine) if mine else last not in self._sent
                 ):
                     wait = get_config().capture_wait
                     # The bounds of a plain discover: its minimum, and 15 s at most.
                     await self.capture.wait_quiet(page, wait.min_seconds, 15)
                     self._say(
-                        "The last confirmed click had shown no request of its own: waited for"
-                        " the page to become quiet before the final look."
+                        "The last confirmed click had shown "
+                        + ("only fetch/XHR form POSTs" if mine else "no request of its own")
+                        + ": waited for the page to become quiet before the final look."
                     )
                 await self._report(page, "Since the last step, the page", final=True)
                 self.final_path = unquote(urlsplit(page.url).path)
