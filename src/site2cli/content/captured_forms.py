@@ -33,6 +33,7 @@ _NUMBER = re.compile(r"(\d+)")
 _SLASH = re.compile(r"(/)")
 _WORD = re.compile(r"[A-Za-z][A-Za-z_]*")
 _SLOT = re.compile(r"\{([^{}]+)\}")
+PRECHECK_OVERLAP = 0.9  # share of a fetch/XHR POST's field names a later POST must also carry
 
 
 @dataclass
@@ -196,16 +197,20 @@ def cleared_fields(posts: list[FormPost], html: str) -> list[str]:
 def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:
     """The later POST of the same step that `post` only checked for (a validation
     XHR sent before the real save), or None: `post` is then a write of its own."""
-    # ponytail: a pre-check is a fetch/XHR POST whose field names all appear in a
-    # later POST of the same step to another path (the later one may add a form
-    # key). A site that saves by XHR and then posts the same fields elsewhere
-    # would lose the first. Upgrade: compare the responses, or ask the user.
+    # ponytail: a pre-check is a fetch/XHR POST of which at least PRECHECK_OVERLAP
+    # of the field names appear in a later POST of the same step to another path
+    # (the later one may add a form key; the check may carry a few fields the
+    # save drops, as a product with variations does). A site that saves by XHR
+    # and then posts the same fields elsewhere would lose the first, and so would
+    # a second form that shares nine names in ten with the save. Upgrade: compare
+    # the responses, or ask the user.
     names = {name for name, _ in post.pairs}
     if not post.xhr or not names:
         return None
     path = urlsplit(post.url).path
     for other in later:
-        if urlsplit(other.url).path != path and names <= {name for name, _ in other.pairs}:
+        shared = names & {name for name, _ in other.pairs}
+        if urlsplit(other.url).path != path and len(shared) >= PRECHECK_OVERLAP * len(names):
             return other
     return None
 

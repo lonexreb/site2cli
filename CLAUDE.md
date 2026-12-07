@@ -118,12 +118,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1236 unit/integration tests (no network)
+pytest                    # 1238 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1242 tests (1236 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1244 tests (1238 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)

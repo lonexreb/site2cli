@@ -1531,3 +1531,34 @@ def test_empty_value_posted_for_a_field_that_held_one_is_noted_at_registration(
     _Shop.mode = "ok"
     action, note = _register(base_url, _product(base_url))
     assert action is not None and "empty value" not in note, note
+
+
+# --- real-site findings on PR #131 ---------------------------------------------
+
+
+def test_precheck_may_carry_a_few_fields_the_save_does_not() -> None:
+    from site2cli.content.captured_forms import precheck_of
+
+    def post(url: str, names: list[str], xhr: bool = False) -> FormPost:
+        return FormPost(page="http://h/p", url=url, pairs=[(n, "v") for n in names], xhr=xhr)
+
+    shared = [f"product[f{i}]" for i in range(40)]
+    save = post("http://h/save", ["form_key", *shared])
+    assert precheck_of(post("http://h/validate", shared, xhr=True), [save]) is save  # a subset
+    # A configurable product's check carries a few fields its save does not.
+    near = post("http://h/validate", [*shared, "variations", "matrix"], xhr=True)
+    assert precheck_of(near, [save]) is save
+    # Another form of the same step, sharing some names with the save: still offered.
+    other = post("http://h/comment", [*shared[:20], *(f"note[{i}]" for i in range(20))], xhr=True)
+    assert precheck_of(other, [save]) is None
+    assert [g[0].url for g in group_posts([other, save])] == ["http://h/save", "http://h/comment"]
+
+
+def test_unknown_argument_on_a_captured_action_says_how_to_make_it_one(base_url: str) -> None:
+    action, _ = _register(base_url, _product(base_url))
+    result = _run(base_url, action.name, f"{QTY}=5", "--submit")
+    assert result["invalid_arguments"] and result["dispatched"] is False, result
+    assert f"Unknown argument(s): {QTY}" in result["error"]
+    assert "captured step never posted" in result["error"]
+    assert "with that field edited" in result["error"]
+    assert _Shop.requests == []

@@ -347,8 +347,9 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   them (#127). Saving three products in one session registered only the last: captures were
   grouped by page, target and the exact list of field names, each product posts its own list,
   so each was a step of its own; all three got the same templated path, and the later one
-  replaced the earlier without a word. The same loss explains an "unknown argument" for a
-  field an earlier capture had posted and the last one had not. Now a step is its page and
+  replaced the earlier without a word. A field an earlier capture had posted and the last one
+  had not was lost with it (the admin's "unknown argument" turned out to have another cause,
+  below). Now a step is its page and
   target (ids set aside); fields are lined up by name (numbers set aside) and occurrence over
   any number of captures. A value that differs is a required argument with no value kept; a
   field not every capture posted is an optional argument, sent only when passed; registration
@@ -358,8 +359,21 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   a value is known for it: from an earlier capture of the same record, or from the page's own
   HTML form. The page is read after the step ran, so for a script-built form captured once
   nothing is known and nothing is said. Reasoned from the code and shown on a local fixture
-  with real Chromium; the admin itself was not re-run, so that its captures differ in field
-  names is an inference, not an observation.
+  with real Chromium before the admin was re-run.
+  The run on the admin afterwards: the merge works, and it is safe but impractical. Merging
+  three simple products gave id + 10 required + 84 optional arguments, and changing one field
+  on a product that was not captured was refused for 9 missing required arguments. A merged
+  action cannot yet do a one-field edit on another record; reading a record's current values
+  from a script-built form is an open design question, not decided here. Three more findings.
+  (1) The validate XHR of a configurable product was offered again: it carries a few fields
+  the save does not, and the pre-check rule wanted every name. It now wants 90 percent of the
+  check's names in the later POST (`PRECHECK_OVERLAP`); a form sharing fewer is still offered.
+  (2) A browser does not post a field it holds unchanged in script data, so a single capture
+  never carried the quantity and it is rightly no argument; the refusal now says so and says
+  that capturing the step once with that field edited makes it one. (3) The cleared-field note
+  did not appear for the configurable product, and will not: its prior price lives in script
+  data. The note covers only static inputs of the page's own form and earlier captures of the
+  same record in the session; site-specific script data is not parsed.
 
 ## Process notes
 

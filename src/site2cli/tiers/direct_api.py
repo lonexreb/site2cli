@@ -309,7 +309,16 @@ class DirectAPIExecutor:
         unknown = sorted(set(params) - {p.name for p in endpoint.parameters})
         if unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
-            return _invalid_arguments(f"Unknown argument(s): {', '.join(unknown)}. Known: {known}")
+            # A browser posts only what the form held at that moment (#127).
+            hint = (
+                ". The captured step never posted the unknown field(s); capture the step once"
+                " with that field edited to make it an argument"
+                if captured
+                else ""
+            )
+            return _invalid_arguments(
+                f"Unknown argument(s): {', '.join(unknown)}. Known: {known}{hint}"
+            )
         moved = False
         if captured:
             # A literal id of a single capture, unless the caller gave another.
