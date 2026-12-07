@@ -374,6 +374,12 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   did not appear for the configurable product, and will not: its prior price lives in script
   data. The note covers only static inputs of the page's own form and earlier captures of the
   same record in the session; site-specific script data is not parsed.
+  (4) A rule applied per step inherits the step's timing: on the slower configurable product
+  the save navigated after the step's wait had ended, so the step held only the validate POST
+  and the pre-check rule never saw the two together. Each form POST now carries the count of
+  confirmed clicks it followed; the rule runs over the session's posts (same page, same
+  confirmed click) at every report, at `done` after one more look, and before the offers.
+  Fixture only; a save sent after `done` is typed is still not captured.
 
 ## Process notes
 

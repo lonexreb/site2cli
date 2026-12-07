@@ -41,7 +41,7 @@ from site2cli.content.captured_forms import (
     hidden_inputs,
     literal_ids,
     parse_multipart,
-    precheck_of,
+    prechecks,
 )
 from site2cli.content.tables import _PASSWORD_FIELD
 from site2cli.discovery.spec_generator import make_unique_operation_ids
@@ -88,6 +88,7 @@ class InteractiveSession:
     _confirmed_write: bool = False  # a click the user confirmed as a write is in progress
     _options: dict[int, list[A11yNode]] = field(default_factory=dict)  # listbox index -> options
     _posts_reported: int = 0
+    _steps: int = 0  # clicks confirmed as writes so far: a form POST belongs to the last one
     _before: str = ""  # the page the current step was performed on
     _password_names: set[str] = field(default_factory=set)
     _items: list[A11yNode] = field(default_factory=list)
@@ -159,6 +160,10 @@ class InteractiveSession:
             if verb in ("quit", "q", "exit"):
                 raise QuitSession
             if verb == "done":
+                # A slow page sends its form after the step's wait is over (a save
+                # that navigates once a validation call has answered): one more
+                # look, so that POST is named, and judged with the step's others.
+                await self._report(page, "Since the last step, the page", final=True)
                 self.final_path = unquote(urlsplit(page.url).path)
                 return  # the caller scrubs once the capture has finished reading
             if verb == "more":
@@ -234,6 +239,7 @@ class InteractiveSession:
                     multipart=multipart,
                     xhr=xhr,
                     requested_with=xhr and "x-requested-with" in request.headers,
+                    step=self._steps,
                 )
             )
         except Exception:
@@ -285,6 +291,7 @@ class InteractiveSession:
             self._say("Not clicked.")
             return
         self._confirmed_write = may_write
+        self._steps += may_write
         try:
             if await self._perform(page, lambda: locator.click(timeout=5000)):
                 self.trace.add("click", info=info, description=_label(node), resolve=True)
@@ -362,8 +369,9 @@ class InteractiveSession:
         await self._report(page, what)
         await self._list(page)
 
-    async def _report(self, page: Page, what: str) -> None:
-        """Say which API-like exchanges were captured since the previous report."""
+    async def _report(self, page: Page, what: str, *, final: bool = False) -> None:
+        """Say which API-like exchanges were captured since the previous report
+        (``final``: only when there is something to say)."""
         try:
             await page.wait_for_load_state("networkidle", timeout=5000)
         except Exception:
@@ -390,12 +398,19 @@ class InteractiveSession:
         for ex in new:
             key = f"{ex.request.method} {urlsplit(ex.request.url).path}"  # no query: may be secret
             calls[key] = calls.get(key, 0) + 1
-        # The posts since the previous report are this step's: an earlier one that
-        # only checked what a later one saves is not offered (issue #127).
-        step = self.form_posts[self._posts_reported :]
-        checks = [precheck_of(post, step[i + 1 :]) for i, post in enumerate(step)]
-        self.form_posts[self._posts_reported :] = [p for p, c in zip(step, checks) if c is None]
-        offered = len(step) - len(checks) + checks.count(None)
+        # A post that only checked what a later one of the same confirmed click
+        # saves is not offered (issue #127). The later one may arrive after that
+        # step's report, so the whole session's posts are looked at each time, and
+        # a pre-check found only now is said now.
+        found = prechecks(self.form_posts)
+        start = self._posts_reported
+        step = self.form_posts[start:]
+        checks = [found.get(start + i) for i in range(len(step))]
+        earlier = [(self.form_posts[i], real) for i, real in found.items() if i < start]
+        self.form_posts[:] = [p for i, p in enumerate(self.form_posts) if i not in found]
+        offered = checks.count(None)
+        if final and not (count or new or step or self._multipart or self._notices):
+            return
         self._say(
             f"{escape(what)} caused {count} API call(s)"
             + (f" and {offered} form POST" if offered else "")
@@ -409,7 +424,7 @@ class InteractiveSession:
             self._say(
                 f"  [dim]{self._unread} response(s) not read yet: named with a later step[/dim]"
             )
-        for post, real in zip(step, checks):
+        for post, real in [*earlier, *zip(step, checks)]:
             self._say(
                 f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"
                 f" ({len(post.pairs)} fields{', multipart' * post.multipart}"
@@ -419,6 +434,11 @@ class InteractiveSession:
                     f" {escape(urlsplit(real.url).path)}"
                     if real
                     else ": offered as a write action at 'done'"
+                )
+                + (
+                    " (it was sent in an earlier step; the POST it checked for came later)"
+                    if (post, real) in earlier
+                    else ""
                 )
             )
         self._posts_reported = len(self.form_posts)
@@ -758,6 +778,9 @@ async def offer_form_actions(
     """After `done`: offer each captured form POST as a write action. Returns the names."""
     names: list[str] = []
     secrets = session.typed_secrets | session.trace.secrets
+    # Once more over the whole session: a POST may have arrived after the last report.
+    checks = prechecks(session.form_posts)
+    session.form_posts[:] = [p for i, p in enumerate(session.form_posts) if i not in checks]
     for posts in group_posts(session.form_posts):
         # Masked before it reaches a prompt: a terminal prints the prompt as it is.
         target = session._clean(urlsplit(posts[0].url).path)

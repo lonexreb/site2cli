@@ -203,6 +203,8 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(200, UPLOAD_FILE)
         elif path == "/account":
             self._send(200, ACCOUNT)
+        elif parts[0] == "catalog" and self.mode == "late_save":
+            self._send(200, PRECHECK.replace("f.submit()", "setTimeout(() => f.submit(), 900)"))
         elif parts[0] == "catalog":
             self._send(200, PRECHECK)
         elif parts[0] == "admin":
@@ -1562,3 +1564,46 @@ def test_unknown_argument_on_a_captured_action_says_how_to_make_it_one(base_url:
     assert "captured step never posted" in result["error"]
     assert "with that field edited" in result["error"]
     assert _Shop.requests == []
+
+
+def test_precheck_is_skipped_when_the_save_comes_after_the_steps_wait_has_ended(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # The save navigates 0.9 s after the check answered: the step's wait on a quiet
+    # page is over by then (about 0.65 s), so the step saw only the check. The
+    # fills are the user doing something else meanwhile (no confirmed step): each
+    # takes at least 0.15 s, so the save has been sent before `done` is over.
+    _Shop.mode = "late_save"
+    code, out = _session(
+        f"{base_url}/catalog/5/edit", data_dir,
+        "fill 1 Cap", "3", "y", "fill 2 9", "fill 2 9", "fill 2 9", "fill 2 9", "done", "y",
+    )
+    assert code == 0, out
+    assert [p["path"] for p in _Shop.posts] == ["/catalog/5/validate", "/catalog/5/save"]
+    flat = " ".join(out.split())
+    assert (
+        "Form POST /catalog/5/validate (2 fields, sent by fetch/XHR) was seen and skipped:"
+        " a pre-check of the form POST to /catalog/5/save" in flat
+    )
+    assert "Form POST /catalog/5/save (3 fields)" in flat  # the late save is named
+    assert flat.count("Register the captured form POST") == 1
+    assert "Register the captured form POST /catalog/5/save" in flat
+    writes = [
+        a.endpoint.html_form_submit["captured"]["target"]
+        for a in _get_registry().get_site(site_key(base_url)).actions
+        if a.endpoint.html_form_submit
+    ]
+    assert writes == ["/catalog/{catalog_id}/save"]
+
+
+def test_precheck_is_of_the_same_confirmed_step_and_page_only() -> None:
+    from site2cli.content.captured_forms import prechecks
+
+    def post(url: str, step: int, xhr: bool = False, page: str = "http://h/p") -> FormPost:
+        return FormPost(page=page, url=url, pairs=[("name", "v")], xhr=xhr, step=step)
+
+    check, save = post("http://h/validate", 1, xhr=True), post("http://h/save", 1)
+    assert prechecks([check, save]) == {0: save}
+    # Two deliberate steps are never collapsed, nor are posts from two pages.
+    assert prechecks([check, post("http://h/save", 2)]) == {}
+    assert prechecks([check, post("http://h/save", 1, page="http://h/q")]) == {}

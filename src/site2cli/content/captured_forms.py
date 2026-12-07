@@ -47,6 +47,7 @@ class FormPost:
     multipart: bool = False  # sent as multipart/form-data rather than urlencoded
     xhr: bool = False  # sent by fetch/XHR rather than by a navigating form (issue #127)
     requested_with: bool = False  # ... with an X-Requested-With header
+    step: int = 0  # the confirmed click it followed: the session's count of them so far
 
 
 def parse_multipart(content_type: str, body: str | None) -> list[tuple[str, str]] | None:
@@ -213,6 +214,22 @@ def precheck_of(post: FormPost, later: list[FormPost]) -> FormPost | None:
         if urlsplit(other.url).path != path and len(shared) >= PRECHECK_OVERLAP * len(names):
             return other
     return None
+
+
+def prechecks(posts: list[FormPost]) -> dict[int, FormPost]:
+    """``{index of a pre-check: the POST it checked for}`` over a session's posts.
+
+    The later POST must come from the same page and follow the same confirmed
+    click: two deliberate actions are never collapsed. When it arrived does not
+    matter: a slow page navigates with the save after the step's wait is over.
+    """
+    found: dict[int, FormPost] = {}
+    for i, post in enumerate(posts):
+        later = [p for p in posts[i + 1 :] if (p.step, p.page) == (post.step, post.page)]
+        real = precheck_of(post, later)
+        if real is not None:
+            found[i] = real
+    return found
 
 
 class _Hidden(HTMLParser):
