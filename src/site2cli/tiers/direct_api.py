@@ -309,13 +309,23 @@ class DirectAPIExecutor:
         unknown = sorted(set(params) - {p.name for p in endpoint.parameters})
         if unknown:
             known = ", ".join(sorted(p.name for p in endpoint.parameters)) or "none"
-            # A browser posts only what the form held at that moment (#127).
-            hint = (
-                ". The captured step never posted the unknown field(s); capture the step once"
-                " with that field edited to make it an argument"
-                if captured
-                else ""
-            )
+            hint = ""
+            if captured:
+                posted = {f["name"] for f in captured["fields"]}
+                held = [name for name in unknown if name in posted]
+                absent = [name for name in unknown if name not in posted]
+                if held:
+                    hint += (
+                        f". {', '.join(held)} was posted by the captured step but cannot be"
+                        " given: it is re-read from the page on every run, bound to a record"
+                        " id, or posted more than once"
+                    )
+                if absent:
+                    # A browser posts only what the form held at that moment (#127).
+                    hint += (
+                        f". The captured step never posted {', '.join(absent)}; capture the"
+                        " step once with that field edited to make it an argument"
+                    )
             return _invalid_arguments(
                 f"Unknown argument(s): {', '.join(unknown)}. Known: {known}{hint}"
             )

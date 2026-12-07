@@ -380,6 +380,14 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   confirmed clicks it followed; the rule runs over the session's posts (same page, same
   confirmed click) at every report, at `done` after one more look, and before the offers.
   Fixture only; a save sent after `done` is typed is still not captured.
+  Review of the merge found that lining fields up by name opened cases the positional zip
+  never had: a name only a later capture posts must be reserved before parameters are named
+  (a path and a body parameter both became `p_id`), and a repeated name posted more often in
+  one capture lost an occurrence nobody could pass (now refused). The rule for a field not
+  every capture posted, stated once: no captured value is kept; it is sent when passed, or
+  with the value the record's own page form holds (a browser would post that), else left
+  out. A refusal that explains itself must tell "never posted" from "posted but not yours
+  to give" (a page-held key, a field bound to the id, a repeated name).
 
 ## Process notes
 

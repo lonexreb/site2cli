@@ -1449,7 +1449,7 @@ def test_three_records_with_different_field_sets_merge_into_one_action(base_url:
     assert required == {"id", "set_id", "product[name]"}
     assert "captured for 3 records: id, set_id differed" in note
     assert "required arguments too, and no value is kept for them: product[name]" in note
-    assert f"sent only when passed: {QTY}" in note
+    assert f"page form holds them: {QTY}" in note
 
     missing = _run(base_url, action.name, "id=721", "set_id=4", "--submit")
     assert missing["invalid_arguments"] and "product[name]" in missing["error"], missing
@@ -1607,3 +1607,73 @@ def test_precheck_is_of_the_same_confirmed_step_and_page_only() -> None:
     # Two deliberate steps are never collapsed, nor are posts from two pages.
     assert prechecks([check, post("http://h/save", 2)]) == {}
     assert prechecks([check, post("http://h/save", 1, page="http://h/q")]) == {}
+
+
+# --- review of PR #131 ----------------------------------------------------------
+
+
+def test_parameter_name_is_not_one_a_later_capture_posts_as_a_field() -> None:
+    from site2cli.content.captured_forms import build
+
+    a = _form([("name", "A")], page="http://h/p/1")
+    b = _form([("name", "B"), ("p_id", "x")], page="http://h/p/2")  # only this one posts p_id
+    captured, parameters, error = build([a, b], {})
+    assert not error, error
+    names = [p.name for p in parameters]
+    assert len(names) == len(set(names)), names
+    assert captured["page"] == "/p/{p_id_2}" and "p_id" in names
+
+
+def test_repeated_name_not_posted_as_often_in_every_capture_is_refused() -> None:
+    from site2cli.content.captured_forms import build
+
+    one = _form([("tag", "A"), ("t", "x")], page="http://h/p/1")
+    two = _form([("tag", "A"), ("tag", "B"), ("t", "x")], page="http://h/p/2")
+    for posts in ([one, two], [two, one]):
+        captured, _, error = build(posts, {})
+        # It was registered with the second tag dropped and `tag` no argument.
+        assert captured == {} and "tag is posted more than once" in error, (captured, error)
+    # A field of its own that only some captures post stays an optional argument.
+    extra = _form([("tag", "A"), ("t", "x"), ("note", "n")], page="http://h/p/2")
+    captured, parameters, error = build([one, extra], {})
+    assert not error and {"name": "note", "optional": True} in captured["fields"], error
+
+
+def test_optional_field_takes_the_records_own_page_value_or_is_left_out() -> None:
+    from site2cli.content.captured_forms import build, replay_pairs
+
+    one = _form([("name", "A")], page="http://h/p/1")
+    two = _form([("name", "B"), ("note", "captured on 2")], page="http://h/p/2")
+    captured, _, error = build([one, two], {})
+    assert not error, error
+    where = {"target": "http://h/p/3/save", "page": "http://h/p/3"}
+    args = {"p_id": "3", "name": "C"}
+    # Record 3's own form holds the field: a browser would post it, so it is sent,
+    # with that record's value. Never the value captured on record 2.
+    held = _visible("/p/3/save", ("name", "now"), ("note", "of 3"))
+    pairs, _, _, _, omitted = replay_pairs(captured, held, args, **where)
+    assert pairs == [("name", "C"), ("note", "of 3")] and omitted == []
+    # The page does not hold it (a form built by script): left out, and said.
+    pairs, _, _, _, omitted = replay_pairs(captured, "<html></html>", args, **where)
+    assert pairs == [("name", "C")] and omitted == ["note"]
+    pairs = replay_pairs(captured, "<html></html>", {**args, "note": "mine"}, **where)[0]
+    assert pairs == [("name", "C"), ("note", "mine")]
+
+
+def test_unknown_argument_hint_tells_a_posted_field_from_one_never_posted(base_url: str) -> None:
+    action, _ = _register(base_url, _post(base_url, 230), _post(base_url, 231, "TRK-9"))
+    never = "captured step never posted"
+    # The capture posted these: the page's key, and a field bound to the record id.
+    for name in ("form_key", "order_id"):
+        error = _run(
+            base_url, action.name, "orders_id=232", "items_id=1569", "tracking=T", f"{name}=1",
+            "--submit",
+        )["error"]
+        assert never not in error and f"{name} was posted by the captured step" in error, error
+        assert "cannot be given" in error, error
+    error = _run(
+        base_url, action.name, "orders_id=232", "items_id=1569", "tracking=T", "nope=1",
+        "form_key=1", "--submit",
+    )["error"]
+    assert "captured step never posted nope" in error and "form_key was posted" in error, error
+    assert _Shop.requests == []

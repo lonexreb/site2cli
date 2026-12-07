@@ -759,7 +759,8 @@ async def register_form_post(
     partial = [f["name"] for f in captured["fields"] if f.get("optional")]
     if partial:
         note += (
-            ". Field(s) not posted in every capture are optional and sent only when passed: "
+            ". Field(s) not posted in every capture are optional, with no captured value:"
+            " sent only when passed, or when the record's own page form holds them: "
             f"{', '.join(partial)}"
         )
     cleared = cleared_fields(posts, html)

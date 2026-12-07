@@ -298,7 +298,8 @@ def build(
     same order are the same parameter wherever they appear. A field whose value
     differs and is no such parameter is a required argument, and no value is
     kept for it. A field that not every capture posted is an optional argument
-    with no value: it is sent only when given.
+    with no captured value: it is sent when given, or with the value the
+    record's own page form holds for it, and otherwise left out.
 
     With one capture everything stays literal, with one way out: each id in the
     page or target path is an optional argument whose default is the captured
@@ -318,7 +319,8 @@ def build(
     single = all((p.page, p.url) == (first.page, first.url) for p in posts)
     named: dict[tuple[str, ...], str] = {}
     examples: dict[str, str] = {}
-    taken = {name for name, _ in first.pairs}
+    # Every capture's field names: one only a later capture posts is an argument too.
+    taken = {name for post in posts for name, _ in post.pairs}
 
     def parameter(pair: tuple[str, ...], before: str) -> str:
         if pair not in named:
@@ -393,8 +395,17 @@ def build(
                 f"{shown} is a password or secret-named field that the form's page does not"
                 " hold as a hidden input, so it cannot be re-read at run time"
             )
+        elif partial and repeated:
+            # A repeated name is no argument, so the occurrence could never be given.
+            return {}, [], (
+                f"{raw} is posted more than once, and not as often in every capture: a"
+                " repeated field cannot be given as an argument"
+            )
         elif partial:
-            # Not posted for every record: no record's value is another's.
+            # Not posted for every record, so no captured value is kept: no record's
+            # value is another's. At run time it takes the value the record's own
+            # page form holds for it (a browser would post that), else it is sent
+            # only when passed.
             fields.append({"name": name, "optional": True})
         elif len(set(values)) == 1:
             fields.append({"name": name, "value": a})
