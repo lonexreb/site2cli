@@ -2704,3 +2704,37 @@ def test_uninspected_value_is_judged_by_the_posted_field_not_called_a_password(
     action, why = _register(base_url, moved, **seen)
     assert action is None and "could not be inspected" in why and "password" not in why, why
     assert TYPED not in _stored(data_dir)
+
+
+def test_uninspected_value_is_found_url_encoded_and_json_escaped(
+    base_url: str, data_dir: Path
+) -> None:
+    # Review of PR #149: the forms a typed secret is masked in are the ones looked for.
+    in_path = _post(base_url, 234)
+    in_path.url += "/violet%20room"
+    twice = _post(base_url, 235)
+    twice.pairs += [("tag", 'cedar"lake'), ("tag", 'cedar"lake')]
+    for post, typed in ((in_path, "violet room"), (twice, 'cedar"lake')):
+        action, why = _register(base_url, post, uninspected={typed})
+        assert action is None and "could not be inspected" in why, why
+    assert "violet" not in _stored(data_dir) and "cedar" not in _stored(data_dir)
+
+
+def test_changes_note_never_shows_an_uninspected_value_whatever_the_field_is_called(
+    base_url: str,
+) -> None:
+    # Review of PR #149: a name with " (" in it, and a value long enough to be cut.
+    typed = "Q" * 60
+    post = FormPost(
+        page=f"{base_url}/notes/3",
+        url=f"{base_url}/notes/save",
+        pairs=[
+            ("form_key", "fk-other"), ("title", "New"), ("body", "line one\r\nline two"),
+            ("memo (internal)", typed),
+        ],
+        page_html=NOTE % '<input name="memo (internal)" value="was">',
+    )
+    action, note = _register(base_url, post, uninspected={typed})
+    assert action is not None, note
+    assert "QQQ" not in note and "'was'" not in note, note
+    assert "memo (internal)" in note and "title ('Old title' -> 'New')" in note, note

@@ -159,6 +159,11 @@ HELP = (
 )
 
 
+def _forms(secret: str) -> tuple[str, ...]:
+    """A typed value as it may appear in text: as typed, URL-encoded, JSON-escaped."""
+    return secret, quote(secret, safe=""), quote_plus(secret), json.dumps(secret)[1:-1]
+
+
 class QuitSession(Exception):  # noqa: N818 - a way out, not an error
     """The user left the session: nothing is to be saved."""
 
@@ -946,12 +951,7 @@ class InteractiveSession:
         # page hashed or base64-ed before sending is not recognised.
         if isinstance(text, str):
             for secret in sorted(self.typed_secrets, key=len, reverse=True):
-                for form in (
-                    secret,
-                    quote(secret, safe=""),
-                    quote_plus(secret),
-                    json.dumps(secret)[1:-1],
-                ):
+                for form in _forms(secret):
                     text = text.replace(form, MASK)
         return text
 
@@ -1359,9 +1359,11 @@ async def register_form_post(
         response_content_type="text/html",
         html_form_submit=spec,
     )
-    if any(secret and secret in endpoint.model_dump_json() for secret in secrets):
+    # In every form _clean masks: a path keeps its percent-encoding, JSON escapes quotes.
+    stored = endpoint.model_dump_json()
+    if any(form in stored for secret in secrets if secret for form in _forms(secret)):
         return None, "Not registered: the request carries a value typed or stored as a secret."
-    if any(value in endpoint.model_dump_json() for value in uninspected):
+    if any(form in stored for value in uninspected for form in _forms(value)):
         # ponytail: a plain substring test, so a short value ("9") also matches an
         # id in the path. Upgrade: compare path segments and field names whole.
         return None, (
@@ -1552,14 +1554,9 @@ def _changes_note(posts: list[FormPost], html: str, unseen: Iterable[str] = ()) 
     """What the captured step changed on its record, as far as it can be told
     (issue #133): a note only, never a reason not to register."""
     try:
-        found, why = step_changes(posts)
+        found, why = step_changes(posts, unseen)
     except Exception:
         found, why = {}, "the form's page from before the step could not be read as a form"
-    # A "changed" entry is "name (old -> new)": an uninspected value is not repeated.
-    found["changed"] = [
-        entry.split(" (")[0] if entry.split(" (")[0] in unseen else entry
-        for entry in found.get("changed", [])
-    ]
     cleared = found.get("cleared", [])
     cleared += [name for name in cleared_fields(posts, html) if name not in cleared]
     said = []

@@ -249,7 +249,9 @@ def _short(value: str) -> str:
     return repr(value[:40] + ("..." if len(value) > 40 else ""))
 
 
-def step_changes(posts: list[FormPost]) -> tuple[dict[str, list[str]], str]:
+def step_changes(
+    posts: list[FormPost], unshown: Iterable[str] = ()
+) -> tuple[dict[str, list[str]], str]:
     """What a captured step changed on its record: each field's value on the
     form's page as read just before the step (``FormPost.page_html``), against
     the value the step posted. Returns ``({"cleared", "endings", "changed"}, why)``;
@@ -257,7 +259,9 @@ def step_changes(posts: list[FormPost]) -> tuple[dict[str, list[str]], str]:
 
     ``endings`` are fields that differ in line endings only: a browser sends a
     textarea's LF as CRLF, so even an unedited Save rewrites the record. A
-    ``changed`` entry carries both values, cut short."""
+    ``changed`` entry carries both values, cut short, except for a field named
+    in ``unshown`` (its value may be a secret, issue #148): the name alone."""
+    unshown = set(unshown)
     # ponytail: only fields both the page's form would send and the step posted
     # are compared, value by value in order; a hidden input and a secret-named or
     # password field are skipped. A box unticked, an option deselected or a field
@@ -307,7 +311,7 @@ def step_changes(posts: list[FormPost]) -> tuple[dict[str, list[str]], str]:
                 found["cleared"].append(name)
             elif unix[0] == unix[1]:
                 found["endings"].append(name)
-            elif len(was) == len(values) == 1:
+            elif len(was) == len(values) == 1 and name not in unshown:
                 found["changed"].append(f"{name} ({_short(was[0])} -> {_short(values[0])})")
             else:
                 found["changed"].append(name)
