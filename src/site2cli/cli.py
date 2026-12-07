@@ -1120,6 +1120,14 @@ def run(
         help="Confirm a form-submit action (registered with discover --form-submit): send the"
         " form, once. Without this such an action refuses before any request is made",
     ),
+    read_with_browser: bool = typer.Option(
+        False,
+        "--read-with-browser",
+        help="With --submit on a form action captured in discover --interactive: read the"
+        " record's current field values in a headless browser (for a form built by script),"
+        " without clicking or submitting; the form is still sent once over HTTP. Needs"
+        " site2cli[browser]",
+    ),
     max_events: Optional[int] = typer.Option(
         None,
         "--max-events",
@@ -1148,6 +1156,11 @@ def run(
         raise typer.BadParameter(
             "not supported with --session (a form is submitted over direct HTTP)",
             param_hint="--submit",
+        )
+
+    if read_with_browser and not submit:
+        raise typer.BadParameter(
+            "only valid together with --submit", param_hint="--read-with-browser"
         )
 
     if session and (max_events is not None or max_seconds is not None):
@@ -1215,6 +1228,8 @@ def run(
                     options["cache_steps"] = True
                 if submit:
                     options["confirm_submit"] = True
+                if read_with_browser:
+                    options["read_with_browser"] = True
                 result = _run_async(router.execute(domain, action, param_dict, **options))
             finally:
                 if recorder is not None:

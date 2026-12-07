@@ -48,6 +48,7 @@ class Router:
         all_pages: bool = False,
         cache_steps: bool = False,
         confirm_submit: bool = False,
+        read_with_browser: bool = False,
     ) -> dict:
         """Execute an action using the best available tier.
 
@@ -63,6 +64,8 @@ class Router:
 
         A form-submit action sends its form only with ``confirm_submit``, and
         only over direct HTTP: no other tier is ever tried for it.
+        ``read_with_browser`` applies to a confirmed captured form action only:
+        anything else is refused before a request or a browser.
         """
         site = self._registry.get_site(domain)
         if not site and all_pages:
@@ -104,6 +107,17 @@ class Router:
         browser_only = action.transport is Transport.BROWSER_REQUIRED
         tiers = _tier_fallback_order(action.tier)
         submits = action.endpoint is not None and action.endpoint.html_form_submit is not None
+        if read_with_browser and not (
+            confirm_submit and submits and action.endpoint.html_form_submit.get("captured")
+        ):
+            return failure(
+                Outcome.FAILED,
+                "--read-with-browser applies only with --submit to a form action captured in"
+                " discover --interactive. Nothing was sent.",
+                dispatched=False,
+                invalid_arguments=True,
+            )
+        notes["read_with_browser"] = read_with_browser
         if submits:
             # A browser or a replayed workflow attempting it after a failure
             # would be a second, unconfirmed submission.
@@ -177,6 +191,8 @@ class Router:
         if tier == Tier.API and action.endpoint:
             # Only a confirmed run says so: every other call stays the plain three arguments.
             confirm = {"confirm_submit": True} if notes.get("confirm_submit") else {}
+            if notes.get("read_with_browser"):
+                confirm["read_with_browser"] = True
             return await self._direct_api.execute(site, action.endpoint, params, **confirm)
 
         elif tier == Tier.WORKFLOW and action.workflow_id:

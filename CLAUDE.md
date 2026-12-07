@@ -38,6 +38,7 @@ src/site2cli/
 │   ├── detectors.py    # Auth/SSO/CAPTCHA page detection
 │   ├── a11y.py         # Accessibility tree extraction + indexed [@N] notation
 │   ├── context.py      # Unified browser context factory (profiles + sessions)
+│   ├── form_read.py    # `run --submit --read-with-browser`: what a script-built form would post now (FormData), read without submitting; GET to the own site only
 │   └── session.py      # Named browser session persistence and reuse
 ├── output_filter.py    # Output filtering (grep, limit, keys-only)
 ├── generators/
@@ -118,12 +119,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1264 unit/integration tests (no network)
+pytest                    # 1271 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1270 tests (1264 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1277 tests (1271 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -205,6 +206,7 @@ pytest -v                 # Verbose output
 - `test_captured_form_submit.py`, `test_interactive_discover.py`, `test_a11y_real_browser.py` also cover #127: multi-selects and listboxes listed with options (`select N a,b`), and a form POST sent by fetch/XHR offered as a write action (JSON error answers are failures); a fetch/XHR pre-check (validate) sent before the real save in one step is skipped, the navigating POST is offered first, and the step line counts form POSTs; captures of one step on several records merge whatever their field sets (three like two), differing fields become required arguments, a field only some captures posted is an optional one, and registration notes a field posted empty that held a value; a single capture run on another record sends that record's own numbered fields (`shipment[items][N]`) in place of the captured ones (`record_fields`), and registers from the page as read before the step when the page is gone after it; a switch drawn as a hidden checkbox is toggled through its label
 - The same two files cover #133: a create form (a `new`/`create`/`add` segment in its page path; anything else, a session-identified edit included, still omits) sends its captured-empty fields while an edit form still omits them, and a 5xx after omitted fields names them; on another record a fetch/XHR step reads controls outside any `<form>`, never another form's; a fetch/XHR form POST sent by the page a confirmed click opened is not offered, and an offered one is worded as possibly only loading data; `fill` reads the value back and retypes once when the page's script changed it, also when a saved workflow replays it; a POST sent after pushState is still the click's; a loose name held with different values or owned by a form through `form=` is refused; the 5xx hint offers `name=` only for fields that take an argument
 - `test_scrape_cookies.py` — `scrape` sends stored cookies (path-scoped, dropped on a redirect to another host or port); a login page exits 1 with a warning
+- `test_browser_form_read.py` — `run --submit --read-with-browser` (#127, opt-in, proposal): a captured form action's unspecified fields take the values a headless browser reads from the script-built form (`values_from: "browser"`); the read sends no write and nothing to another port, the POST stays on HTTP; a merged action's required fields come from the read; file inputs refused; no browser import without the flag, and a clear error without the browser extra (7 tests; 4 use real Chromium and skip if absent)
 - `test_sse_parser.py`, `test_stream_run.py`, `test_stream_discovery.py` — Event-stream parsing, bounded stream reads, SSE/WebSocket discovery
 
 

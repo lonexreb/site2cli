@@ -500,6 +500,25 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   the connection's timeout is 30 s, and the migration swallows only "duplicate column", no
   longer every OperationalError (a lock there used to pass silently). Test: 25 rounds of
   eight processes; without the fix it fails almost always, not always.
+- A browser at run time for script-built forms, off by default (#127, proposal). A captured
+  form action runs over HTTP, and a form drawn by script has none of the record's values in
+  the HTML: a one-field edit on an uncaptured product was refused for 9 missing fields, and
+  merging three products gave 10 required and 84 optional arguments. `run --submit
+  --read-with-browser` opens the record's form page in headless Chromium, lets the page's
+  own script draw the form, and reads `new FormData(form)`: what a submit would carry. Those
+  values stand in for the HTML read; given arguments still win; the POST is still sent once
+  over HTTP with the key re-read there. The trade-off, plainly: the run now needs Playwright
+  and Chromium, takes seconds instead of milliseconds, executes the site's scripts, and
+  depends on the form being drawn before the network goes idle. What is bought is that an
+  edit names only the fields it changes. So it is a flag, never a fallback: without it no
+  browser module is imported, and with it a missing browser is an error, not a silent HTTP
+  run. The read cannot write: every request of the page that is not a GET to the site's own
+  host and port is failed in the browser, on each redirect hop (Playwright's route alone
+  sees only the first hop; the fixture's redirect to another port got through until CDP
+  Fetch was added). Consequences: assets on another host are blocked, so a form whose script
+  comes from a CDN is not drawn and the run is refused; a file input refuses; password and
+  secret-named fields are dropped from the read; the browser's requests are not in `--har`.
+  Local fixture with real Chromium only, never a real site.
 
 ## Process notes
 

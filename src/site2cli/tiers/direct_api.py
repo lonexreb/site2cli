@@ -84,6 +84,7 @@ class DirectAPIExecutor:
         params: dict,
         *,
         confirm_submit: bool = False,
+        read_with_browser: bool = False,
     ) -> dict:
         """Execute a direct API call.
 
@@ -93,6 +94,8 @@ class DirectAPIExecutor:
             params: Parameters for the call.
             confirm_submit: The caller's explicit go-ahead for a form-submit
                 action (`run --submit`); without it such an action sends nothing.
+            read_with_browser: For a captured form action only: read the record's
+                current field values in a headless browser (`run --read-with-browser`).
 
         Returns:
             Dict with the API response.
@@ -100,7 +103,9 @@ class DirectAPIExecutor:
         expects_json = _expects_json(endpoint)
 
         if endpoint.html_form_submit is not None:
-            return await self._submit_form(site, endpoint, params, confirm_submit)
+            return await self._submit_form(
+                site, endpoint, params, confirm_submit, read_with_browser
+            )
 
         if is_html_action(endpoint):
             # The answer is in the page's HTML: the generated client would call
@@ -282,7 +287,12 @@ class DirectAPIExecutor:
             return result
 
     async def _submit_form(
-        self, site: SiteEntry, endpoint: EndpointInfo, params: dict, confirmed: bool
+        self,
+        site: SiteEntry,
+        endpoint: EndpointInfo,
+        params: dict,
+        confirmed: bool,
+        browser: bool = False,
     ) -> dict:
         """Submit an HTML form over HTTP as a browser would: read the page, then send.
 
@@ -296,6 +306,10 @@ class DirectAPIExecutor:
         the spec) differs in one thing: the request is the one the browser sent
         then, with its per-session fields taken from the fresh page, since a form
         built by script is not in the page's HTML to be rebuilt from.
+
+        ``browser`` (`run --read-with-browser`, a captured step only, issue #127):
+        the values of the fields that were not given are those the form holds in
+        a headless browser, which only reads. The request is still sent here.
         """
         spec = endpoint.html_form_submit or {}
         captured = spec.get("captured")
@@ -337,6 +351,13 @@ class DirectAPIExecutor:
                 f"Unknown argument(s): {', '.join(unknown)}. Known: {known}{hint}"
             )
         moved = False
+        # Required fields the browser read may still supply; checked after it.
+        late = [
+            p.name
+            for p in endpoint.parameters
+            if browser and p.required and p.location == "body" and p.name not in params
+            and p.name not in (captured or {}).get("params", [])
+        ]
         if captured:
             # A literal id of a single capture, unless the caller gave another.
             defaults = captured.get("defaults") or {}
@@ -353,7 +374,9 @@ class DirectAPIExecutor:
                     params[param] = params[name]
             moved = any(str(params.get(name, value)) != value for name, value in defaults.items())
             params = {**defaults, **params}
-            error = argument_error(captured, endpoint.parameters, params)
+            error = argument_error(
+                captured, [p for p in endpoint.parameters if p.name not in late], params
+            )
             if error:
                 return _invalid_arguments(error)
         fields = {
@@ -409,6 +432,24 @@ class DirectAPIExecutor:
                 )
                 method = endpoint.method.upper()
                 record_fields: list[str] = []
+                held = None
+                if browser:
+                    # Imported here only: no other run loads a browser.
+                    from site2cli.browser.form_read import read_form_values
+
+                    not_sent["values_from"] = "browser"
+                    held, why = await read_form_values(got["url"], target, site.domain)
+                    if why:
+                        return {**failure(Outcome.FAILED, why), **not_sent}
+                    lacking = [n for n in late if not held.get(fill(n, captured, params))]
+                    if lacking:
+                        return {
+                            **_invalid_arguments(
+                                f"Missing required argument(s): {', '.join(lacking)} (the form"
+                                " in the browser does not hold them either). Nothing was sent."
+                            ),
+                            **not_sent,
+                        }
                 pairs, secret, problem, missing, omitted = replay_pairs(
                     captured,
                     got["data"]["text"],
@@ -418,6 +459,7 @@ class DirectAPIExecutor:
                     page=got["url"],
                     own=own,
                     record_fields=record_fields,
+                    held=held,
                 )
                 if missing:
                     return {**_invalid_arguments(missing), **not_sent}
@@ -458,6 +500,8 @@ class DirectAPIExecutor:
                 request["content"] = urlencode(pairs).encode()
                 request["headers"]["Content-Type"] = "application/x-www-form-urlencoded"
             sent = {"submitted": True, **self._transport("http")}
+            if browser:
+                sent["values_from"] = "browser"  # read there; sent here, over HTTP
             if omitted:
                 # Captured empty and not offered by the page now: not sent.
                 sent["omitted_fields"] = omitted

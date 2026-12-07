@@ -603,6 +603,7 @@ def replay_pairs(
     page: str = "",
     own: dict | None = None,
     record_fields: list[str] | None = None,
+    held: dict[str, list[str]] | None = None,
 ) -> tuple[list[tuple[str, str]], set[str], str, str, list[str]]:
     """The pairs to send now: ``(pairs, names re-read from the page, error,
     missing, omitted)``. Nothing may be sent when ``error`` or ``missing`` is set.
@@ -648,6 +649,11 @@ def replay_pairs(
     element (issue #133, see :func:`_current`); never from another form. A
     name those controls hold with different values is ``missing``, itself or as
     the record's member of a numbered family: it is never swapped or guessed.
+
+    ``held`` (`run --read-with-browser`): what the form holds now as a browser
+    read it, per field name. It then stands in for everything the HTML says
+    about the record's values; hidden ``from: page`` fields still come from
+    ``html``.
     """
     # ponytail: only fields the captured request had are sent; a box ticked on
     # the target record but not on the captured one is left out, and a field the
@@ -660,7 +666,10 @@ def replay_pairs(
     # the captured record the captured values stay the defaults, as they were.
     # "xhr" is stored for a POST sent with X-Requested-With: a bare fetch() is
     # not covered. Upgrade: store how the POST was sent for every capture.
-    current = _current(html, target, page, loose=moved and bool(captured.get("xhr")))
+    if held is None:
+        current = _current(html, target, page, loose=moved and bool(captured.get("xhr")))
+    else:
+        current = {name: list(values) for name, values in held.items()}
     creates = creates_record(captured)
     for name in set(reads):
         # A hidden value re-read as such is not this name's other occurrence too
