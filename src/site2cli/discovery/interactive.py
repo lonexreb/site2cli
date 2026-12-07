@@ -40,6 +40,7 @@ from site2cli.content.captured_forms import (
     hidden_inputs,
     literal_ids,
     parse_multipart,
+    precheck_of,
 )
 from site2cli.content.tables import _PASSWORD_FIELD
 from site2cli.discovery.spec_generator import make_unique_operation_ids
@@ -379,15 +380,30 @@ class InteractiveSession:
         for ex in new:
             key = f"{ex.request.method} {urlsplit(ex.request.url).path}"  # no query: may be secret
             calls[key] = calls.get(key, 0) + 1
-        self._say(f"{escape(what)} caused {len(new)} API call(s)" + (":" if new else "."))
+        # The posts since the previous report are this step's: an earlier one that
+        # only checked what a later one saves is not offered (issue #127).
+        step = self.form_posts[self._posts_reported :]
+        checks = [precheck_of(post, step[i + 1 :]) for i, post in enumerate(step)]
+        self.form_posts[self._posts_reported :] = [p for p, c in zip(step, checks) if c is None]
+        offered = len(step) - len(checks) + checks.count(None)
+        self._say(
+            f"{escape(what)} caused {len(new)} API call(s)"
+            + (f" and {offered} form POST" if offered else "")
+            + (":" if new or step else ".")
+        )
         for key, count in calls.items():
             self._say(f"  [bold]{escape(key)}[/bold]" + (f" x{count}" if count > 1 else ""))
-        for post in self.form_posts[self._posts_reported :]:
+        for post, real in zip(step, checks):
             self._say(
                 f"  [bold]Form POST {escape(urlsplit(post.url).path)}[/bold]"
                 f" ({len(post.pairs)} fields{', multipart' * post.multipart}"
-                f"{', sent by fetch/XHR' * post.xhr}):"
-                " offered as a write action at 'done'"
+                f"{', sent by fetch/XHR' * post.xhr})"
+                + (
+                    " was seen and skipped: a pre-check of the form POST to"
+                    f" {escape(urlsplit(real.url).path)}"
+                    if real
+                    else ": offered as a write action at 'done'"
+                )
             )
         self._posts_reported = len(self.form_posts)
         for path in self._multipart:
