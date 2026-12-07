@@ -13,6 +13,7 @@ import io
 import json
 import re
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -259,6 +260,7 @@ class _Shop(BaseHTTPRequestHandler):
     reviews: dict[int, dict] = {}  # review id -> its content, changed by a save
     pages: dict[int, dict] = {}  # CMS page id -> its content
     stores = False
+    validate_delay = 0.0  # seconds before a pre-check is answered
     shipped: set[int] = set()  # orders whose shipment was submitted (mode "one_shot")
     mode = "ok"
 
@@ -299,10 +301,15 @@ class _Shop(BaseHTTPRequestHandler):
         elif parts[0] == "notes":
             self._send(200, NOTE_SCRIPT if self.mode == "note_script" else NOTE % "")
         elif parts[0] == "catalog" and self.mode == "late_save":
-            # The save waits for an event, not for a timer (issue #146): the form is
-            # sent when the user next types into Price, once the check has answered.
-            late = "f.elements.price.addEventListener('input', () => f.submit())"
-            self._send(200, PRECHECK.replace("f.submit()", late))
+            # The save waits for events, not for a timer (issue #146): the form is sent
+            # once the check has answered and the user has typed into Price again.
+            # In either order: the listener is there from the click on.
+            typed = (
+                "function save() { const typed = new Promise(done => document.getElementById('f')"
+                ".elements.price.addEventListener('input', done, {once: true}));"
+            )
+            page = PRECHECK.replace("function save() {", typed)
+            self._send(200, page.replace("f.submit()", "typed.then(() => f.submit())"))
         elif parts[0] == "catalog":
             self._send(200, PRECHECK)
         elif parts[0] == "admin":
@@ -400,6 +407,7 @@ class _Shop(BaseHTTPRequestHandler):
         if self.mode == "rate_limited":
             self._send(429, "slow down", Retry_After="0")
         elif parts[-2:] == ["comment", "json"] or parts[-1] == "validate":
+            time.sleep(self.validate_delay)  # a slow pre-check (issue #146)
             self._send(200, '{"ok": true}', "application/json")
         elif path == "/wizard/save":
             self._send(302, Location="/wizard/next")
@@ -459,6 +467,7 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     reset_config()
     _Shop.requests, _Shop.posts, _Shop.keys, _Shop.mode = [], [], [], "ok"
     _Shop.stores = False
+    _Shop.validate_delay = 0.0
     _Shop.shipped = set()
     _Shop.pages = {n: {"title": f"Page {n}", "content": f"Content {n}"} for n in (3, 5)}
     _Shop.reviews = {
@@ -1977,6 +1986,31 @@ def test_precheck_is_skipped_when_the_save_comes_after_the_steps_wait_has_ended(
         " a pre-check of the form POST to /catalog/5/save" in flat
     )
     assert "Form POST /catalog/5/save (3 fields)" in flat  # the late save is named
+    assert flat.count("Register the captured form POST") == 1
+    assert "Register the captured form POST /catalog/5/save" in flat
+    writes = [
+        a.endpoint.html_form_submit["captured"]["target"]
+        for a in _get_registry().get_site(site_key(base_url)).actions
+        if a.endpoint.html_form_submit
+    ]
+    assert writes == ["/catalog/{catalog_id}/save"]
+
+
+def test_save_that_follows_a_slow_precheck_after_done_is_waited_for(
+    base_url: str, data_dir: Path, chromium: None
+) -> None:
+    # Issue #146: the check answers 1.5 s after the click, long after `done` was
+    # typed. The click had sent a request (the check), so `done` used not to wait,
+    # and the check itself was offered as the write. The save is sent only when the
+    # check has answered, so its capture depends on that wait and on no timing.
+    _Shop.mode, _Shop.validate_delay = "late_save", 1.5
+    code, out = _session(
+        f"{base_url}/catalog/5/edit", data_dir, "fill 1 Cap", "3", "y", "fill 2 9", "done", "y"
+    )
+    assert code == 0, out
+    assert [p["path"] for p in _Shop.posts] == ["/catalog/5/validate", "/catalog/5/save"]
+    flat = " ".join(out.split())
+    assert "had shown only fetch/XHR form POSTs: waited for the page to become quiet" in flat
     assert flat.count("Register the captured form POST") == 1
     assert "Register the captured form POST /catalog/5/save" in flat
     writes = [
