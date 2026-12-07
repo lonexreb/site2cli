@@ -74,11 +74,16 @@ def _review_page(review: int, key: str, record: dict) -> str:
         f'<option value="{v}"{" selected" * (record["status_id"] == v)}>{v}</option>'
         for v in ("1", "2")
     )
+    stores = search = ""
+    if _Shop.stores:
+        stores = _hidden(("stores[]", "1"), ("stores[]", "2"))
+        search = f'<form method="post" action="/search">{_hidden(("stores[]", "9"))}</form>'
     return f"""<html><body><form id="edit" method="post" action="/reviews/{review}/save">
 <input type="hidden" name="form_key" value="{key}"><input type="hidden" name="id" value="{review}">
+{stores}
 <input name="nickname" value="{record['nickname']}"><input name="title" value="{record['title']}">
 <textarea name="detail">{record['detail']}</textarea>
-<select name="status_id">{options}</select></form></body></html>"""
+<select name="status_id">{options}</select></form>{search}</body></html>"""
 
 
 def _record(review: int) -> dict:
@@ -110,6 +115,7 @@ class _Shop(BaseHTTPRequestHandler):
     posts: list[dict] = []
     keys: list[str] = []  # every form key handed out
     reviews: dict[int, dict] = {}  # review id -> its content, changed by a save
+    stores = False
     mode = "ok"
 
     def _send(self, status: int, body: str = "", kind: str = "text/html", **headers: str) -> None:
@@ -165,6 +171,8 @@ class _Shop(BaseHTTPRequestHandler):
         if "multipart" in kind:
             fields = dict(re.findall(r'name="([^"]+)"\r\n\r\n(.*?)\r\n--', body, re.S))
         sent = {"path": path, "fields": fields}
+        if "stores[]" in fields:
+            sent["pairs"] = parse_qsl(body, keep_blank_values=True)
         if "multipart" in kind:
             sent["multipart"] = True
         if urlsplit(self.path).query:
@@ -179,7 +187,7 @@ class _Shop(BaseHTTPRequestHandler):
             self._send(302, Location="/login")  # a key from another session
         elif parts[0] == "reviews":
             if int(parts[1]) in self.reviews and parts[2] == "save":
-                kept = {k: v for k, v in fields.items() if k not in ("form_key", "id")}
+                kept = {k: v for k, v in fields.items() if k in self.reviews[int(parts[1])]}
                 self.reviews[int(parts[1])].update(kept)
             self._send(302, Location="/saved")
         elif (
@@ -200,6 +208,7 @@ def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     reset_config()
     _Shop.requests, _Shop.posts, _Shop.keys, _Shop.mode = [], [], [], "ok"
+    _Shop.stores = False
     _Shop.reviews = {
         1: {"nickname": "Ann", "title": "Great", "detail": "Loved it", "status_id": "1"},
         2: {"nickname": "Bob", "title": "Poor", "detail": "Broke", "status_id": "1"},
@@ -557,6 +566,14 @@ def test_har_does_not_hold_the_reread_key(base_url: str, data_dir: Path) -> None
     assert result["outcome"] == "success", result
     text = har.read_text()
     assert "/orders/230/ship/save" in text and "tracking" in text
+    sent = next(
+        e["request"]["postData"]
+        for e in json.loads(text)["log"]["entries"]
+        if e["request"]["method"] == "POST"
+    )
+    assert {"name": "carrier", "value": "fedex"} in sent["params"]
+    assert {"name": "form_key", "value": "[redacted]"} in sent["params"]
+    assert "carrier=fedex" in sent["text"]
     assert _Shop.keys[-1] not in text and BROWSER_KEY not in text
 
 
@@ -877,4 +894,84 @@ def test_har_lists_the_fields_of_a_multipart_submit(base_url: str, data_dir: Pat
         "form_key": "[redacted]", "id": "[redacted]", "nickname": "Ann", "title": "Good",
         "detail": "Loved it", "status_id": "1",
     }
-    assert _Shop.keys[-1] not in har.read_text()
+    # `text` is the body as sent, boundary and all, with the same values redacted.
+    boundary = sent["postData"]["mimeType"].split("boundary=")[1]
+    text = sent["postData"]["text"]
+    assert text.startswith(f"--{boundary}\r\n") and text.endswith(f"--{boundary}--\r\n")
+    assert 'name="detail"\r\n\r\nLoved it\r\n' in text
+    assert 'name="form_key"\r\n\r\n[redacted]\r\n' in text
+    assert _Shop.keys[-1] not in har.read_text() and BROWSER_KEY not in har.read_text()
+
+
+# --- hidden fields are read from the form that was submitted ----------------
+
+
+def _static(action: str, *pairs: tuple[str, str]) -> str:
+    return f'<form method="post" action="{action}">{_hidden(*pairs)}</form>'
+
+
+def test_hidden_name_shared_with_another_form_is_read_from_the_submitted_one() -> None:
+    from site2cli.content.captured_forms import build, hidden_inputs, replay_pairs
+
+    post = _form([("state_key", "a"), ("t", "x")])  # posts to http://h/p/save
+
+    def page(mine: str, other: str) -> str:
+        return _static("/p/save", ("state_key", mine)) + _static("/search", ("state_key", other))
+
+    captured, parameters, error = build([post], hidden_inputs(page("a", "b"), post.url, post.page))
+    assert not error, error
+    assert captured["fields"][0] == {"name": "state_key", "from": "page"}
+    assert [p.name for p in parameters] == ["t"]
+    pairs, _, problem, _ = replay_pairs(
+        captured, page("a2", "b2"), {}, target=post.url, page=post.page
+    )
+    assert not problem and pairs == [("state_key", "a2"), ("t", "x")]
+
+
+def test_hidden_name_repeated_in_the_submitted_form_is_reread_in_order() -> None:
+    from site2cli.content.captured_forms import build, hidden_inputs, replay_pairs
+
+    post = _form([("stores[]", "1"), ("stores[]", "2"), ("t", "x")])
+    html = _static("/p/save", ("stores[]", "1"), ("stores[]", "2"))
+    captured, parameters, error = build([post], hidden_inputs(html, post.url, post.page))
+    assert not error, error
+    assert captured["fields"][:2] == [{"name": "stores[]", "from": "page"}] * 2
+    assert [p.name for p in parameters] == ["t"]
+    fresh = _static("/p/save", ("stores[]", "3"), ("stores[]", "4"))
+    pairs, _, problem, _ = replay_pairs(captured, fresh, {}, target=post.url, page=post.page)
+    assert not problem and pairs == [("stores[]", "3"), ("stores[]", "4"), ("t", "x")]
+    # One more of them than was captured: which is which is no longer known.
+    more = _static("/p/save", ("stores[]", "3"), ("stores[]", "4"), ("stores[]", "5"))
+    pairs, _, problem, _ = replay_pairs(captured, more, {}, target=post.url, page=post.page)
+    assert "stores[]" in problem
+
+
+def test_hidden_name_is_refused_when_the_submitted_form_cannot_be_identified() -> None:
+    from site2cli.content.captured_forms import build, hidden_inputs
+
+    post = _form([("state_key", "a"), ("t", "x")])
+    for html in (
+        # No form posts to the target (the form is built by script).
+        _static("/search", ("state_key", "a")) + _static("/other", ("state_key", "b")),
+        # Two forms post to it.
+        _static("/p/save", ("state_key", "a")) + _static("/p/save", ("state_key", "b")),
+    ):
+        _, _, error = build([post], hidden_inputs(html, post.url, post.page))
+        assert "state_key" in error and "different values" in error
+    # Three in the form, two in the capture: the counts do not line up.
+    three = _static("/p/save", ("stores[]", "1"), ("stores[]", "2"), ("stores[]", "3"))
+    post = _form([("stores[]", "1"), ("stores[]", "2")])
+    _, _, error = build([post], hidden_inputs(three, post.url, post.page))
+    assert "stores[]" in error
+
+
+def test_review_form_with_a_repeated_hidden_field_registers_and_runs(base_url: str) -> None:
+    _Shop.stores = True  # the review page now holds stores[] twice, and a second form with it
+    post = _saved_review(base_url, 1)
+    post.pairs[2:2] = [("stores[]", "1"), ("stores[]", "2")]
+    action, note = _register(base_url, post)
+    assert action is not None, note
+    result = _run(base_url, action.name, "title=Good", "--submit")
+    assert result["outcome"] == "success", result
+    assert _Shop.posts[-1]["pairs"][2:4] == [("stores[]", "1"), ("stores[]", "2")]
+    assert _Shop.reviews[1]["title"] == "Good"

@@ -30,6 +30,7 @@ _SECRET_NAME = re.compile(
     r"cookie|auth|token|secret|password|passwd|session|csrf|api[-_]?key|form_key", re.I
 )
 _EXT_KEY = "site2cli_har"
+_BOUNDARY = re.compile(r'boundary="?([^";]+)', re.I)
 # Standard request headers that are not credentials: given with --header they are
 # recorded (#115). Stored headers and secret-looking names are redacted regardless.
 _NOT_A_CREDENTIAL = frozenset(
@@ -278,18 +279,26 @@ class HarRecorder:
             mime = next((v for k, v in headers if k.lower() == "content-type"), "")
             entry["request"]["bodySize"] = len(body)
             entry["request"]["postData"] = {"mimeType": mime, "text": self._body(body, mime)}
-            if "multipart" in mime.lower():
-                from site2cli.content.captured_forms import parse_multipart
+            parts: list[tuple[str, str]] | None = None
+            text = body.decode("utf-8", errors="replace")
+            if "x-www-form-urlencoded" in mime.lower():
+                parts = parse_qsl(text, keep_blank_values=True)
+            elif "multipart" in mime.lower() and _BOUNDARY.search(mime):
+                from site2cli.content.captured_forms import encode_multipart, parse_multipart
 
-                # Text parts are listed, redacted like urlencoded fields; a body
+                # Text parts are recorded, redacted like urlencoded fields; a body
                 # with a file part stays withheld as a whole.
-                parts = parse_multipart(mime, body.decode("utf-8", errors="replace"))
+                # ponytail: `text` is rebuilt from the parts (same boundary and
+                # order), so a text part's own headers, if it had any, are not kept.
+                parts = parse_multipart(mime, text)
                 if parts is not None:
-                    entry["request"]["postData"] = {
-                        "mimeType": mime,
-                        "params": [{"name": k, "value": self._value(k, v)} for k, v in parts],
-                        "text": "",
-                    }
+                    shown = [(k, self._value(k, v)) for k, v in parts]
+                    rebuilt = encode_multipart(shown, _BOUNDARY.search(mime)[1])[0]
+                    entry["request"]["postData"]["text"] = rebuilt.decode()
+            if parts is not None:
+                entry["request"]["postData"]["params"] = [
+                    {"name": k, "value": self._value(k, v)} for k, v in parts
+                ]
         self._entries.append(entry)
         return entry
 

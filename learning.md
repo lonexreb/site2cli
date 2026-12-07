@@ -267,6 +267,15 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   under `x-form-submit-actions`): a plain POST there would skip the page read and `--submit`.
   A prompt is printed raw by a terminal, so anything in it is masked first. A multipart body
   built by the HTTP client is a stream the HAR hook cannot read; it is built here instead.
+  (9) **"Two values on the page" is not ambiguity when the form is known.** The refusal in
+  (6) broke the real Save Review capture: its form holds `stores[]` twice, and another form
+  holds it too. When exactly one form in the HTML posts to the captured target, only its
+  hidden inputs count, and a name it repeats is re-read occurrence by occurrence, in order.
+  The page-wide rule (and its refusal) is left for a form that is not in the HTML, and a
+  different number of occurrences than was captured is refused. A rule written for the
+  script-built case must be checked against the static case it also runs on.
+  (10) A HAR's `postData.text` is what consumers read: for a multipart body it is rebuilt
+  from the redacted parts with the same boundary, beside `params`.
   These fixes were tested on the local fixture; they have not been re-run on that admin.
 
 ## Process notes

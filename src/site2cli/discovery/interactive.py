@@ -538,7 +538,8 @@ async def register_form_post(
             "Not registered: over HTTP the form's page has a password field, so it looks like"
             " a login page (are this site's cookies stored? see: site2cli auth)"
         )
-    captured, parameters, error = build(posts, hidden_inputs(html), secrets)
+    held = hidden_inputs(html, posts[0].url, posts[0].page)
+    captured, parameters, error = build(posts, held, secrets)
     if error:
         return None, f"Not registered: {error}."
     path = captured["target"].split("?")[0]

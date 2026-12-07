@@ -368,7 +368,12 @@ class DirectAPIExecutor:
                 )
                 method = endpoint.method.upper()
                 pairs, secret, problem, missing = replay_pairs(
-                    captured, got["data"]["text"], params, moved=moved
+                    captured,
+                    got["data"]["text"],
+                    params,
+                    moved=moved,
+                    target=target,
+                    page=got["url"],
                 )
                 if missing:
                     return {**_invalid_arguments(missing), **not_sent}
