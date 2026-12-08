@@ -848,6 +848,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   can fail on the next plain `run`: Wikipedia answered the discovery with the header and the run
   without it with 403 "Please set a user-agent".
 
+- A test that invokes a command through `CliRunner` with the router patched still runs the
+  command's start-up: `run` calls `get_config()` and opens the registry, in the developer's real
+  data directory unless `XDG_DATA_HOME` is set. Review of #151 caught the new filter tests doing
+  that. There is no shared `conftest.py`; each test file isolates itself, so a new file that
+  invokes the CLI must copy the `_isolate_data` fixture. `test_agent_config.py`, `test_crawl.py`
+  and `test_search.py` invoke the CLI without it (not checked which commands they reach).
+
 ## Open questions
 
 - Form submission evidence (#123): the fix is checked on a fixture imitating the Magento

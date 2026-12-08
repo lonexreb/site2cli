@@ -2,7 +2,22 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Iterator
+
+import pytest
+
+from site2cli.config import get_config, reset_config
 from site2cli.output_filter import filter_result
+
+
+@pytest.fixture(autouse=True)
+def _isolate_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """`run` opens the registry even with the router patched: keep it out of the real data dir."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    reset_config()
+    yield
+    reset_config()
 
 
 def test_grep_filters_keys():
@@ -63,6 +78,7 @@ def test_list_passthrough_with_no_limit():
 def _run_cli(monkeypatch, payload: dict, *options: str, exit_code: int = 0) -> dict:
     """`site2cli run` with the router answering `payload`."""
     import json
+    import os
 
     from typer.testing import CliRunner
 
@@ -75,6 +91,7 @@ def _run_cli(monkeypatch, payload: dict, *options: str, exit_code: int = 0) -> d
     monkeypatch.setattr(Router, "execute", fake_execute)
     result = CliRunner().invoke(cli.app, ["run", "local.test", "act", "--json", *options])
     assert result.exit_code == exit_code, result.output
+    assert Path(os.environ["XDG_DATA_HOME"]) in get_config().db_path.parents  # not the user's own
     return json.loads(result.stdout)
 
 
