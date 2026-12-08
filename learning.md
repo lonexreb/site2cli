@@ -824,10 +824,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   draft of the December 2026 direction checked only the others. Review of #150 found two
   overstatements, both confirmed in the code: "multipart" where only text-only multipart is sent,
   and "confirmation, sent once, never another tier" stated for writes in general when the
-  `--submit` gate covers form submissions and saved workflows that may write. A discovered non-GET
-  API action or GraphQL mutation is sent without confirmation (it is not retried, and another tier
-  tries it only when the request provably did not run). Read the gate in `router.py` and
-  `direct_api.py` before describing it.
+  `--submit` gate covers form submissions and workflows saved by `discover --interactive`. A
+  discovered non-GET API action or GraphQL mutation is sent without confirmation (it is not
+  retried, and another tier tries it only when the request provably did not run). The first
+  correction was itself too broad: "saved workflows" included steps remembered from an LLM-driven
+  run, which replay without `--submit` (`--cache-steps` was the opt-in), and "never another tier"
+  is true of a form submission only. There are four kinds of write with four sets of rules; read
+  `router.py`, `direct_api.py` and `step_cache.py` and list them one by one.
 
 ## Open questions
 
@@ -899,6 +902,7 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   request at a time; loopback only (no team gateway, no TLS); actions without an endpoint take
   no arguments; a credential the upstream returns transformed (base64, URL-encoded) is not
   scrubbed. The issue's FastAPI code generator and webhooks are not built.
-- Confirmation covers form submissions and saved workflows that may write. A discovered non-GET
-  API action or GraphQL mutation runs without `--submit`; whether every write should need it is
+- Confirmation covers form submissions and workflows saved by `discover --interactive`. A
+  discovered non-GET API action, a GraphQL mutation and remembered LLM-driven steps run without
+  `--submit`; whether every write should need it is
   undecided (see RESEARCH-DIRECTION-2026-12.md).
