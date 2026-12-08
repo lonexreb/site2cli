@@ -118,12 +118,12 @@ experiments/
 ## Testing
 
 ```bash
-pytest                    # 1346 unit/integration tests (no network)
+pytest                    # 1349 unit/integration tests (no network)
 pytest -m live            # 6 live tests (hits jsonplaceholder + httpbin)
 pytest -v                 # Verbose output
 ```
 
-**Total: 1352 tests (1346 offline + 6 live; live tests require network access and are reported separately).**
+**Total: 1355 tests (1349 offline + 6 live; live tests require network access and are reported separately).**
 
 **Test files:**
 - `test_analyzer.py` — Traffic analysis & grouping (23 tests)
@@ -142,7 +142,7 @@ pytest -v                 # Verbose output
 - `test_generated_code.py` — compile() validation (8 tests)
 - `test_retry.py` — Async retry utility (8 tests)
 - `test_a11y.py` — Accessibility tree extraction; the LLM text does not gain the interactive list's state (9 tests)
-- `test_output_filter.py` — Output filtering (grep, limit, keys-only) (8 tests)
+- `test_output_filter.py` — Output filtering (grep, limit, keys-only); `run` applies the filters to the site's answer (`data`), not to the result envelope, and never to a failure (11 tests)
 - `test_agent_config.py` — Agent config generation (8 tests)
 - `test_spec_generator.py` — OpenAPI spec generation (6 tests)
 - `test_community.py` — Export/import roundtrip (6 tests)

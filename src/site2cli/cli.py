@@ -1264,7 +1264,14 @@ def run(
     if grep or limit is not None or keys_only:
         from site2cli.output_filter import filter_result
 
-        result = filter_result(result, grep=grep, limit=limit, keys_only=keys_only)
+        answer = result.get("data") if isinstance(result, dict) else None
+        if isinstance(answer, (dict, list)):
+            # The filters are for the site's answer, not the envelope around it:
+            # on the whole result `--grep name` matched no key and printed `{}`.
+            filtered = filter_result(answer, grep=grep, limit=limit, keys_only=keys_only)
+            result = {**result, "data": filtered}
+        else:
+            result = filter_result(result, grep=grep, limit=limit, keys_only=keys_only)
 
     # Format-specific output
     if output_format == "markdown":

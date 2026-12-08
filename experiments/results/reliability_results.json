@@ -1,12 +1,12 @@
 {
-  "generated_at": "2026-11-28T01:51:19+00:00",
+  "generated_at": "2026-12-08T10:25:03+00:00",
   "environment": {
     "python": "3.10.0",
     "platform": "macOS-26.2-arm64-arm-64bit",
     "site2cli": "0.5.0",
     "httpx": "0.28.1",
     "playwright": "1.58.0",
-    "commit": "c481185"
+    "commit": "5aa9463"
   },
   "conditions": {
     "mode": "headless Chromium; direct HTTP via httpx; no proxy; LLM browser tier stubbed",
@@ -36,7 +36,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 49.6,
+          "latency_ms": 30.1,
           "transport": "http",
           "detail": ""
         },
@@ -49,7 +49,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 5.1,
+          "latency_ms": 4.8,
           "transport": "http",
           "detail": ""
         },
@@ -89,7 +89,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 5.4,
+          "latency_ms": 5.0,
           "transport": "http",
           "detail": ""
         },
@@ -102,7 +102,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 6.6,
+          "latency_ms": 4.8,
           "transport": "http",
           "detail": ""
         },
@@ -115,7 +115,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 5.3,
+          "latency_ms": 4.7,
           "transport": "http",
           "detail": ""
         }
@@ -142,7 +142,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 5.9,
+          "latency_ms": 6.4,
           "transport": "http",
           "detail": ""
         },
@@ -155,7 +155,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 5.3,
+          "latency_ms": 4.9,
           "transport": "http",
           "detail": ""
         },
@@ -168,7 +168,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 6.3,
+          "latency_ms": 4.9,
           "transport": "http",
           "detail": ""
         }
@@ -195,19 +195,6 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 4.9,
-          "transport": "http",
-          "detail": ""
-        },
-        {
-          "outcome": "forbidden",
-          "correct": true,
-          "requests": {
-            "/forbidden": 1
-          },
-          "duplicate_side_effects": 0,
-          "fallbacks": 1,
-          "human_interventions": 0,
           "latency_ms": 4.8,
           "transport": "http",
           "detail": ""
@@ -221,7 +208,20 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 5.0,
+          "latency_ms": 4.6,
+          "transport": "http",
+          "detail": ""
+        },
+        {
+          "outcome": "forbidden",
+          "correct": true,
+          "requests": {
+            "/forbidden": 1
+          },
+          "duplicate_side_effects": 0,
+          "fallbacks": 1,
+          "human_interventions": 0,
+          "latency_ms": 6.0,
           "transport": "http",
           "detail": ""
         }
@@ -248,7 +248,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 4.7,
+          "latency_ms": 4.5,
           "transport": "http",
           "detail": ""
         },
@@ -261,7 +261,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 5.3,
+          "latency_ms": 4.4,
           "transport": "http",
           "detail": ""
         },
@@ -274,7 +274,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 6.6,
+          "latency_ms": 4.4,
           "transport": "http",
           "detail": ""
         }
@@ -301,7 +301,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 4.8,
+          "latency_ms": 4.5,
           "transport": "http",
           "detail": ""
         },
@@ -314,7 +314,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 5.1,
+          "latency_ms": 5.9,
           "transport": "http",
           "detail": ""
         },
@@ -327,7 +327,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 1,
           "human_interventions": 0,
-          "latency_ms": 4.9,
+          "latency_ms": 4.6,
           "transport": "http",
           "detail": ""
         }
@@ -354,7 +354,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 5.1,
+          "latency_ms": 4.5,
           "transport": "http",
           "detail": ""
         },
@@ -367,7 +367,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 6.8,
+          "latency_ms": 4.6,
           "transport": "http",
           "detail": ""
         },
@@ -380,7 +380,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 6.5,
+          "latency_ms": 4.5,
           "transport": "http",
           "detail": ""
         }
@@ -407,7 +407,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 5.8,
+          "latency_ms": 5.7,
           "transport": "http",
           "detail": ""
         },
@@ -420,7 +420,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 5.2,
+          "latency_ms": 4.4,
           "transport": "http",
           "detail": ""
         },
@@ -433,7 +433,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 4.9,
+          "latency_ms": 4.3,
           "transport": "http",
           "detail": ""
         }
@@ -462,7 +462,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 2384.7,
+          "latency_ms": 2573.3,
           "transport": "workflow",
           "detail": ""
         },
@@ -476,7 +476,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 2445.5,
+          "latency_ms": 2392.3,
           "transport": "workflow",
           "detail": ""
         },
@@ -490,7 +490,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 2496.6,
+          "latency_ms": 2412.8,
           "transport": "workflow",
           "detail": ""
         }
@@ -519,7 +519,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 2668.6,
+          "latency_ms": 2610.7,
           "transport": "workflow",
           "detail": ""
         },
@@ -533,7 +533,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 2639.2,
+          "latency_ms": 2626.3,
           "transport": "workflow",
           "detail": ""
         },
@@ -547,7 +547,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 2641.9,
+          "latency_ms": 2605.0,
           "transport": "workflow",
           "detail": ""
         }
@@ -572,7 +572,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 6349.7,
+          "latency_ms": 6312.0,
           "transport": "workflow",
           "detail": ""
         },
@@ -585,7 +585,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 6385.3,
+          "latency_ms": 6307.2,
           "transport": "workflow",
           "detail": ""
         },
@@ -598,7 +598,7 @@
           "duplicate_side_effects": 0,
           "fallbacks": 0,
           "human_interventions": 0,
-          "latency_ms": 6514.4,
+          "latency_ms": 6317.2,
           "transport": "workflow",
           "detail": ""
         }
