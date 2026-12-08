@@ -257,6 +257,7 @@ Heavy deps are optional to keep base install lightweight:
 - `PLAN.md` — Full architecture plan, research bible, implementation phases
 - `RESEARCH-EXPERIMENT.md` — Experiment records, findings, learnings & mistakes
 - `RESEARCH-DEEP-DIVE.md` — Market analysis (Perplexity, WebMCP, competitive landscape)
+- `RESEARCH-DIRECTION-2026-12.md` — December 2026 landscape (website-to-API competitors, agentic browsers, web-data tooling) and the direction that follows
 - `CLAUDE.md` — This file; conventions and project structure
 - `learning.md` — Running notes from driving real sites API-first: design rules, process notes, open questions
 
