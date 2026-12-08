@@ -832,6 +832,22 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   is true of a form submission only. There are four kinds of write with four sets of rules; read
   `router.py`, `direct_api.py` and `step_cache.py` and list them one by one.
 
+- A full test pass on 8 December 2026 (offline suite, live tests, experiments, then the CLI by
+  hand on real sites in a fresh data directory) found what 1,346 passing tests did not:
+  `run --grep` and `--keys-only` filtered the result envelope (`outcome`, `data`, `headers`...)
+  instead of the answer, so `--grep name` printed `{}`. The filter function had eight unit tests
+  and no test through the command; the envelope grew around it later. A helper tested alone says
+  nothing about where it is applied: each output option needs one test through `run`.
+- The experiments are not run by CI and had drifted. Experiment 9 failed on three of nine APIs,
+  for three different reasons, none a recent regression (the v0.7.0 sources give the same result):
+  REST Countries retired `v3.1` (a redirect to a "deprecated" JSON), the Met Museum search answers
+  410 and its API refuses the default `python-httpx` User-Agent, and USGS's `/fdsnws/event/1/count`
+  has its version segment `1` read as a required `{id}`. The script swallows the client's
+  exceptions, so the table only says "Client works: no"; print the error.
+- A `--header` given to `discover --table` is not saved (by design), so the action it registers
+  can fail on the next plain `run`: Wikipedia answered the discovery with the header and the run
+  without it with 403 "Please set a user-agent".
+
 ## Open questions
 
 - Form submission evidence (#123): the fix is checked on a fixture imitating the Magento
@@ -906,3 +922,13 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   discovered non-GET API action, a GraphQL mutation and remembered LLM-driven steps run without
   `--submit`; whether every write should need it is
   undecided (see RESEARCH-DIRECTION-2026-12.md).
+- Direct HTTP (the API tier, table and page actions, the generated client, `scrape`) sends no
+  User-Agent of its own, so the default `python-httpx/x` goes out. Two real sites refuse it
+  (Wikipedia, the Met Museum API). Undecided: a default that names site2cli, or the browser's
+  value seen at discovery.
+- A numeric path segment that never varies across captures (`/event/1/count`, an API version)
+  becomes a required `{id}`; `v1` is recognised as a version, a bare `1` is not.
+- A site whose API is on another host (hn.algolia.com calls `*.algolia.net`) yields no endpoints;
+  the diagnostics say "other domain" but there is no option to keep such a host. The diagnostics
+  also print that request's full URL, query-string API key included.
+- `experiments/` is outside CI and lint: 68 ruff findings, and experiment 9's API list is stale.

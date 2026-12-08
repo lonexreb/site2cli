@@ -639,7 +639,7 @@ Reproduce all experiments: `python experiments/run_all_experiments.py`
 | `test_generated_code.py` | 8 | compile() validation of generated code |
 | `test_retry.py` | 8 | Async retry utility with delay and callbacks |
 | `test_a11y.py` | 8 | Accessibility tree extraction and formatting |
-| `test_output_filter.py` | 8 | Output filtering (grep, limit, keys-only) |
+| `test_output_filter.py` | 11 | Output filtering (grep, limit, keys-only), applied to the answer by `run` |
 | `test_agent_config.py` | 8 | Agent config generation (Claude MCP, generic) |
 | `test_providers.py` | 8 | OAuth provider configs (GitHub, Google, Microsoft) |
 | `test_spec_generator.py` | 6 | OpenAPI spec generation and persistence |
