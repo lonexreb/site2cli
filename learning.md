@@ -820,6 +820,15 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   raced against steps. Found on the way and fixed: `done` did not wait when the last click had
   only sent a fetch/XHR form POST, so a save following a slow pre-check was lost.
 
+- A positioning document makes claims about this tool as well as about others, and the first
+  draft of the December 2026 direction checked only the others. Review of #150 found two
+  overstatements, both confirmed in the code: "multipart" where only text-only multipart is sent,
+  and "confirmation, sent once, never another tier" stated for writes in general when the
+  `--submit` gate covers form submissions and saved workflows that may write. A discovered non-GET
+  API action or GraphQL mutation is sent without confirmation (it is not retried, and another tier
+  tries it only when the request provably did not run). Read the gate in `router.py` and
+  `direct_api.py` before describing it.
+
 ## Open questions
 
 - Form submission evidence (#123): the fix is checked on a fixture imitating the Magento
@@ -890,3 +899,6 @@ Newest entries at the bottom of each section. Tracking issue: #52.
   request at a time; loopback only (no team gateway, no TLS); actions without an endpoint take
   no arguments; a credential the upstream returns transformed (base64, URL-encoded) is not
   scrubbed. The issue's FastAPI code generator and webhooks are not built.
+- Confirmation covers form submissions and saved workflows that may write. A discovered non-GET
+  API action or GraphQL mutation runs without `--submit`; whether every write should need it is
+  undecided (see RESEARCH-DIRECTION-2026-12.md).

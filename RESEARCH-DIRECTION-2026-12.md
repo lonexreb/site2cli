@@ -81,11 +81,14 @@ From Hacker News threads on the Pomerado, Frigade and Context.dev launches [S]:
 Ahead of the projects above, on what could be checked:
 
 - **Form writes on server-rendered sites.** Captured form POSTs replayed on another record, hidden
-  fields and CSRF tokens (form field or `<meta>` tag) re-read per run, multipart, a write judged by
+  fields and CSRF tokens (form field or `<meta>` tag) re-read per run, text-only multipart (a form
+  with a file to upload is refused), a write judged by
   the answer it got (login page, error markup and silent redirects are not success). No project in
   the table documents this.
-- **Write rules in the router.** Confirmation (`run --submit`), sent once, never retried, never
-  handed to another tier. Only api-anything documents something comparable.
+- **Write rules in the router.** A form submission, or a saved workflow that may write, runs only
+  with `run --submit`, is sent once, and is never handed to another tier. Any other write (a
+  non-GET API action, a GraphQL mutation) is not retried, and another tier attempts it only when
+  the request provably did not run. Only api-anything documents something comparable.
 - **Inspectable output.** OpenAPI spec, spec history with breaking-change classification,
   re-discovery diff, HAR export with redaction, per-attempt metrics.
 - **A real back-office target.** The WebArena-Verified shop-admin work ([#52](https://github.com/lonexreb/site2cli/issues/52)).
@@ -94,6 +97,8 @@ Behind:
 
 - **Read-back verification.** api-anything reports a write `applied` only after reading the result.
   site2cli judges the response and says "the saved values were not read back".
+- **Confirmation does not cover every write.** A discovered non-GET API action or GraphQL mutation
+  is sent without `--submit`; api-anything keeps all writes off unless allowed.
 - **Time to first call.** api-anything installs as a skill plus MCP server in two commands and ships
   a catalog of learned sites. site2cli needs `pip install`, a browser extra and a discover run.
 - **Reach.** Every project in the table except Unbrowse has more users.
@@ -109,9 +114,10 @@ costs something and the user will not hand cookies to a hosted service.
 1. **Finish the shop-admin benchmark including the 78 change-data tasks** (#52), scored by the
    official evaluator, reporting time and LLM tokens per task next to the pass count. No competitor
    publishes a write-task result on an admin site.
-2. **Add read-back verification for writes**: after a confirmed submit, read the record again and
-   report `applied` or `not confirmed`. It closes the one write-safety gap against api-anything and
-   fits the existing `--form` read actions.
+2. **Put every write behind the same confirmation**, not only form submissions and saved
+   workflows, and **add read-back verification**: after a confirmed submit, read the record again and
+   report `applied` or `not confirmed`. These are the two write-safety gaps against api-anything; the
+   read-back fits the existing `--form` read actions.
 3. **Write the write-safety contract down as one document**: outcome classes, what is never
    retried, what counts as evidence, what is never stored. Today it is spread across
    `learning.md` and test names.
